@@ -69,6 +69,8 @@ public:
     bool selectEditorPanel(const std::string &name);
     // write the current params of the editor of `name` (if any) to disk
     void saveEditorProfile(const Glib::ustring &name);
+    // The editor the user is looking at, or nullptr if none has an image.
+    EditorPanel *getActiveEditorPanel();
     // open editor panels, the visible one (if any) first
     std::vector<EditorPanel *> getEditorPanels();
 

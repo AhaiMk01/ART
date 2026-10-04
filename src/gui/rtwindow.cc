@@ -845,7 +845,7 @@ std::vector<EditorPanel *> RTWindow::getEditorPanels()
     if (options.multiDisplayMode > 0) {
         return EditWindow::getInstance(this, false)->getEditorPanels();
     }
-    if (isSingleTabMode()) {
+    if (simpleEditor || isSingleTabMode()) {
         if (epanel && !epanel->getFileName().empty()) {
             ret.push_back(epanel);
         }
@@ -854,11 +854,17 @@ std::vector<EditorPanel *> RTWindow::getEditorPanels()
     const int n = mainNB->get_n_pages();
     const int cur = mainNB->get_current_page();
     if (cur >= 0 && cur < n && isEditorPanel(guint(cur))) {
-        ret.push_back(static_cast<EditorPanel *>(mainNB->get_nth_page(cur)));
+        auto *ep = static_cast<EditorPanel *>(mainNB->get_nth_page(cur));
+        if (ep && !ep->getFileName().empty()) {
+            ret.push_back(ep);
+        }
     }
     for (int i = 0; i < n; ++i) {
         if (i != cur && isEditorPanel(guint(i))) {
-            ret.push_back(static_cast<EditorPanel *>(mainNB->get_nth_page(i)));
+            auto *ep = static_cast<EditorPanel *>(mainNB->get_nth_page(i));
+            if (ep && !ep->getFileName().empty()) {
+                ret.push_back(ep);
+            }
         }
     }
     return ret;
@@ -889,6 +895,21 @@ bool RTWindow::selectEditorPanel(const std::string &name)
     }
 
     return false;
+}
+
+EditorPanel *RTWindow::getActiveEditorPanel()
+{
+    EditorPanel *ep = nullptr;
+    if (simpleEditor || isSingleTabMode()) {
+        ep = epanel;
+    } else if (options.multiDisplayMode > 0) {
+        ep = EditWindow::getInstance(this, false)->getActiveEditorPanel();
+    } else if (mainNB->get_current_page() >= 0 &&
+               isEditorPanel(mainNB->get_current_page())) {
+        ep = static_cast<EditorPanel *>(
+            mainNB->get_nth_page(mainNB->get_current_page()));
+    }
+    return ep && !ep->getFileName().empty() ? ep : nullptr;
 }
 
 void RTWindow::quit()

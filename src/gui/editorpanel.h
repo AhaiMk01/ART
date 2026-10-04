@@ -163,6 +163,9 @@ public:
     void saveProfile(bool async = false);
     Glib::ustring getShortName();
     Glib::ustring getFileName();
+    // The open image's size as the editor processes it (before cropping);
+    // false until the first preview has been computed.
+    bool getImageSize(int &w, int &h);
     bool handleShortcutKey(GdkEventKey *event);
     void bindShortcuts();
     bool keyPressedBefore(GdkEventKey *event);
