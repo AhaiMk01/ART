@@ -843,7 +843,15 @@ std::vector<EditorPanel *> RTWindow::getEditorPanels()
 {
     std::vector<EditorPanel *> ret;
     if (options.multiDisplayMode > 0) {
-        return EditWindow::getInstance(this, false)->getEditorPanels();
+        EditWindow *ew = EditWindow::getExistingInstance();
+        if (ew) {
+            for (EditorPanel *ep : ew->getEditorPanels()) {
+                if (ep && !ep->getFileName().empty()) {
+                    ret.push_back(ep);
+                }
+            }
+        }
+        return ret;
     }
     if (simpleEditor || isSingleTabMode()) {
         if (epanel && !epanel->getFileName().empty()) {
@@ -903,7 +911,9 @@ EditorPanel *RTWindow::getActiveEditorPanel()
     if (simpleEditor || isSingleTabMode()) {
         ep = epanel;
     } else if (options.multiDisplayMode > 0) {
-        ep = EditWindow::getInstance(this, false)->getActiveEditorPanel();
+        // Not getInstance: asking must not create the editor window.
+        EditWindow *ew = EditWindow::getExistingInstance();
+        ep = ew ? ew->getActiveEditorPanel() : nullptr;
     } else if (mainNB->get_current_page() >= 0 &&
                isEditorPanel(mainNB->get_current_page())) {
         ep = static_cast<EditorPanel *>(
