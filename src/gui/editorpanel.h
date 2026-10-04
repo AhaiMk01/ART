@@ -241,6 +241,11 @@ public:
                        int cy, int cw, int ch,
                        std::function<void(bool, const Glib::ustring &, int, int)> done);
 
+    // The editor's preview image (whole frame, monitor colour space), shrunk
+    // to fit max_size; null before the first preview. getIsProcessing()
+    // says whether it is up to date.
+    Glib::RefPtr<Gdk::Pixbuf> getPreviewImage(int max_size);
+
     Gtk::Paned *catalogPane;
 
     void cleanup();
