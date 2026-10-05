@@ -37,6 +37,7 @@
 #include "pipettebuffer.h"
 #include "abortpoint.h"
 #include "procparams.h"
+#include "rtengine.h"
 
 #include <atomic>
 #include <cstdint>
@@ -58,6 +59,8 @@ class CLUTApplication;
 struct CTLGuideSet;
 
 class ImProcFunctions;
+class ImageSource;
+class ColorTemp;
 
 struct ImProcData {
     const ProcParams *params;
@@ -404,5 +407,25 @@ private:
     AbortProbe probe_;
     const AbortProbe *prev_;
 };
+
+/** Sets res.width/height to the frame size fw x fh; OUT_OF_FRAME with
+ * res.error set if a spot of req is outside it. */
+SpotStatus checkSpots(int fw, int fh, const SpotRequest &req, SpotResult &res);
+
+/**
+ * Spot sampling (implemented in filmnegativeproc.cc, next to the film
+ * negative pickers it mirrors). Fills res.width/height with the frame size
+ * fw x fh; if a spot of req is outside it, returns OUT_OF_FRAME with
+ * res.error set. Otherwise res.spots gets, for each spot, the average and
+ * maximum per channel of the size x size square centred on that frame pixel:
+ * the coordinates are mapped through the coarse transform / rotation like the
+ * GUI does, the pixels are the demosaiced ImageSource::getImage output, and
+ * for SpotSpace::WORKING they are converted to the working space. avg
+ * channels are raised to at least 1.
+ */
+SpotStatus sampleSpots(ImProcFunctions &ipf, ImageSource *imgsrc,
+                       const ColorTemp &currWB, const ProcParams &params,
+                       int fw, int fh, const SpotRequest &req,
+                       SpotResult &res);
 
 }} // namespace art::engine
