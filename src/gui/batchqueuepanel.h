@@ -84,6 +84,12 @@ public:
     bool canStartNext() override;
     void lastExportTimes(const art::engine::PipelineTimes &t) override;
 
+    // For the Live control channel.
+    BatchQueue *getBatchQueue() { return batchQueue; }
+    // The "auto start" switch.
+    bool autoStart() const { return qAutoStart->get_active(); }
+    // Starts the queue as its switch does; false if there is nothing to run.
+    bool startQueue();
 private:
     void startBatchProc();
     void stopBatchProc();
