@@ -1,21 +1,20 @@
-/* -*- C++ -*-
- *  This file is part of ART.
+/*
+ *  This file is part of RawTherapee.
  *
  *  Copyright (c) 2019 Alberto Romei <aldrop8@gmail.com>
- *  Copyright (c) 2019-2026 Alberto Griggio <alberto.griggio@gmail.com>
  *
- *  ART is free software: you can redistribute it and/or modify
+ *  RawTherapee is free software: you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
  *  the Free Software Foundation, either version 3 of the License, or
  *  (at your option) any later version.
  *
- *  ART is distributed in the hope that it will be useful,
+ *  RawTherapee is distributed in the hope that it will be useful,
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *  GNU General Public License for more details.
  *
  *  You should have received a copy of the GNU General Public License
- *  along with ART.  If not, see <https://www.gnu.org/licenses/>.
+ *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <algorithm>
 #include <cmath>
@@ -219,15 +218,57 @@ void convertColorSpace(Imagefloat* input, const TMatrix &src2xyz, const TMatrix
 }
 */
 
+enum class SourceTransfer { UNPROFILED_SCAN, RAW, PROFILED };
+
+SourceTransfer sourceTransfer(bool isRaw, const ColorManagementParams &icm)
+{
+    if (isRaw) {
+        return SourceTransfer::RAW;
+    }
+    if (icm.inputProfile == ColorManagementParams::NoProfileString) {
+        return SourceTransfer::UNPROFILED_SCAN;
+    }
+    return SourceTransfer::PROFILED;
+}
+
+// Unity is a no-op. A non-unity override is applied only for an explicitly
+// unprofiled non-RAW scan; otherwise it is left unapplied and reported.
+float resolvedInputGamma(const FilmNegativeParams &params, SourceTransfer src,
+                         ProgressListener *pl)
+{
+    if (params.inputGamma == 1.0) {
+        return 1.f;
+    }
+    if (src == SourceTransfer::UNPROFILED_SCAN) {
+        return static_cast<float>(params.inputGamma);
+    }
+    const char *why =
+        src == SourceTransfer::RAW
+            ? "RAW input is already linear. Set InputGamma to 1; a non-unity "
+              "scanner override was not applied, to avoid double-decoding."
+            : "this input is already profile-linearized. Set InputGamma to 1, "
+              "or set the input profile to \"(none)\" for an explicitly "
+              "unprofiled power-encoded non-RAW scan. The override was not "
+              "applied, to avoid double-decoding.";
+    std::cerr << "Film Negative: " << why << " (InputGamma=" << params.inputGamma
+              << ")\n";
+    if (pl) {
+        pl->error(Glib::ustring("Film Negative: ") + why);
+    }
+    return 1.f;
+}
+
 // Always writes linear RGB (0..65535). TargetMode::CINEON is an export
 // encoding, applied once in prepareFilmNegativeCineonExport, never here.
 void doProcessDensity(Imagefloat *input, Imagefloat *output,
-                      const FilmNegativeParams &params)
+                      const FilmNegativeParams &params, SourceTransfer src,
+                      ProgressListener *pl)
 {
     input->syncCpu();
     output->syncCpuForWrite();
 
     const float S = 65535.f;
+    const float inputGamma = resolvedInputGamma(params, src, pl);
     const float densityGamma = static_cast<float>(params.densityGamma);
     const float densityDmax = static_cast<float>(params.densityDmax);
     const float p = 0.7f;
@@ -281,6 +322,12 @@ void doProcessDensity(Imagefloat *input, Imagefloat *output,
                     Tc = 1e-10f;
                 } else {
                     float norm = sample / S;
+                    // sign(x)*|x|^InputGamma on normalized source RGB. Unity
+                    // skips this so decoded linear values are unchanged.
+                    if (inputGamma != 1.f) {
+                        const float sign = norm < 0.f ? -1.f : 1.f;
+                        norm = sign * std::pow(std::fabs(norm), inputGamma);
+                    }
                     Tc = norm > 1e-10f ? norm : 1e-10f;
                 }
 
@@ -331,13 +378,14 @@ void doProcessDensity(Imagefloat *input, Imagefloat *output,
  */
 bool doProcess(Imagefloat *input, Imagefloat *output,
                const FilmNegativeParams &params,
-               const ColorManagementParams &icmParams, RGB &refIn, RGB &refOut)
+               const ColorManagementParams &icmParams, RGB &refIn, RGB &refOut,
+               SourceTransfer src, ProgressListener *pl)
 {
     input->syncCpu();
     output->syncCpuForWrite();
 
     if (params.method == FilmNegativeParams::Method::DENSITY) {
-        doProcessDensity(input, output, params);
+        doProcessDensity(input, output, params, src, pl);
         return false;
     }
     bool refsUpdated = false;
@@ -395,19 +443,19 @@ bool doProcess(Imagefloat *input, Imagefloat *output,
 
         for (; j < rwidth - 3; j += 4) {
             STVFU(rlineout[j],
-                  vminf(rmultv * pow_F(vmaxf(LVFU(rlinein[j]), F2V(1e-6f)), rexpv), clipv));
+                  vminf(rmultv * pow_F(LVFU(rlinein[j]), rexpv), clipv));
             STVFU(glineout[j],
-                  vminf(gmultv * pow_F(vmaxf(LVFU(glinein[j]), F2V(1e-6f)), gexpv), clipv));
+                  vminf(gmultv * pow_F(LVFU(glinein[j]), gexpv), clipv));
             STVFU(blineout[j],
-                  vminf(bmultv * pow_F(vmaxf(LVFU(blinein[j]), F2V(1e-6f)), bexpv), clipv));
+                  vminf(bmultv * pow_F(LVFU(blinein[j]), bexpv), clipv));
         }
 
 #endif
 
         for (; j < rwidth; ++j) {
-            rlineout[j] = CLIP(rmult * pow_F(std::max(rlinein[j], 1e-6f), rexp));
-            glineout[j] = CLIP(gmult * pow_F(std::max(glinein[j], 1e-6f), gexp));
-            blineout[j] = CLIP(bmult * pow_F(std::max(blinein[j], 1e-6f), bexp));
+            rlineout[j] = CLIP(rmult * pow_F(rlinein[j], rexp));
+            glineout[j] = CLIP(gmult * pow_F(glinein[j], gexp));
+            blineout[j] = CLIP(bmult * pow_F(blinein[j], bexp));
         }
     }
 
@@ -431,7 +479,9 @@ bool art::engine::ImProcFunctions::filmNegativeProcess(Imagefloat *input,
 
     if (fnp.method == FilmNegativeParams::Method::DENSITY) {
         fnp.backCompat = FilmNegativeParams::BackCompat::CURRENT;
-        doProcessDensity(input, output, fnp);
+        const SourceTransfer src =
+            sourceTransfer(imgsrc && imgsrc->isRAW(), this->params->icm);
+        doProcessDensity(input, output, fnp, src, plistener);
         return false;
     }
 
@@ -510,15 +560,17 @@ bool art::engine::ImProcFunctions::filmNegativeProcess(Imagefloat *input,
 
     // Perform actual inversion. Return true if reference values are computed
     // from medians
-    paramsUpdated |=
-        doProcess(input, output, fnp, this->params->icm, refIn, refOut);
+    paramsUpdated |= doProcess(
+        input, output, fnp, this->params->icm, refIn, refOut,
+        sourceTransfer(imgsrc && imgsrc->isRAW(), this->params->icm),
+        plistener);
 
     return paramsUpdated;
 }
 
 void art::engine::ImProcFunctions::filmNegativeProcess(
     art::engine::Imagefloat *input, art::engine::Imagefloat *output,
-    const procparams::FilmNegativeParams &params)
+    const procparams::FilmNegativeParams &params, bool rawSource)
 {
     // BENCHFUNMICRO
 
@@ -528,7 +580,8 @@ void art::engine::ImProcFunctions::filmNegativeProcess(
 
     RGB refIn = params.refInput, refOut = params.refOutput;
 
-    doProcess(input, output, params, this->params->icm, refIn, refOut);
+    doProcess(input, output, params, this->params->icm, refIn, refOut,
+              sourceTransfer(rawSource, this->params->icm), plistener);
 }
 
 namespace {
@@ -728,9 +781,9 @@ void art::engine::Thumbnail::processFilmNegative(
     const float bavg = bsum / (rheight * rwidth);
 
     // Shifting current WB multipliers, based on channel averages.
-    rmult /= std::max(gavg, 1e-6f) / std::max(ravg, 1e-6f); // all-black: avoid 0/0
+    rmult /= gavg / ravg;
     // gmult /= gAvg / gAvg;  green chosen as reference channel
-    bmult /= std::max(gavg, 1e-6f) / std::max(bavg, 1e-6f);
+    bmult /= gavg / bavg;
 
     if (settings->verbose) {
         printf(
@@ -758,19 +811,19 @@ void art::engine::Thumbnail::processFilmNegative(
 
         for (; j < rwidth - 3; j += 4) {
             STVFU(rline[j],
-                  vminf(rmultv * pow_F(vmaxf(LVFU(rline[j]), F2V(1e-6f)), rexpv), clipv));
+                  vminf(rmultv * pow_F(LVFU(rline[j]), rexpv), clipv));
             STVFU(gline[j],
-                  vminf(gmultv * pow_F(vmaxf(LVFU(gline[j]), F2V(1e-6f)), gexpv), clipv));
+                  vminf(gmultv * pow_F(LVFU(gline[j]), gexpv), clipv));
             STVFU(bline[j],
-                  vminf(bmultv * pow_F(vmaxf(LVFU(bline[j]), F2V(1e-6f)), bexpv), clipv));
+                  vminf(bmultv * pow_F(LVFU(bline[j]), bexpv), clipv));
         }
 
 #endif
 
         for (; j < rwidth; ++j) {
-            rline[j] = CLIP(rmult * pow_F(std::max(rline[j], 1e-6f), rexp));
-            gline[j] = CLIP(gmult * pow_F(std::max(gline[j], 1e-6f), gexp));
-            bline[j] = CLIP(bmult * pow_F(std::max(bline[j], 1e-6f), bexp));
+            rline[j] = CLIP(rmult * pow_F(rline[j], rexp));
+            gline[j] = CLIP(gmult * pow_F(gline[j], gexp));
+            bline[j] = CLIP(bmult * pow_F(bline[j], bexp));
         }
     }
 }
@@ -906,19 +959,19 @@ void art::engine::Thumbnail::processFilmNegativeV2(
 
         for (; j < rwidth - 3; j += 4) {
             STVFU(rline[j],
-                  vminf(rmultv * pow_F(vmaxf(LVFU(rline[j]), F2V(1e-6f)), rexpv), clipv));
+                  vminf(rmultv * pow_F(LVFU(rline[j]), rexpv), clipv));
             STVFU(gline[j],
-                  vminf(gmultv * pow_F(vmaxf(LVFU(gline[j]), F2V(1e-6f)), gexpv), clipv));
+                  vminf(gmultv * pow_F(LVFU(gline[j]), gexpv), clipv));
             STVFU(bline[j],
-                  vminf(bmultv * pow_F(vmaxf(LVFU(bline[j]), F2V(1e-6f)), bexpv), clipv));
+                  vminf(bmultv * pow_F(LVFU(bline[j]), bexpv), clipv));
         }
 
 #endif
 
         for (; j < rwidth; ++j) {
-            rline[j] = CLIP(rmult * pow_F(std::max(rline[j], 1e-6f), rexp));
-            gline[j] = CLIP(gmult * pow_F(std::max(gline[j], 1e-6f), gexp));
-            bline[j] = CLIP(bmult * pow_F(std::max(bline[j], 1e-6f), bexp));
+            rline[j] = CLIP(rmult * pow_F(rline[j], rexp));
+            gline[j] = CLIP(gmult * pow_F(gline[j], gexp));
+            bline[j] = CLIP(bmult * pow_F(bline[j], bexp));
         }
     }
 }

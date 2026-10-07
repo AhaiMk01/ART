@@ -1,21 +1,20 @@
-/* -*- C++ -*-
- *  This file is part of ART.
+/*
+ *  This file is part of RawTherapee.
  *
  *  Copyright (c) 2019 Alberto Romei <aldrop8@gmail.com>
- *  Copyright (c) 2019-2026 Alberto Griggio <alberto.griggio@gmail.com>
  *
- *  ART is free software: you can redistribute it and/or modify
+ *  RawTherapee is free software: you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
  *  the Free Software Foundation, either version 3 of the License, or
  *  (at your option) any later version.
  *
- *  ART is distributed in the hope that it will be useful,
+ *  RawTherapee is distributed in the hope that it will be useful,
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *  GNU General Public License for more details.
  *
  *  You should have received a copy of the GNU General Public License
- *  along with ART.  If not, see <https://www.gnu.org/licenses/>.
+ *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <iomanip>
 
@@ -292,6 +291,8 @@ FilmNegative::FilmNegative()
       blueBalance(createBalanceAdjuster(
           this, M("TP_FILMNEGATIVE_BLUEBALANCE"), -3.0, 3.0, 0.0,
           "circle-blue-small.svg", "circle-yellow-small.svg")), // blue balance
+      inputGamma(createAdjuster(this, M("TP_FILMNEGATIVE_INPUT_GAMMA"), 0.5,
+                                2.8, 0.01, 1.0)),
       densityGamma(createAdjuster(this, M("TP_FILMNEGATIVE_DENSITY_GAMMA"), 0.1,
                                   4.0, 0.01, 1.0)),
       densityDmax(createAdjuster(this, M("TP_FILMNEGATIVE_DENSITY_DMAX"), 0.0,
@@ -354,6 +355,7 @@ FilmNegative::FilmNegative()
     filmType->show();
 
     pack_start(*densityGamma, Gtk::PACK_SHRINK, 0);
+    pack_start(*inputGamma, Gtk::PACK_SHRINK, 0);
     pack_start(*densityDmax, Gtk::PACK_SHRINK, 0);
     pack_start(*channelGammaR, Gtk::PACK_SHRINK, 0);
     pack_start(*channelGammaG, Gtk::PACK_SHRINK, 0);
@@ -516,6 +518,7 @@ void FilmNegative::read(const art::engine::procparams::ProcParams *pp)
     blueRatio->setValue(pp->filmNegative.blueRatio);
 
     densityGamma->setValue(pp->filmNegative.densityGamma);
+    inputGamma->setValue(pp->filmNegative.inputGamma);
     densityDmax->setValue(pp->filmNegative.densityDmax);
     channelGammaR->setValue(pp->filmNegative.channelGamma[0]);
     channelGammaG->setValue(pp->filmNegative.channelGamma[1]);
@@ -523,10 +526,10 @@ void FilmNegative::read(const art::engine::procparams::ProcParams *pp)
     rgbGainR->setValue(pp->filmNegative.rgbGains[0]);
     rgbGainG->setValue(pp->filmNegative.rgbGains[1]);
     rgbGainB->setValue(pp->filmNegative.rgbGains[2]);
-    outputBlackOffset->setValue(pp->filmNegative.outputBlackOffset);
     targetMode->set_active(CLAMP((int)pp->filmNegative.targetMode, 0, 2));
     cineonPrimaries->set_text(pp->filmNegative.cineonPrimaries);
     cineonReferenceWhite->setValue(pp->filmNegative.cineonReferenceWhite);
+    outputBlackOffset->setValue(pp->filmNegative.outputBlackOffset);
 
     refInputValues = pp->filmNegative.refInput;
 
@@ -565,6 +568,7 @@ void FilmNegative::write(art::engine::procparams::ProcParams *pp)
     pp->filmNegative.blueRatio = blueRatio->getValue();
 
     pp->filmNegative.densityGamma = densityGamma->getValue();
+    pp->filmNegative.inputGamma = inputGamma->getValue();
     pp->filmNegative.densityDmax = densityDmax->getValue();
     pp->filmNegative.channelGamma[0] = channelGammaR->getValue();
     pp->filmNegative.channelGamma[1] = channelGammaG->getValue();
@@ -601,6 +605,7 @@ void FilmNegative::setDefaults(
     blueRatio->setValue(defParams->filmNegative.blueRatio);
 
     densityGamma->setValue(defParams->filmNegative.densityGamma);
+    inputGamma->setValue(defParams->filmNegative.inputGamma);
     densityDmax->setValue(defParams->filmNegative.densityDmax);
     channelGammaR->setValue(defParams->filmNegative.channelGamma[0]);
     channelGammaG->setValue(defParams->filmNegative.channelGamma[1]);
@@ -608,10 +613,10 @@ void FilmNegative::setDefaults(
     rgbGainR->setValue(defParams->filmNegative.rgbGains[0]);
     rgbGainG->setValue(defParams->filmNegative.rgbGains[1]);
     rgbGainB->setValue(defParams->filmNegative.rgbGains[2]);
-    outputBlackOffset->setValue(defParams->filmNegative.outputBlackOffset);
     targetMode->set_active((int)defParams->filmNegative.targetMode);
     cineonPrimaries->set_text(defParams->filmNegative.cineonPrimaries);
     cineonReferenceWhite->setValue(defParams->filmNegative.cineonReferenceWhite);
+    outputBlackOffset->setValue(defParams->filmNegative.outputBlackOffset);
 
     initial_params = defParams->filmNegative;
 
@@ -645,15 +650,16 @@ void FilmNegative::adjusterChanged(Adjuster *a, double newval)
             listener->panelChanged(
                 evFilmNegativeCineon,
                 Glib::ustring::compose("%1", cineonReferenceWhite->getValue()));
-        } else if (a == densityGamma || a == densityDmax ||
+        } else if (a == inputGamma || a == densityGamma || a == densityDmax ||
                    a == channelGammaR || a == channelGammaG ||
                    a == channelGammaB || a == rgbGainR || a == rgbGainG ||
                    a == rgbGainB || a == outputBlackOffset) {
             listener->panelChanged(
                 evFilmNegativeDensity,
                 Glib::ustring::compose(
-                    "DG=%1 Dmax=%2 Off=%3", densityGamma->getValue(),
-                    densityDmax->getValue(), outputBlackOffset->getValue()));
+                    "IG=%1 DG=%2 Dmax=%3 Off=%4", inputGamma->getValue(),
+                    densityGamma->getValue(), densityDmax->getValue(),
+                    outputBlackOffset->getValue()));
         }
     }
 }
@@ -664,6 +670,7 @@ void FilmNegative::updateVisibility()
     if (m == Method::POWER_LAW) {
         filmTypeGrid->hide();
         densityGamma->hide();
+        inputGamma->hide();
         densityDmax->hide();
         channelGammaR->hide();
         channelGammaG->hide();
@@ -722,6 +729,7 @@ void FilmNegative::updateVisibility()
 
         filmTypeGrid->show();
         densityGamma->show();
+        inputGamma->show();
         FilmType ft = FilmType(filmType->get_active_row_number());
         if (ft == FilmType::NEGATIVE) {
             densityDmax->show();
@@ -1029,17 +1037,6 @@ void FilmNegative::toolReset(bool to_initial)
     }
     pp.filmNegative.enabled = getEnabled();
     read(&pp);
-}
-
-
-void FilmNegative::registerShortcuts(ToolShortcutsManager *mgr)
-{
-    mgr->addShortcut("tool.filmnegative.green_exponent", this, greenExp);
-    mgr->addShortcut("tool.filmnegative.red_ratio", this, redRatio);
-    mgr->addShortcut("tool.filmnegative.blue_ratio", this, blueRatio);
-    mgr->addShortcut("tool.filmnegative.output_level", this, outputLevel);
-    mgr->addShortcut("tool.filmnegative.green_balance", this, greenBalance);
-    mgr->addShortcut("tool.filmnegative.blue_balance", this, blueBalance);
 }
 
 
