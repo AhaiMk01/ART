@@ -1,21 +1,20 @@
-/* -*- C++ -*-
- *  This file is part of ART.
+/*
+ *  This file is part of RawTherapee.
  *
  *  Copyright (c) 2019 Alberto Romei <aldrop8@gmail.com>
- *  Copyright (c) 2019-2026 Alberto Griggio <alberto.griggio@gmail.com>
  *
- *  ART is free software: you can redistribute it and/or modify
+ *  RawTherapee is free software: you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
  *  the Free Software Foundation, either version 3 of the License, or
  *  (at your option) any later version.
  *
- *  ART is distributed in the hope that it will be useful,
+ *  RawTherapee is distributed in the hope that it will be useful,
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *  GNU General Public License for more details.
  *
  *  You should have received a copy of the GNU General Public License
- *  along with ART.  If not, see <https://www.gnu.org/licenses/>.
+ *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #pragma once
 
@@ -65,7 +64,6 @@ public:
     void toolReset(bool to_initial) override;
 
     void adjusterChanged(Adjuster *a, double newval) override;
-    void registerShortcuts(ToolShortcutsManager *mgr) override;
     void enabledChanged() override;
     void colorSpaceChanged();
     void methodChanged();
@@ -76,6 +74,8 @@ public:
     void matrixEdited();
     void calibrationNoteEdited();
     void applyMatrixPresetDisplay();
+    void paperCurveChanged();
+    void capturePaperBasis();
     void updateVisibility();
     void filmRefValuesChanged(const RGB &refInput,
                               const RGB &refOutput) override;
@@ -112,6 +112,7 @@ private:
     const art::engine::ProcEvent evFilmNegativeDensity;
     const art::engine::ProcEvent evFilmNegativeCineon;
     const art::engine::ProcEvent evFilmNegativeMatrix;
+    const art::engine::ProcEvent evFilmNegativeTarget;
     std::vector<art::engine::Coord> refSpotCoords;
 
     RGB refInputValues;
@@ -174,6 +175,9 @@ private:
     Gtk::Label *const matrixCustomNote;
     Gtk::Entry *const matrixCoeffs;
     Gtk::Entry *const calibrationNote;
+    MyComboBoxText *const paperCurve;
+    Gtk::Grid *paperCurveGrid;
+    Glib::ustring paperBasisValue;
 
     Gtk::Widget *spotPickerBox;
     Gtk::Widget *refSpotPickerBox;

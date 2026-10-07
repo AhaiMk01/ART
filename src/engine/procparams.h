@@ -1,22 +1,21 @@
 /* -*- C++ -*-
  *
- *  This file is part of ART.
+ *  This file is part of RawTherapee.
  *
  *  Copyright (c) 2004-2010 Gabor Horvath <hgabor@rawtherapee.com>
- *  Copyright (c) 2017-2026 Alberto Griggio <alberto.griggio@gmail.com>
  *
- *  ART is free software: you can redistribute it and/or modify
+ *  RawTherapee is free software: you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
  *  the Free Software Foundation, either version 3 of the License, or
  *  (at your option) any later version.
  *
- *  ART is distributed in the hope that it will be useful,
+ *  RawTherapee is distributed in the hope that it will be useful,
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *  GNU General Public License for more details.
  *
  *  You should have received a copy of the GNU General Public License
- *  along with ART.  If not, see <http://www.gnu.org/licenses/>.
+ *  along with RawTherapee.  If not, see <http://www.gnu.org/licenses/>.
  */
 #pragma once
 
@@ -789,16 +788,16 @@ struct LogEncodingParams {
     bool operator!=(const LogEncodingParams &other) const;
 };
 
-struct DynamicRangeCompressionParams {
+struct FattalToneMappingParams {
     bool enabled;
     int threshold;
     int amount;
     bool satcontrol;
 
-    DynamicRangeCompressionParams();
+    FattalToneMappingParams();
 
-    bool operator==(const DynamicRangeCompressionParams &other) const;
-    bool operator!=(const DynamicRangeCompressionParams &other) const;
+    bool operator==(const FattalToneMappingParams &other) const;
+    bool operator!=(const FattalToneMappingParams &other) const;
 };
 
 struct ToneEqualizerParams {
@@ -1325,9 +1324,6 @@ struct ColorCorrectionParams: public MaskableParams {
     std::vector<Mask> masks;
     int showMask;
     int selectedRegion;
-    // if true, the guides given to CTL scripts are not spatially filtered.
-    // Only settable via the sidecar file, not in the GUI
-    bool disable_spatial_guides;
 
     ColorCorrectionParams();
     bool operator==(const ColorCorrectionParams &other) const;
@@ -1572,7 +1568,8 @@ struct FilmNegativeParams {
     double outputBlackOffset;
 
     // Export target. The density tool always writes linear RGB; CINEON is
-    // applied only when saving a 16-bit integer TIFF.
+    // applied only when saving a 16-bit integer TIFF. PAPER applies the
+    // reference print curve before the exponential conversion.
     enum class TargetMode { LINEAR = 0, PAPER, CINEON };
     TargetMode targetMode;
     // Empty means the working profile selected at export.
@@ -1588,6 +1585,10 @@ struct FilmNegativeParams {
                                    ColorSpace colorSpace,
                                    const ColorManagementParams &icm,
                                    Glib::ustring &message);
+    // Stable curve identifier. Inactive unless targetMode is PAPER.
+    Glib::ustring paperCurve;
+    // "input" or "working", or empty when unbound. Mismatch skips paper.
+    Glib::ustring paperBasis;
 
     FilmNegativeParams();
 
@@ -1615,7 +1616,7 @@ public:
     DenoiseParams denoise; ///< Directional Pyramid denoising parameters
     TextureBoostParams
         textureBoost; ///< Edge Preserving Decomposition parameters
-    DynamicRangeCompressionParams drcompression; ///< Dynamic Range Compression
+    FattalToneMappingParams fattal; ///< Dynamic Range Compression
     LogEncodingParams logenc;
     ToneEqualizerParams toneEqualizer;
     CropParams crop;              ///< Crop parameters
