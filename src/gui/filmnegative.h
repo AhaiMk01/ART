@@ -157,6 +157,7 @@ private:
     Adjuster *const rgbGainR;
     Adjuster *const rgbGainG;
     Adjuster *const rgbGainB;
+    Adjuster *const outputBlackOffset;
 
     MyComboBoxText *const targetMode;
     Gtk::Grid *targetModeGrid;

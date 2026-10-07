@@ -479,6 +479,11 @@ class FilmNegative(CompactModel):
         "[r, g, b]: per-channel density contrast slopes (0.5 to 2.0)",
         default=[1.0, 1.0, 1.0],
     )
+    output_black_offset: float | None = F(
+        "OutputBlackOffset",
+        "Subtracted from normalized linear output after density conversion, then floored at 0",
+        ge=0.0, le=0.05, default=0.0,
+    )
     target_mode: Literal["linear", "paper", "cineon"] | None = F(
         "TargetMode",
         "Export target: linear (stored 0), paper (stored 1) or cineon (stored 2). "

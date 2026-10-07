@@ -2702,6 +2702,7 @@ FilmNegativeParams::FilmNegativeParams()
       colorSpace(ColorSpace::WORKING), backCompat(BackCompat::CURRENT),
       densityGamma(1.0), densityDmax(2.5), rgbGains({0.0, 0.0, 0.0}),
       channelGamma({1.0, 1.0, 1.0}),
+      outputBlackOffset(0.0),
       targetMode(TargetMode::LINEAR), cineonPrimaries(),
       cineonReferenceWhite(1.0)
 {
@@ -2735,6 +2736,7 @@ bool FilmNegativeParams::operator==(const FilmNegativeParams &other) const
            densityGamma == other.densityGamma &&
            densityDmax == other.densityDmax && rgbGains == other.rgbGains &&
            channelGamma == other.channelGamma &&
+           outputBlackOffset == other.outputBlackOffset &&
            targetMode == other.targetMode &&
            cineonPrimaries == other.cineonPrimaries &&
            cineonReferenceWhite == other.cineonReferenceWhite;
@@ -4057,6 +4059,8 @@ int ProcParams::save(ProgressListener *pl, bool save_general, KeyFile &keyFile,
                 std::vector<double> cg(filmNegative.channelGamma.begin(),
                                        filmNegative.channelGamma.end());
                 saveToKeyfile("Film Negative", "ChannelGamma", cg, keyFile);
+                saveToKeyfile("Film Negative", "OutputBlackOffset",
+                              filmNegative.outputBlackOffset, keyFile);
             }
             saveToKeyfile("Film Negative", "TargetMode",
                           toUnderlying(filmNegative.targetMode), keyFile);
@@ -6301,6 +6305,8 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                     filmNegative.channelGamma[1] = v[1];
                     filmNegative.channelGamma[2] = v[2];
                 }
+                assignFromKeyfile(keyFile, "Film Negative", "OutputBlackOffset",
+                                  filmNegative.outputBlackOffset);
             } else {
                 filmNegative.method = FilmNegativeParams::Method::POWER_LAW;
             }

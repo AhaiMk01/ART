@@ -1559,6 +1559,7 @@ struct FilmNegativeParams {
     double densityDmax;
     std::array<double, 3> rgbGains;
     std::array<double, 3> channelGamma;
+    double outputBlackOffset;
 
     // Export target. The density tool always writes linear RGB; CINEON is
     // applied only when saving a 16-bit integer TIFF.

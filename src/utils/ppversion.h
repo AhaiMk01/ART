@@ -10,7 +10,7 @@ namespace art { namespace utils {
 /*
   Log of version changes
   1047  2026-10-07
-        film negative: Cineon target, primaries and reference white
+        film negative: Cineon target, primaries and reference white; output black offset subtracted in normalized linear
   1046  2026-10-07
         film negative: core density inversion engine and parameters
   1045  2026-05-25

@@ -1646,6 +1646,7 @@ TP_FILMNEGATIVE_TARGET_CINEON;Cineon
 TP_FILMNEGATIVE_CINEON_PRIMARIES;Cineon primaries
 TP_FILMNEGATIVE_CINEON_PRIMARIES_TOOLTIP;Colour primaries for a Cineon export. Leave empty to use the current working profile.
 TP_FILMNEGATIVE_CINEON_REFWHITE;Cineon reference white
+TP_FILMNEGATIVE_OUTPUT_BLACK_OFFSET;Output black offset
 TP_FILMNEGATIVE_PICK;Pick neutral spots
 TP_FILMNEGATIVE_RED;Red ratio
 TP_FILMNEGATIVE_COLORSPACE;Inversion color space:
