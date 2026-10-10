@@ -410,9 +410,16 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
                         params.filmNegative.refInput,
                         params.filmNegative.refOutput);
                 }
+                if (ipf.filmNegativeContractFailed()) {
+                    return;
+                }
             }
             if (!converted) {
                 imgsrc->convertColorSpace(orig_prev, params.icm, currWB);
+            }
+            if (!ipf.filmNegativeApplyLut(
+                    orig_prev, FilmNegativeParams::CineonLUTStage::BEFORE_GRADE)) {
+                return;
             }
 
             if (size_t bad = orig_prev->sanitize()) {

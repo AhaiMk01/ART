@@ -603,7 +603,7 @@ void ImProcFunctions::setShowSharpeningMask(bool yes)
 
 namespace {
 
-constexpr int NUM_PIPELINE_STEPS = 23;
+constexpr int NUM_PIPELINE_STEPS = 24;
 
 } // namespace
 
