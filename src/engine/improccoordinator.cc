@@ -417,10 +417,6 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             if (!converted) {
                 imgsrc->convertColorSpace(orig_prev, params.icm, currWB);
             }
-            if (!ipf.filmNegativeApplyLut(
-                    orig_prev, FilmNegativeParams::CineonLUTStage::BEFORE_GRADE)) {
-                return;
-            }
 
             if (size_t bad = orig_prev->sanitize()) {
                 if (settings->verbose) {

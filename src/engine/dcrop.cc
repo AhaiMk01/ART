@@ -302,16 +302,6 @@ void Crop::updateImpl(int todo)
     bool show_denoise =
         params.denoise.enabled && (skip == 1 || art::gui::options.denoiseZoomedOut);
 
-    // Denoise the negative before the film conversion (see simpleprocess.cc
-    // stage_denoise). The result is cached in origCrop, so the denoise stage
-    // below is skipped and a denoise change re-runs M_INIT.
-    const bool denoise_first = params.filmNegative.enabled &&
-                               params.filmNegative.denoiseBeforeInversion &&
-                               params.denoise.enabled;
-    if (denoise_first && (todo & M_LINDENOISE)) {
-        todo |= M_INIT;
-    }
-
     const auto invert_negative = [&](Imagefloat *img) -> bool {
         bool converted = false;
         if (params.filmNegative.enabled) {
@@ -320,28 +310,6 @@ void Crop::updateImpl(int todo)
                 converted = true;
                 parent->imgsrc->convertColorSpace(
                     img, params.icm, parent->currWB);
-            }
-            if (denoise_first && show_denoise) {
-                parent->ipf.denoiseComputeParams(parent->imgsrc,
-                                                 parent->currWB,
-                                                 parent->denoiseInfoStore,
-                                                 params.denoise);
-                if ((!isDetailWindow) && parent->adnListener) {
-                    parent->adnListener->chromaChanged(
-                        params.denoise.chrominance,
-                        params.denoise.chrominanceRedGreen,
-                        params.denoise.chrominanceBlueYellow);
-                }
-                parent->ipf.denoise(parent->imgsrc, parent->currWB, img,
-                                    params.denoise);
-                if (parent->adnListener &&
-                    params.denoise.chrominanceMethod ==
-                        DenoiseParams::ChrominanceMethod::AUTOMATIC) {
-                    parent->adnListener->chromaChanged(
-                        params.denoise.chrominance,
-                        params.denoise.chrominanceRedGreen,
-                        params.denoise.chrominanceBlueYellow);
-                }
             }
             parent->ipf.filmNegativeProcess(img, img, params.filmNegative,
                                             params.raw, parent->imgsrc,
@@ -353,8 +321,7 @@ void Crop::updateImpl(int todo)
         if (!converted) {
             parent->imgsrc->convertColorSpace(img, params.icm, parent->currWB);
         }
-        return parent->ipf.filmNegativeApplyLut(
-            img, FilmNegativeParams::CineonLUTStage::BEFORE_GRADE);
+        return true;
     };
 
     if (todo & M_INIT) {
@@ -387,7 +354,7 @@ void Crop::updateImpl(int todo)
         hdr_base_crop = denoiseCrop;
         baseCrop = denoiseCrop;
 
-        if (show_denoise && !denoise_first) {
+        if (show_denoise) {
             parent->ipf.denoiseComputeParams(parent->imgsrc, parent->currWB,
                                              parent->denoiseInfoStore,
                                              params.denoise);
