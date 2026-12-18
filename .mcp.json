@@ -6,7 +6,7 @@
     },
     "art-live": {
       "command": "uv",
-      "args": ["run", "--directory", "tools/art-mcp", "art-mcp-live"]
+      "args": ["run", "--no-project", "python", "tools/mcp/art_mcp_server.py"]
     }
   }
 }

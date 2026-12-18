@@ -998,6 +998,134 @@ GUI_ONLY = {"art_open_directory", "art_get_directory", "art_set_rating",
             "art_set_color_label", "art_session"}
 SERVER_ONLY = {"art_save", "art_export"}
 
+# --- fork extensions ---
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def t_sample_spots(a):
+    spots = a.get("spots")
+    if not isinstance(spots, list) or not (1 <= len(spots) <= 64):
+        raise ArtError("`spots` must be a list of 1..64 {x, y} objects")
+    size = a.get("size", 32)
+    if not _is_int(size) or size < 1:
+        raise ArtError("`size` must be an integer >= 1")
+    space = a.get("space", "working")
+    if space not in ("working", "input", "camera"):
+        raise ArtError("`space` must be 'working', 'input', or 'camera'")
+    stage = a.get("stage", "source")
+    if stage not in ("source", "converted"):
+        raise ArtError("`stage` must be 'source' or 'converted'")
+    coords = []
+    for i, s in enumerate(spots):
+        if not isinstance(s, dict) or not _is_int(s.get("x")) or not _is_int(s.get("y")):
+            raise ArtError("spot %d must have integer x and y" % i)
+        coords.extend([s["x"], s["y"]])
+    args = ["sample-spots", size, space] + coords
+    if stage != "source":
+        args += ["--stage", stage]
+    return [text(json.dumps(run_cmd(*args), ensure_ascii=False, indent=1))]
+
+
+def _parse_region(region):
+    if isinstance(region, str):
+        parts = region.split(",")
+        if len(parts) != 4:
+            raise ArtError("`region` must have four numbers x0,y0,x1,y1")
+        try:
+            vals = [float(p.strip()) for p in parts]
+        except ValueError:
+            raise ArtError("`region` must contain four numbers in 0..1")
+    elif isinstance(region, dict):
+        vals = [region.get(k) for k in ("x0", "y0", "x1", "y1")]
+        if not all(_is_num(v) for v in vals):
+            raise ArtError("`region` object must have numeric x0, y0, x1, y1")
+        vals = [float(v) for v in vals]
+    elif isinstance(region, (list, tuple)) and len(region) == 4 and all(_is_num(v) for v in region):
+        vals = [float(v) for v in region]
+    else:
+        raise ArtError("`region` must be [x0, y0, x1, y1], {x0, y0, x1, y1}, or 'x0,y0,x1,y1'")
+    if any(not (0.0 <= v <= 1.0) for v in vals):
+        raise ArtError("`region` coordinates must be fractions in 0..1")
+    if not (vals[0] < vals[2] and vals[1] < vals[3]):
+        raise ArtError("`region` requires x0 < x1 and y0 < y1")
+    return "%.6g,%.6g,%.6g,%.6g" % tuple(vals)
+
+
+def t_stage_stats(a):
+    stage = a.get("stage", "converted")
+    if stage != "converted":
+        raise ArtError("`stage` must be 'converted'")
+    bins = a.get("bins", 256)
+    if not _is_int(bins) or not (2 <= bins <= 1024):
+        raise ArtError("`bins` must be an integer from 2 to 1024")
+    maxsize = a.get("maxsize", 0)
+    if not _is_int(maxsize) or maxsize < 0:
+        raise ArtError("`maxsize` must be an integer >= 0")
+    args = ["stage-stats", "--stage", stage, "--bins", bins, "--maxsize", maxsize]
+    region = a.get("region")
+    if region is not None:
+        args += ["--region", _parse_region(region)]
+    preview_path = a.get("preview_path")
+    if preview_path is not None:
+        if not isinstance(preview_path, str) or not preview_path or not os.path.isabs(preview_path):
+            raise ArtError("`preview_path` must be an absolute path")
+        args += ["--preview", preview_path]
+    return [text(json.dumps(run_cmd(*args), ensure_ascii=False, indent=1))]
+
+
+def t_queue_start(a):
+    require_gui("art_queue_start")
+    return [text(json.dumps(run_cmd("queue-start"), ensure_ascii=False, indent=1))]
+
+
+def t_queue_status(a):
+    require_gui("art_queue_status")
+    return [text(json.dumps(run_cmd("queue-status"), ensure_ascii=False, indent=1))]
+
+
+_FORK_TOOLS = [
+    ("art_sample_spots", "Sample linear RGB squares of the visible image (1..64 {x, y} "
+     "points in full-image pixels). space: 'working' (default), 'input', or 'camera'. "
+     "stage: 'source' (default, pre-inversion) or 'converted' (post film-negative conversion). "
+     "Returns JSON spot values.",
+     _obj({"spots": {"type": "array", "minItems": 1, "maxItems": 64,
+                     "items": _obj({"x": {"type": "integer"}, "y": {"type": "integer"}},
+                                   ["x", "y"])},
+           "size": {"type": "integer", "minimum": 1, "default": 32},
+           "space": {"type": "string", "enum": ["working", "input", "camera"],
+                     "default": "working"},
+           "stage": {"type": "string", "enum": ["source", "converted"],
+                     "default": "source"}}, ["spots"]),
+     t_sample_spots),
+    ("art_stage_stats", "Whole-image float statistics and histogram of a pipeline stage "
+     "(server backend only). stage: 'converted' (default); bins: 2..1024 (default 256); "
+     "maxsize: longest edge downscale or 0 for full resolution; region: optional [x0,y0,x1,y1] "
+     "fractions in 0..1; preview_path: optional absolute path for a diagnostic JPEG.",
+     _obj({"stage": {"type": "string", "enum": ["converted"], "default": "converted"},
+           "bins": {"type": "integer", "minimum": 2, "maximum": 1024, "default": 256},
+           "maxsize": {"type": "integer", "minimum": 0, "default": 0},
+           "region": {"type": "array", "minItems": 4, "maxItems": 4,
+                      "items": {"type": "number", "minimum": 0, "maximum": 1}},
+           "preview_path": {"type": "string"}}),
+     t_stage_stats),
+    ("art_queue_start", "Start ART's batch export queue (GUI backend only). Returns JSON "
+     "with running and already_running flags.",
+     _obj({}), t_queue_start),
+    ("art_queue_status", "Inspect ART's batch export queue state and entries (GUI backend "
+     "only). Returns JSON.",
+     _obj({}), t_queue_status),
+]
+TOOLS.extend(_FORK_TOOLS)
+TOOL_MAP.update({n: (d, s, f) for n, d, s, f in _FORK_TOOLS})
+GUI_ONLY.update({"art_queue_start", "art_queue_status"})
+SERVER_ONLY.add("art_stage_stats")
+# --- end fork extensions ---
+
 
 def tools_for_backend():
     try:

@@ -1,8 +1,40 @@
 {
  "groups": {
+  "Film Negative": [
+   "Method",
+   "FormatVersion",
+   "Enabled",
+   "FilmType",
+   "RedRatio",
+   "GreenExponent",
+   "BlueRatio",
+   "RedBase",
+   "GreenBase",
+   "BlueBase",
+   "ColorSpace",
+   "RefInput",
+   "RefOutput",
+   "BackCompat",
+   "InputGamma",
+   "NamiColorInputGain",
+   "NamiColorMasterGain",
+   "NamiColorMasterShift",
+   "NamiColorFitBase",
+   "TransmissionFloor",
+   "Flare",
+   "NamiColorFitBaseAnchor",
+   "NamiColorBlack",
+   "NamiColorGain",
+   "NamiColorShift",
+   "MatrixPreset",
+   "Matrix",
+   "MatrixBasis",
+   "CalibrationNote",
+   "CineonReferenceWhite"
+  ],
   "Version": [
-   "AppVersion",
-   "Version"
+   "Version",
+   "AppVersion"
   ],
   "General": [
    "Rank",
@@ -415,19 +447,6 @@
    "PreBlackRed",
    "PreBlackGreen",
    "PreBlackBlue"
-  ],
-  "Film Negative": [
-   "Enabled",
-   "RedRatio",
-   "GreenExponent",
-   "BlueRatio",
-   "RedBase",
-   "GreenBase",
-   "BlueBase",
-   "ColorSpace",
-   "RefInput",
-   "RefOutput",
-   "BackCompat"
   ],
   "MetaData": [
    "Mode",
