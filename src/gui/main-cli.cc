@@ -351,14 +351,9 @@ public:
 
     void info(const Glib::ustring &msg)
     {
-        if (quiet_) {
-            return;
-        }
         MyMutex::MyLock l(mutex_);
         std::cout << "  " << msg << std::endl;
     }
-
-    void setQuiet(bool yes) { quiet_ = yes; }
 
     void msg(const Glib::ustring &msg)
     {
@@ -382,7 +377,6 @@ protected:
 private:
     int num_steps_;
     int percent_;
-    bool quiet_ = false;
 };
 
 // Receives image-source diagnostics without reporting numeric progress.
@@ -397,139 +391,6 @@ public:
         std::cerr << "Warning: " << msg << std::endl;
     }
 };
-
-// parse the argument of -x: <size>,<space>,<x1>,<y1>[,<x2>,<y2>...]
-bool parseSpotArg(const std::string &arg, art::engine::SpotRequest &req,
-                  std::string &err)
-{
-    std::vector<std::string> tok;
-    std::string cur;
-    for (char c : arg) {
-        if (c == ',') {
-            tok.push_back(cur);
-            cur.clear();
-        } else {
-            cur += c;
-        }
-    }
-    tok.push_back(cur);
-
-    auto to_int = [](const std::string &s, int &out) -> bool {
-        if (s.empty()) {
-            return false;
-        }
-        char *end = nullptr;
-        long v = strtol(s.c_str(), &end, 10);
-        if (*end != '\0' || v < -1000000 || v > 1000000) {
-            return false;
-        }
-        out = int(v);
-        return true;
-    };
-
-    if (tok.size() < 4 || tok.size() % 2 != 0) {
-        err = "expected <size>,<space>,<x1>,<y1>[,<x2>,<y2>...]";
-        return false;
-    }
-    if (!to_int(tok[0], req.size) || req.size < 2 || req.size > 256) {
-        err = "size must be an integer from 2 to 256";
-        return false;
-    }
-    if (tok[1] == "working") {
-        req.space = art::engine::SpotSpace::WORKING;
-        req.stage = art::engine::SpotStage::SOURCE;
-    } else if (tok[1] == "input") {
-        req.space = art::engine::SpotSpace::INPUT;
-        req.stage = art::engine::SpotStage::SOURCE;
-    } else if (tok[1] == "converted") {
-        req.space = art::engine::SpotSpace::WORKING;
-        req.stage = art::engine::SpotStage::CONVERTED;
-    } else {
-        err = "space must be \"working\", \"input\" or \"converted\"";
-        return false;
-    }
-    req.pos.clear();
-    for (size_t i = 2; i + 1 < tok.size(); i += 2) {
-        int x, y;
-        if (!to_int(tok[i], x) || !to_int(tok[i + 1], y)) {
-            err = "spot coordinates must be integers";
-            return false;
-        }
-        req.pos.push_back(std::make_pair(x, y));
-    }
-    if (req.pos.size() > 16) {
-        err = "at most 16 spots";
-        return false;
-    }
-    return true;
-}
-
-// parse the argument of -X:
-// <stage>,<bins>,<maxsize>[,<x0>,<y0>,<x1>,<y1>]
-bool parseStageStatsArg(const std::string &arg,
-                        art::engine::StageStatsRequest &req, std::string &err)
-{
-    std::vector<std::string> tok;
-    std::string cur;
-    for (char c : arg) {
-        if (c == ',') {
-            tok.push_back(cur);
-            cur.clear();
-        } else {
-            cur += c;
-        }
-    }
-    tok.push_back(cur);
-    if (tok.size() != 3 && tok.size() != 7) {
-        err = "expected <stage>,<bins>,<maxsize>[,<x0>,<y0>,<x1>,<y1>]";
-        return false;
-    }
-    if (tok[0] == "converted") {
-        req.stage = art::engine::SpotStage::CONVERTED;
-    } else {
-        err = "stage must be \"converted\"";
-        return false;
-    }
-    auto to_int = [](const std::string &s, int &out) -> bool {
-        if (s.empty()) {
-            return false;
-        }
-        char *end = nullptr;
-        long v = strtol(s.c_str(), &end, 10);
-        if (*end != '\0' || v < 0 || v > 1000000) {
-            return false;
-        }
-        out = int(v);
-        return true;
-    };
-    if (!to_int(tok[1], req.bins) || req.bins < 2 || req.bins > 1024) {
-        err = "bins must be an integer from 2 to 1024";
-        return false;
-    }
-    if (!to_int(tok[2], req.maxsize)) {
-        err = "maxsize must be a non-negative integer (0 = full resolution)";
-        return false;
-    }
-    req.hasRegion = tok.size() == 7;
-    if (req.hasRegion) {
-        double *dst[4] = {&req.x0, &req.y0, &req.x1, &req.y1};
-        for (int i = 0; i < 4; ++i) {
-            char *end = nullptr;
-            const std::string &s = tok[3 + i];
-            const double v = strtod(s.c_str(), &end);
-            if (s.empty() || *end != '\0' || !(v >= 0.0 && v <= 1.0)) {
-                err = "the region must be four fractions from 0 to 1";
-                return false;
-            }
-            *dst[i] = v;
-        }
-        if (!(req.x0 < req.x1 && req.y0 < req.y1)) {
-            err = "the region needs x0 < x1 and y0 < y1";
-            return false;
-        }
-    }
-    return true;
-}
 
 int processLineParams(int argc, char **argv)
 {
@@ -555,10 +416,6 @@ int processLineParams(int argc, char **argv)
     art::engine::RawDNGOptions dngOpts;
     dngOpts.neutral = true; // --dng-wb=neutral is the default
     unsigned errors = 0;
-    bool sampling = false;
-    bool stageStatsMode = false;
-    art::engine::SpotRequest spotReq;
-    art::engine::StageStatsRequest statsReq;
 
     for (int iArg = 1; iArg < argc; iArg++) {
         Glib::ustring currParam(argv[iArg]);
@@ -684,41 +541,6 @@ int processLineParams(int argc, char **argv)
 
             case 'd':
                 useDefault = true;
-                break;
-
-            case 'x': // spot sampling, no image output
-                if (iArg + 1 < argc) {
-                    iArg++;
-                    std::string err;
-                    if (!parseSpotArg(argv[iArg], spotReq, err)) {
-                        std::cerr << "Error: bad -x argument: " << err
-                                  << std::endl;
-                        return -3;
-                    }
-                    sampling = true;
-                } else {
-                    std::cerr << "Error: the -x switch requires a value."
-                              << std::endl;
-                    return -3;
-                }
-                break;
-
-            case 'X': // whole-image stage statistics, no image output
-                if (iArg + 1 < argc) {
-                    iArg++;
-                    std::string err;
-                    if (!parseStageStatsArg(argv[iArg], statsReq, err)) {
-                        std::cerr << "Error: bad -X argument: " << err
-                                  << std::endl;
-                        return -3;
-                    }
-                    sampling = true;
-                    stageStatsMode = true;
-                } else {
-                    std::cerr << "Error: the -X switch requires a value."
-                              << std::endl;
-                    return -3;
-                }
                 break;
 
             case 'q':
@@ -1066,14 +888,7 @@ int processLineParams(int argc, char **argv)
         }
     }
 
-    if (sampling && inputFiles.size() != 1) {
-        std::cerr << "Error: -x and -X need exactly one input image."
-                  << std::endl;
-        return -3;
-    }
-
     ConsoleProgressListener cpl(inputFiles.size() + 1);
-    cpl.setQuiet(sampling);
     art::engine::ProgressListener *pl = progress ? &cpl : nullptr;
     ConsoleWarningListener cwl;
 
@@ -1140,13 +955,13 @@ int processLineParams(int argc, char **argv)
             }
         }
 
-        if (!sampling && inputFile == outputFile) {
+        if (inputFile == outputFile) {
             cpl.error(
                 Glib::ustring::compose("cannot overwrite: %1", inputFile));
             continue;
         }
 
-        if (!sampling && !overwriteFiles &&
+        if (!overwriteFiles &&
             Glib::file_test(outputFile, Glib::FILE_TEST_EXISTS)) {
             cpl.error(Glib::ustring::compose(
                 "%1 already exists: use -Y option to overwrite. This image has "
@@ -1279,47 +1094,6 @@ int processLineParams(int argc, char **argv)
                 "impossible to create processing job for: %1", inputFile));
             ii->decreaseRef();
             continue;
-        }
-
-        if (sampling && stageStatsMode) {
-            if (!outputPath.empty() && !outputDirectory) {
-                statsReq.imagePath = outputPath.raw();
-            }
-            art::engine::StageStatsResult res;
-            bool ok = art::engine::stageStats(job, statsReq, res, errorCode);
-            art::engine::ProcessingJob::destroy(job);
-            ii->decreaseRef();
-            if (!ok) {
-                if (!res.error.empty()) {
-                    std::cerr << "Error: " << res.error << std::endl;
-                    return -3;
-                }
-                cpl.error(Glib::ustring::compose(
-                    "failure in stage statistics: %1", inputFile));
-                return -2;
-            }
-            std::cout << "ART-STAGESTATS " << art::engine::stageStatsJson(res)
-                      << std::endl;
-            return 0;
-        }
-
-        if (sampling) {
-            art::engine::SpotResult res;
-            bool ok = art::engine::sampleSpots(job, spotReq, res, errorCode);
-            art::engine::ProcessingJob::destroy(job);
-            ii->decreaseRef();
-            if (!ok) {
-                if (!res.error.empty()) {
-                    std::cerr << "Error: " << res.error << std::endl;
-                    return -3;
-                }
-                cpl.error(Glib::ustring::compose("failure in sampling: %1",
-                                                 inputFile));
-                return -2;
-            }
-            std::cout << "ART-SPOTS " << art::engine::spotResultJson(res)
-                      << std::endl;
-            return 0;
         }
 
         // Process the image and save it to disk

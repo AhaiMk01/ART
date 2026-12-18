@@ -1,33 +1,29 @@
 """Staged observation against the real engine (needs ART_DIR naming a build with
-art-cli ``-x converted`` and ``-X``): a small synthetic film negative of
-uniform patches, read at the pre-inversion source, the recovered linear
-working-space RGB and the 8-bit display, all through the
+libART ``sample-spots --stage converted`` and ``stage-stats``): a small synthetic
+film negative of uniform patches, read at the pre-inversion source, the
+recovered linear working-space RGB and the 8-bit display, all through the
 Render server.
 
 Skipped without ART_DIR; skipped too when that build has no staged sampling.
 """
 
-import json
 import os
-from pathlib import Path
 
 import pytest
 from mcp.client.client import Client
 from PIL import Image
-from test_integration_film_negative import CLI, run_cli
 
 from art_mcp import artdir, keyfile
-from art_mcp.backend import LibArtBackend
+from art_mcp.backend import BackendUnsupported, LibArtBackend
 from art_mcp.preview import PreviewFolder
 from art_mcp.render.server import build_server
 
-PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ART"
-ART_DIR = artdir.find_art_dir(None, os.environ, PROGRAM_FILES)
+ART_DIR = artdir.find_art_dir(None, os.environ, None) if os.environ.get("ART_DIR") else None
 LIBART = artdir.find_libart(ART_DIR) if ART_DIR else None
 
 pytestmark = [
     pytest.mark.anyio,
-    pytest.mark.skipif(CLI is None or LIBART is None, reason="ART_DIR does not name an ART build with libART"),
+    pytest.mark.skipif(LIBART is None, reason="ART_DIR does not name an ART build with libART"),
 ]
 
 PATCHES = [(32, 24, 16), (96, 48, 32), (128, 96, 48), (200, 160, 128)]
@@ -178,22 +174,25 @@ async def test_display_statistics_are_unchanged(server, scan):
     assert set(plain.structured_content) >= {"r", "g", "b", "lum", "width", "height"}
 
 
-def test_art_cli_prints_the_documented_lines(tmp_path, scan):
-    """The raw art-cli contract: ART-SPOTS stage/unit and the ART-STAGESTATS line."""
+def test_libart_returns_the_documented_stage_payloads(tmp_path, scan):
+    """The raw ServerCore/libART contract: sample-spots stage/unit and stage-stats."""
     profile = tmp_path / "p.arp"
     profile.write_text(keyfile.dumps({}))
-    spots = run_cli(["-a", "-x", "8,converted,16,16", "-p", str(profile), "-c", str(scan)], tmp_path)
-    if spots.returncode != 0:
-        pytest.skip("this ART has no staged sampling: " + (spots.stdout + spots.stderr)[:200])
-    line = next(line for line in spots.stdout.splitlines() if line.startswith("ART-SPOTS "))
-    payload = json.loads(line.removeprefix("ART-SPOTS "))
-    assert (payload["stage"], payload["unit"]) == ("converted", "linear_65535")
-    stats = run_cli(["-a", "-X", "converted,64,0", "-p", str(profile), "-c", str(scan)], tmp_path)
-    assert stats.returncode == 0, stats.stdout + stats.stderr
-    line = next(line for line in stats.stdout.splitlines() if line.startswith("ART-STAGESTATS "))
-    payload = json.loads(line.removeprefix("ART-STAGESTATS "))
-    assert payload["stage"] == "converted" and payload["range"] == [-6553.5, 131070]
-    assert len(payload["channels"]) == 3 and len(payload["channels"][0]["hist"]) == 64
+    backend = LibArtBackend.from_art_dir(ART_DIR)
+    try:
+        with backend.session(scan) as eng:
+            eng.run("open", str(scan))
+            eng.run("apply", str(profile))
+            try:
+                spots_payload = eng.run("sample-spots", "8", "working", "16", "16", "--stage", "converted")
+            except BackendUnsupported as e:
+                pytest.skip(f"this ART has no staged sampling: {e}")
+            assert (spots_payload["stage"], spots_payload["unit"]) == ("converted", "linear_65535")
+            stats_payload = eng.run("stage-stats", "--stage", "converted", "--bins", "64", "--maxsize", "0")
+            assert stats_payload["stage"] == "converted" and stats_payload["range"] == [-6553.5, 131070]
+            assert len(stats_payload["channels"]) == 3 and len(stats_payload["channels"][0]["hist"]) == 64
+    finally:
+        backend.close()
 
 
 @pytest.mark.parametrize("stage", ["converted"])

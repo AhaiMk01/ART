@@ -20,8 +20,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from art_mcp import artdir, keyfile
-from art_mcp.metadata import Exiftool
+from art_mcp import artdir, keyfile, metadata
+from art_mcp.backend import LibArtBackend
 from art_mcp.profile import WorkingChanges
 from art_mcp.schema import AdjustmentError, parse_adjustments
 
@@ -258,16 +258,24 @@ def test_real_raw_namicolor_typed_mask_changes_pixels_and_identity_preserves_the
     if not raw_source or not Path(raw_source).is_file():
         pytest.skip("ART_MCP_TEST_RAW does not name a real RAW")
     found = artdir.find_art_dir(None, os.environ, None)
-    exiftool = os.environ.get("ART_MCP_EXIFTOOL") or (artdir.find_exiftool(found) if found else None)
-    if not exiftool:
-        pytest.skip("exiftool not found beside ART-cli or via ART_MCP_EXIFTOOL")
+    if not found or not artdir.find_libart(found):
+        pytest.skip("libART not found beside ART-cli")
     raw = tmp_path / Path(raw_source).name
     shutil.copyfile(raw_source, raw)
     result, loaded = render(tmp_path, raw, {}, "raw-default")
     assert result.returncode == 0 and loaded is not None, result.stdout + result.stderr
     # Read ART's exported, normalized make/model, not an invented source identity.
-    metadata = Exiftool((str(exiftool),), timeout=60).read(tmp_path / "raw-default.jpg")
-    source = f"{metadata.make or ''} {metadata.model or ''}"
+    exported = tmp_path / "raw-default.jpg"
+    backend = LibArtBackend.from_art_dir(found)
+    try:
+        with backend.session(exported) as eng:
+            eng.run("open", str(exported))
+            meta = eng.run("get-metadata", "--no-edits")
+            info = eng.run("get-info")
+    finally:
+        backend.close()
+    parsed = metadata.parse_art_metadata(meta, info)
+    source = f"{parsed.make or ''} {parsed.model or ''}"
     if source == " ":
         source = "Unknown"
     identity = film(
