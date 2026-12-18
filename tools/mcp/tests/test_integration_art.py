@@ -11,7 +11,6 @@ from PIL import Image
 
 from art_mcp import artdir
 from art_mcp.backend import LibArtBackend
-from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder
 from art_mcp.render.server import build_server
 
@@ -19,7 +18,6 @@ PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ART
 ART_DIR = artdir.find_art_dir(None, os.environ, PROGRAM_FILES)
 LIBART = artdir.find_libart(ART_DIR) if ART_DIR else None
 RAW = os.environ.get("ART_MCP_TEST_RAW")
-EXIFTOOL = os.environ.get("ART_MCP_EXIFTOOL") or (artdir.find_exiftool(ART_DIR) if ART_DIR else None)
 
 pytestmark = [
     pytest.mark.anyio,
@@ -316,15 +314,12 @@ async def test_a_mask_shape_is_placed_in_percent_of_half_the_width(tmp_path):
 async def test_a_crop_of_the_reported_frame_size_covers_the_whole_frame(tmp_path):
     """inspect_image's frame_width/height are the space crop coordinates are in: a crop of exactly
     that size fits (and renders as the whole frame), one pixel more does not."""
-    if not EXIFTOOL:
-        pytest.skip("exiftool not found (beside ART-cli, or ART_MCP_EXIFTOOL)")
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     server = build_server(
         LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
-        exiftool=Exiftool((str(EXIFTOOL),), timeout=60),
     )
 
     async with Client(server) as client:

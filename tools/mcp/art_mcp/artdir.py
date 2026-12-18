@@ -29,14 +29,6 @@ LIBART_NAMES = {
     "macos": ("libART.dylib",),
     "linux": ("libART.so",),
 }
-EXIFTOOL_NAMES = {
-    "windows": ("exiftool.exe", "exiftool"),
-    "macos": ("exiftool",),
-    "linux": ("exiftool",),
-}
-# ART's Linux bundle (tools/linux/bundle_ART.py) keeps exiftool in lib/exiftool
-# of the install folder, next to the ART-cli wrapper script.
-BUNDLED_EXIFTOOL_SUBDIR = Path("lib") / "exiftool"
 # Markers that identify ART's data directory (data_dir for libART in-process).
 DATA_DIR_MARKERS = ("camconst.json", "iccprofiles")
 
@@ -163,20 +155,6 @@ def windows_dll_dirs(lib_path: Path | None, env: Environ) -> list[Path]:
     return dirs
 
 
-def find_exiftool(folder: Path, system: str | None = None) -> Path | None:
-    """The exiftool in ``folder`` (ART's Windows release ships one beside
-    ART-cli, its Linux bundle one under ``lib/exiftool``)."""
-    system = system or host_system()
-    for name in EXIFTOOL_NAMES[system]:
-        if (folder / name).is_file():
-            return folder / name
-    if system != "windows":
-        for name in EXIFTOOL_NAMES[system]:
-            if (folder / BUNDLED_EXIFTOOL_SUBDIR / name).is_file():
-                return folder / BUNDLED_EXIFTOOL_SUBDIR / name
-    return None
-
-
 def _version_key(folder: Path) -> tuple[int, ...]:
     try:
         return tuple(int(part) for part in folder.name.split("."))
@@ -194,14 +172,13 @@ def _home(env: Environ, home: Path | None) -> Path:
 
 
 def standard_dirs(system: str, env: Environ, home: Path | None = None, root: Path | None = None) -> list[Path]:
-    """Where ART (and exiftool) are usually installed outside PATH, most
-    preferred first. ``root`` stands in for ``/`` so tests need no real
-    install. Windows has none (see ``windows_install_root``).
+    """Where ART is usually installed outside PATH, most preferred first.
+    ``root`` stands in for ``/`` so tests need no real install. Windows has
+    none (see ``windows_install_root``).
 
     macOS: ``ART.app`` in /Applications and ~/Applications. The bundle script
     (tools/osx/macosx_bundle.sh) puts ART-cli in ``Contents/Frameworks`` (a
-    ``cmake install`` bundle has it in ``Contents/MacOS``). Exiftool comes from
-    its own pkg (/usr/local/bin), Homebrew or MacPorts, not from the bundle.
+    ``cmake install`` bundle has it in ``Contents/MacOS``).
 
     Linux: the usual prefixes, then ``/opt/ART*`` bundles (newest first)."""
     base = root if root is not None else Path("/")
@@ -292,39 +269,6 @@ def locate_libart(
             return find_libart(max(installs, key=_version_key), system)
     for folder in standard_dirs(system, env, home, root):
         found = find_libart(folder, system)
-        if found:
-            return found
-    return None
-
-
-def locate_exiftool(
-    art_dir: Path | None,
-    env: Environ,
-    program_files: Path | None,
-    *,
-    system: str | None = None,
-    home: Path | None = None,
-    root: Path | None = None,
-) -> Path | None:
-    """exiftool, looked for apart from ART-cli (a fork build has none): beside
-    ART-cli in ``art_dir`` first, else on PATH, else beside the newest
-    versioned folder under ``program_files`` that has one, else in the
-    system's usual locations (``standard_dirs``)."""
-    system = system or host_system()
-    if art_dir is not None:
-        found = find_exiftool(art_dir, system)
-        if found:
-            return found
-    for entry in _path_dirs(env):
-        found = find_exiftool(entry, system)
-        if found:
-            return found
-    if program_files is not None and program_files.is_dir():
-        installs = [d for d in program_files.iterdir() if find_exiftool(d, system)]
-        if installs:
-            return find_exiftool(max(installs, key=_version_key), system)
-    for folder in standard_dirs(system, env, home, root):
-        found = find_exiftool(folder, system)
         if found:
             return found
     return None

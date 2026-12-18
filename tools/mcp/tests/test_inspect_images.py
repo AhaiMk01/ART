@@ -1,8 +1,6 @@
-"""inspect_images on both servers: many images in one call, exiftool run once."""
+"""inspect_images on both servers: many images in one call via ART get-metadata."""
 
 import json
-import sys
-from pathlib import Path
 
 import pytest
 from fake_backend import FakeArtBackend
@@ -11,18 +9,16 @@ from mcp.client.client import Client
 
 from art_mcp.backend import BackendCommandError
 from art_mcp.live.server import build_server as build_live_server
-from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder
 from art_mcp.render.server import build_server as build_render_server
 
 pytestmark = pytest.mark.anyio
 
-FAKE_EXIFTOOL = Path(__file__).with_name("fake_exiftool.py")
-EXIFTOOL = Exiftool((sys.executable, str(FAKE_EXIFTOOL)))
-
 # A negative photographed on a light table: the Sony records no aperture for a manual lens.
-SCAN = {"Make": "SONY", "Model": "ILCE-7M3", "ISO": 100, "FNumber": 0, "ExposureTime": 0.625,
-        "ImageWidth": 6048, "ImageHeight": 4024, "Software": "v1"}  # fmt: skip
+SCAN = {
+    "Make": "SONY", "Model": "ILCE-7M3", "ISO": 100, "FNumber": 0, "ExposureTime": 0.625,
+    "ImageWidth": 6048, "ImageHeight": 4024, "Software": "v1",
+}  # fmt: skip
 SHUTTERS = (0.625, 0.5, 0.8)
 
 
@@ -45,14 +41,6 @@ def roll(tmp_path):
     return frames
 
 
-@pytest.fixture
-def exiftool_runs(tmp_path, monkeypatch):
-    """A function giving the files each exiftool run was asked for."""
-    log = tmp_path / "exiftool-runs.log"
-    monkeypatch.setenv("FAKE_EXIFTOOL_LOG", str(log))
-    return lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-
-
 def paths(frames):
     return [str(f) for f in frames]
 
@@ -60,12 +48,10 @@ def paths(frames):
 # -- Render ------------------------------------------------------------------
 
 
-def render_server(tmp_path, *, exiftool=EXIFTOOL, backend=None):
+def render_server(tmp_path, *, backend=None):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
-    return build_render_server(
-        backend or FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"), exiftool=exiftool
-    )
+    return build_render_server(backend or FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"))
 
 
 async def open_all(client, frames):
@@ -74,10 +60,11 @@ async def open_all(client, frames):
         assert not opened.is_error, opened.content
 
 
-async def test_render_reads_every_open_frame_with_one_exiftool_run(tmp_path, roll, exiftool_runs):
-    async with Client(render_server(tmp_path)) as client:
-        await open_all(client, roll)  # each open_image reads its own summary
-        before = len(exiftool_runs())
+async def test_render_reads_every_open_frame_via_get_metadata(tmp_path, roll):
+    backend = FakeArtBackend()
+    async with Client(render_server(tmp_path, backend=backend)) as client:
+        await open_all(client, roll)
+        backend.reset_calls()
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
 
     assert not result.is_error, result.content
@@ -86,8 +73,7 @@ async def test_render_reads_every_open_frame_with_one_exiftool_run(tmp_path, rol
     assert [i["metadata"]["shutter_seconds"] for i in data["items"]] == list(SHUTTERS)
     assert all(i["error"] is None for i in data["items"]) and data["failed"] == 0
     assert (data["items"][0]["metadata"]["iso"], data["items"][0]["metadata"]["aperture"]) == (100, None)
-    runs = exiftool_runs()[before:]
-    assert [[Path(p).name for p in run] for run in runs] == [[f.name for f in roll]]  # one run for all three
+    assert len(backend.calls_for("get-metadata")) == 3
 
 
 async def test_render_returns_the_requested_tags_per_frame(tmp_path, roll):
@@ -98,10 +84,11 @@ async def test_render_returns_the_requested_tags_per_frame(tmp_path, roll):
     assert [i["metadata"]["tags"] for i in result.structured_content["items"]] == [{"Software": "v1"}] * 3
 
 
-async def test_render_a_frame_that_is_not_open_is_its_own_error(tmp_path, roll, exiftool_runs):
-    async with Client(render_server(tmp_path)) as client:
+async def test_render_a_frame_that_is_not_open_is_its_own_error(tmp_path, roll):
+    backend = FakeArtBackend()
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, roll[:1] + roll[2:])
-        before = len(exiftool_runs())
+        backend.reset_calls()
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
 
     assert not result.is_error, result.content
@@ -109,11 +96,11 @@ async def test_render_a_frame_that_is_not_open_is_its_own_error(tmp_path, roll, 
     assert data["failed"] == 1
     assert data["items"][1]["metadata"] is None and data["items"][1]["error"].startswith("not_open:")
     assert [i["metadata"]["shutter_seconds"] for i in (data["items"][0], data["items"][2])] == [0.625, 0.8]
-    assert [Path(p).name for p in exiftool_runs()[before]] == ["FILM_1.ARW", "FILM_3.ARW"]  # the open ones only
+    assert [args[0] for args in backend.calls_for("open")] == [str(roll[0]), str(roll[2])]
 
 
-async def test_render_a_frame_exiftool_cannot_read_is_its_own_error(tmp_path, roll):
-    roll[1].with_name(roll[1].name + ".exif.json").unlink()  # the fake can't read it
+async def test_render_a_frame_that_cannot_read_metadata_is_its_own_error(tmp_path, roll):
+    roll[1].with_name(roll[1].name + ".exif.json").unlink()
     async with Client(render_server(tmp_path)) as client:
         await open_all(client, roll)
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
@@ -125,15 +112,16 @@ async def test_render_a_frame_exiftool_cannot_read_is_its_own_error(tmp_path, ro
     assert result.structured_content["failed"] == 1
 
 
-async def test_render_a_path_given_twice_is_answered_twice(tmp_path, roll, exiftool_runs):
-    async with Client(render_server(tmp_path)) as client:
+async def test_render_a_path_given_twice_is_answered_twice_with_one_read(tmp_path, roll):
+    backend = FakeArtBackend()
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, roll[:1])
-        before = len(exiftool_runs())
+        backend.reset_calls()
         result = await client.call_tool("inspect_images", {"paths": paths(roll[:1] * 2)})
 
     items = result.structured_content["items"]
     assert [i["metadata"]["shutter_seconds"] for i in items] == [0.625, 0.625]
-    assert len(exiftool_runs()[before]) == 1
+    assert len(backend.calls_for("get-metadata")) == 1
 
 
 async def test_render_frame_size_is_null_unless_asked(tmp_path, roll):
@@ -146,10 +134,10 @@ async def test_render_frame_size_is_null_unless_asked(tmp_path, roll):
     for item in result.structured_content["items"]:
         assert item["metadata"]["frame_width"] is None and item["metadata"]["frame_height"] is None
         assert (item["metadata"]["width"], item["metadata"]["height"]) == (6048, 4024)
-    assert backend.calls == []  # no backend call
+    assert backend.calls_for("apply") == []  # no working-profile frame probing
 
 
-async def test_render_frame_true_measures_each_frame_with_art_cli(tmp_path, roll):
+async def test_render_frame_true_measures_each_frame(tmp_path, roll):
     seen = []
 
     async def on_progress(progress, total, message):
@@ -157,8 +145,9 @@ async def test_render_frame_true_measures_each_frame_with_art_cli(tmp_path, roll
 
     async with Client(render_server(tmp_path)) as client:
         await open_all(client, roll)
-        result = await client.call_tool("inspect_images", {"paths": paths(roll), "frame": True},
-                                        progress_callback=on_progress)  # fmt: skip
+        result = await client.call_tool(
+            "inspect_images", {"paths": paths(roll), "frame": True}, progress_callback=on_progress
+        )
 
     assert not result.is_error, result.content
     for item in result.structured_content["items"]:
@@ -167,7 +156,7 @@ async def test_render_frame_true_measures_each_frame_with_art_cli(tmp_path, roll
     assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
 
 
-async def test_render_frame_true_runs_art_cli_only_for_frames_that_have_metadata(tmp_path, roll):
+async def test_render_frame_true_probes_only_frames_that_have_metadata(tmp_path, roll):
     backend = FakeArtBackend()
     roll[1].with_name(roll[1].name + ".exif.json").unlink()
     async with Client(render_server(tmp_path, backend=backend)) as client:
@@ -177,11 +166,12 @@ async def test_render_frame_true_runs_art_cli_only_for_frames_that_have_metadata
 
     items = result.structured_content["items"]
     assert items[1]["metadata"] is None and items[0]["metadata"]["frame_width"] == 6000
-    probed = {args[0] for args in backend.calls_for("open")}
-    assert probed == {str(roll[0]), str(roll[2])}
+    applied_images = {img for img, _ in backend.applied if img}
+    assert str(roll[1]) not in applied_images
+    assert {str(roll[0]), str(roll[2])} <= applied_images
 
 
-async def test_render_frame_stays_null_when_art_cli_cannot_measure_it(tmp_path, roll):
+async def test_render_frame_stays_null_when_get_info_cannot_measure_it(tmp_path, roll):
     backend = FakeArtBackend()
     async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, roll)
@@ -219,21 +209,10 @@ async def test_render_a_bad_tag_name_fails_the_call_even_when_no_frame_is_open(t
     assert result.is_error and "invalid_tag" in result.content[0].text
 
 
-async def test_render_without_exiftool_uses_libart_get_metadata(tmp_path, roll):
-    async with Client(render_server(tmp_path, exiftool=None)) as client:
-        await open_all(client, roll)
-        result = await client.call_tool("inspect_images", {"paths": paths(roll), "tags": ["Software"]})
-
-    assert not result.is_error, result.content
-    data = result.structured_content
-    assert [i["metadata"]["shutter_seconds"] for i in data["items"]] == list(SHUTTERS)
-    assert [i["metadata"]["tags"] for i in data["items"]] == [{"Software": "v1"}] * 3
-
-
-async def test_render_without_exiftool_or_get_metadata_is_metadata_unavailable(tmp_path, roll):
+async def test_render_without_get_metadata_is_metadata_unavailable(tmp_path, roll):
     backend = FakeArtBackend()
     backend.metadata_unsupported = True
-    async with Client(render_server(tmp_path, exiftool=None, backend=backend)) as client:
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, roll)
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
 
@@ -255,11 +234,11 @@ def open_in_art(art, frames, sizes=(6016, 4016)):
     return editor
 
 
-def live_server(art, *, exiftool=EXIFTOOL):
-    return build_live_server(art, exiftool=exiftool)
+def live_server(art):
+    return build_live_server(art)
 
 
-async def test_live_reads_every_open_frame_with_one_exiftool_run(art, roll, exiftool_runs):
+async def test_live_reads_every_open_frame_via_get_metadata(art, roll):
     open_in_art(art, roll)
 
     async with Client(live_server(art)) as client:
@@ -271,10 +250,10 @@ async def test_live_reads_every_open_frame_with_one_exiftool_run(art, roll, exif
     assert [i["metadata"]["shutter_seconds"] for i in data["items"]] == list(SHUTTERS)
     assert [i["metadata"]["tags"] for i in data["items"]] == [{"Software": "v1"}] * 3
     assert data["failed"] == 0
-    assert [[Path(p).name for p in run] for run in exiftool_runs()] == [[f.name for f in roll]]
+    assert len(art.calls_for("get-metadata")) == 3
 
 
-async def test_live_frame_size_comes_from_the_editors_status(art, roll):
+async def test_live_frame_size_comes_from_the_editors_get_info(art, roll):
     editor = FakeEditor(art)
     editor.add(str(roll[0]), "[Exposure]\nCompensation=0\n", width=6016, height=4016)
     editor.add(str(roll[1]), "[Exposure]\nCompensation=0\n", width=None, height=None)
@@ -285,10 +264,10 @@ async def test_live_frame_size_comes_from_the_editors_status(art, roll):
     first, second = (i["metadata"] for i in result.structured_content["items"])
     assert (first["frame_width"], first["frame_height"]) == (6016, 4016)
     assert (first["width"], first["height"]) == (6048, 4024)
-    assert second["frame_width"] is None and second["frame_height"] is None  # inactive or unknown size
+    assert second["frame_width"] is None and second["frame_height"] is None  # unknown size
 
 
-async def test_live_a_frame_that_is_not_open_is_its_own_error(art, roll, exiftool_runs):
+async def test_live_a_frame_that_is_not_open_is_its_own_error(art, roll):
     open_in_art(art, roll[:1] + roll[2:])
 
     async with Client(live_server(art)) as client:
@@ -299,10 +278,10 @@ async def test_live_a_frame_that_is_not_open_is_its_own_error(art, roll, exiftoo
     assert data["failed"] == 1
     assert data["items"][1]["metadata"] is None and data["items"][1]["error"].startswith("not_open:")
     assert [i["metadata"]["shutter_seconds"] for i in (data["items"][0], data["items"][2])] == [0.625, 0.8]
-    assert [[Path(p).name for p in run] for run in exiftool_runs()] == [["FILM_1.ARW", "FILM_3.ARW"]]
+    assert len(art.calls_for("get-metadata")) == 2
 
 
-async def test_live_a_frame_exiftool_cannot_read_is_its_own_error(art, roll):
+async def test_live_a_frame_that_cannot_read_metadata_is_its_own_error(art, roll):
     roll[1].with_name(roll[1].name + ".exif.json").unlink()
     open_in_art(art, roll)
 
@@ -312,6 +291,17 @@ async def test_live_a_frame_exiftool_cannot_read_is_its_own_error(art, roll):
     items = result.structured_content["items"]
     assert items[1]["metadata"] is None and items[1]["error"].startswith("metadata_failed:")
     assert items[0]["metadata"]["shutter_seconds"] == 0.625 and items[2]["metadata"]["shutter_seconds"] == 0.8
+
+
+async def test_live_a_path_given_twice_is_answered_twice_with_one_read(art, roll):
+    open_in_art(art, roll[:1])
+
+    async with Client(live_server(art)) as client:
+        result = await client.call_tool("inspect_images", {"paths": paths(roll[:1] * 2)})
+
+    items = result.structured_content["items"]
+    assert [i["metadata"]["shutter_seconds"] for i in items] == [0.625, 0.625]
+    assert len(art.calls_for("get-metadata")) == 1
 
 
 @pytest.mark.parametrize("many", [0, 101])
@@ -324,17 +314,25 @@ async def test_live_the_list_must_hold_1_to_100_paths(art, roll, many):
     assert result.is_error and "out_of_range" in result.content[0].text
 
 
-async def test_live_without_exiftool_the_call_is_metadata_unavailable(art, roll):
-    open_in_art(art, roll)
+async def test_live_a_bad_tag_name_fails_the_call_even_when_no_frame_is_open(art, roll):
+    async with Client(live_server(art)) as client:
+        result = await client.call_tool("inspect_images", {"paths": paths(roll), "tags": ["-overwrite_original"]})
 
-    async with Client(live_server(art, exiftool=None)) as client:
+    assert result.is_error and "invalid_tag" in result.content[0].text
+
+
+async def test_live_without_get_metadata_the_call_is_metadata_unavailable(art, roll):
+    open_in_art(art, roll)
+    art.verbs.pop("get-metadata", None)
+
+    async with Client(live_server(art)) as client:
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
 
     assert result.is_error and "metadata_unavailable" in result.content[0].text
 
 
 async def test_live_without_art_the_call_is_art_not_running(roll):
-    async with Client(build_live_server(FakeGuiBackend(running=False), exiftool=EXIFTOOL)) as client:
+    async with Client(build_live_server(FakeGuiBackend(running=False))) as client:
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
 
     assert result.is_error and "art_not_running" in result.content[0].text

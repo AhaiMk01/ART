@@ -20,7 +20,6 @@ from mcp.server.mcpserver import MCPServer
 from art_mcp import artdir, calllog
 from art_mcp.backend import ArtBackend, LibArtBackend
 from art_mcp.compactschema import CompactToolSchemas
-from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder, default_root, sweep_stale
 from art_mcp.render import (
     export_tools,
@@ -40,7 +39,6 @@ def build_server(
     config_dir: Path,
     previews: PreviewFolder,
     *,
-    exiftool: Exiftool | None = None,
     inline_previews: bool = False,
     open_editor_files: Callable[[], Sequence[str]] | None = None,
 ) -> MCPServer:
@@ -48,7 +46,6 @@ def build_server(
         backend,
         config_dir,
         previews,
-        exiftool,
         inline_previews,
         open_editor_files=open_editor_files,
     )
@@ -107,12 +104,10 @@ def main() -> None:
         sys.exit(f"art-mcp-render: {e}")
 
     sweep_stale()
-    exiftool_path = artdir.locate_exiftool(folder, os.environ, program_files)
     server = build_server(
         backend,
         backend.config_dir or artdir.user_config_dir(os.environ, art_dir=folder),
         PreviewFolder(default_root()),
-        exiftool=Exiftool((str(exiftool_path),)) if exiftool_path else None,
         inline_previews=args.inline_previews,
     )
     server.run()

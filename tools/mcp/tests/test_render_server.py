@@ -8,7 +8,6 @@ from fake_backend import FakeArtBackend, peak_overlap
 from mcp.client.client import Client
 
 from art_mcp.backend import BackendCommandError, BackendTimeout
-from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder
 from art_mcp.render import export_ops
 from art_mcp.render.server import build_server
@@ -575,19 +574,13 @@ async def test_the_tool_describes_paths_and_its_two_result_shapes_for_reset(serv
     assert tool.output_schema["type"] == "object"
 
 
-FAKE_EXIFTOOL = Path(__file__).with_name("fake_exiftool.py")
-
-
-def exif_server(tmp_path, exiftool=..., backend=None):
+def exif_server(tmp_path, backend=None):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
-    if exiftool is ...:
-        exiftool = Exiftool((sys.executable, str(FAKE_EXIFTOOL)))
     return build_server(
         backend or FakeArtBackend(),
         config,
         PreviewFolder(tmp_path / "previews"),
-        exiftool=exiftool,
     )
 
 
@@ -645,8 +638,8 @@ async def test_inspect_image_not_opened_is_not_open(tmp_path, tagged):
     assert result.is_error and "not_open" in result.content[0].text
 
 
-async def test_inspect_without_exiftool_uses_libart_get_metadata(tmp_path, tagged):
-    async with Client(exif_server(tmp_path, exiftool=None)) as client:
+async def test_inspect_uses_libart_get_metadata(tmp_path, tagged):
+    async with Client(exif_server(tmp_path)) as client:
         opened = await client.call_tool("open_image", {"path": str(tagged)})
         result = await client.call_tool("inspect_image", {"path": str(tagged), "tags": ["Software"]})
 
@@ -657,10 +650,10 @@ async def test_inspect_without_exiftool_uses_libart_get_metadata(tmp_path, tagge
     assert data["tags"] == {"Software": "v1"}
 
 
-async def test_inspect_without_exiftool_or_get_metadata_says_metadata_unavailable(tmp_path, tagged):
+async def test_inspect_without_get_metadata_says_metadata_unavailable(tmp_path, tagged):
     backend = FakeArtBackend()
     backend.metadata_unsupported = True
-    async with Client(exif_server(tmp_path, exiftool=None, backend=backend)) as client:
+    async with Client(exif_server(tmp_path, backend=backend)) as client:
         opened = await client.call_tool("open_image", {"path": str(tagged)})
         result = await client.call_tool("inspect_image", {"path": str(tagged)})
 
@@ -678,8 +671,8 @@ async def test_inspect_with_a_bad_tag_name_is_invalid_tag(tmp_path, tagged):
     assert result.is_error and "invalid_tag" in result.content[0].text
 
 
-async def test_inspect_when_exiftool_fails_is_metadata_failed(tmp_path, image):
-    # No .exif.json beside the image: the fake exits with a traceback.
+async def test_inspect_when_get_metadata_fails_is_metadata_failed(tmp_path, image):
+    # No .exif.json beside the image: the fake fails get-metadata.
     async with Client(exif_server(tmp_path)) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("inspect_image", {"path": str(image)})
@@ -709,7 +702,7 @@ async def test_open_image_still_opens_when_metadata_cannot_be_read(tmp_path, ima
 
 async def test_open_image_of_several_images_keeps_each_ones_metadata_summary(tmp_path, tagged):
     other = tagged.with_name("IMG_2.ARW")
-    other.write_bytes(b"raw")  # exiftool has nothing on this one: no summary, but it opens
+    other.write_bytes(b"raw")  # no metadata on this one: no summary, but it opens
     async with Client(exif_server(tmp_path)) as client:
         opened = await client.call_tool("open_image", {"paths": [str(tagged), str(other)]})
 

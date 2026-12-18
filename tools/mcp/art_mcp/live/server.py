@@ -27,13 +27,13 @@ from art_mcp.keyfile import KeyFile
 from art_mcp.live.backend import ArtNotRunning, GuiCmdBackend, GuiCmdError, GuiCmdTimeout, LiveBackend
 from art_mcp.marks import Mark, check_marks, mark_file
 from art_mcp.metadata import (
-    Exiftool,
+    ImageMetadata,
     ImagesMetadata,
+    InvalidTag,
     Metadata,
-    MetadataProblem,
     check_paths,
-    read_items,
-    read_metadata,
+    check_tags,
+    parse_art_metadata,
 )
 from art_mcp.preview import PreviewFolder, default_root, sweep_stale
 from art_mcp.profile import (
@@ -331,7 +331,6 @@ def sample_spots_cmd(spots: list[tuple[int, int]], size: int, space: str, stage:
 def build_server(
     backend: LiveBackend,
     *,
-    exiftool: Exiftool | None = None,
     open_timeout: float = 60.0,
     previews: PreviewFolder | None = None,
     inline_previews: bool = False,
@@ -498,12 +497,38 @@ def build_server(
         server's)."""
         return schema_description()
 
+    def read_active_metadata(tags: list[str]) -> Metadata:
+        """Read metadata and frame size of the active editor image via official
+        ``ART --cmd`` (``get-metadata --no-edits`` + ``get-info``)."""
+        try:
+            meta = backend.run("get-metadata", "--no-edits")
+        except (ArtNotRunning, GuiCmdTimeout) as e:
+            raise backend_error(e) from e
+        except GuiCmdError as e:
+            if e.code == "unsupported":
+                raise tool_error("metadata_unavailable", e.message) from e
+            raise tool_error("metadata_failed", e.message) from e
+        if not isinstance(meta, dict):
+            raise tool_error("bad_reply", f"unexpected get-metadata reply from ART: {meta!r:.300}")
+        try:
+            info = backend.run("get-info")
+        except GuiCmdError:
+            info = {}
+        except (ArtNotRunning, GuiCmdTimeout) as e:
+            raise backend_error(e) from e
+        info_dict = info if isinstance(info, dict) else {}
+        metadata = parse_art_metadata(meta, info_dict, tags)
+        w, h = info_dict.get("full_width"), info_dict.get("full_height")
+        if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+            metadata.frame_width, metadata.frame_height = w, h
+        return metadata
+
     @server.tool()
     def inspect_image(path: str, tags: list[str] | None = None) -> Metadata:
-        """The metadata of an image open in ART (read with ART's exiftool):
+        """The metadata of an image open in ART (read via ART's `get-metadata`):
         make, model, lens, ISO, shutter, aperture, focal length, capture
         date, the pixel dimensions the file records (`width`, `height`) and
-        orientation, plus any extra exiftool `tags` named. ISO, shutter,
+        orientation, plus any extra `tags` named. ISO, shutter,
         aperture and focal length are those of the camera that took THIS
         file: for a re-photographed original (a negative or slide on a light table, a print) the digitising camera,
         not the original's own exposure (the file does not carry that); aperture is null
@@ -512,20 +537,18 @@ def build_server(
         `crop` and `sample_spots` coordinates are in: use them, not `width`
         and `height`, to size a crop (null until the editor has loaded the
         image). Fails with not_open if ART doesn't have it open."""
-        ensure_active(path)
-        size = active_image_size()
+        tag_list = tags or []
         try:
-            metadata = read_metadata(exiftool, Path(art_path(path)), tags or [])
-        except MetadataProblem as e:
-            raise tool_error(e.code, e.message) from e
-        if size is not None:
-            metadata.frame_width, metadata.frame_height = size
-        return metadata
+            check_tags(tag_list)
+        except InvalidTag as e:
+            raise tool_error("invalid_tag", str(e)) from e
+        ensure_active(path)
+        return read_active_metadata(tag_list)
 
     @server.tool()
     def inspect_images(paths: list[str], tags: list[str] | None = None) -> ImagesMetadata:
         """inspect_image for many images open in ART in one call: `paths` (1
-        to 100), exiftool run once for all of them. One result per path, in
+        to 100), read via ART's `get-metadata`. One result per path, in
         request order: `{path, metadata, error}`, `metadata` as inspect_image
         returns it (`frame_width` and `frame_height` from the editor, null
         until it has loaded the image), or an `error` (`not_open`, a read
@@ -534,26 +557,38 @@ def build_server(
         table, a print) the digitising camera, not the original's own exposure; aperture is
         null for a manual lens."""
         check_paths(paths, tool_error)
+        tag_list = tags or []
+        try:
+            check_tags(tag_list)
+        except InvalidTag as e:
+            raise tool_error("invalid_tag", str(e)) from e
         files = open_files()
-        active_size = active_image_size() if files else None
-        targets: list[Path | str] = []
-        sizes: list[tuple[int, int] | None] = []
+        active = files[0] if files else None
+        cached: dict[str, Metadata | str] = {}
+        items: list[ImageMetadata] = []
         for path in paths:
             match = next((f for f in files if same_image(f, path)), None)
             if match is None:
-                targets.append(f"not_open: {path} is not open in ART")
-                sizes.append(None)
+                items.append(ImageMetadata(path=path, metadata=None, error=f"not_open: {path} is not open in ART"))
+                continue
+            key = os.path.normcase(match)
+            if key not in cached:
+                if active is None or not same_image(active, match):
+                    call("open", match, timeout=max(backend.timeout, open_timeout))
+                    active = match
+                try:
+                    cached[key] = read_active_metadata(tag_list)
+                except ToolError as e:
+                    msg = str(e)
+                    if msg.startswith(("art_not_running:", "metadata_unavailable:", "timeout:", "bad_reply:")):
+                        raise
+                    cached[key] = msg
+            found = cached[key]
+            if isinstance(found, Metadata):
+                items.append(ImageMetadata(path=path, metadata=found.model_copy(deep=True), error=None))
             else:
-                targets.append(Path(art_path(path)))
-                sizes.append(active_size if files and same_image(files[0], path) else None)
-        try:
-            result = read_items(exiftool, paths, targets, tags or [])
-        except MetadataProblem as e:
-            raise tool_error(e.code, e.message) from e
-        for item, size in zip(result.items, sizes, strict=True):
-            if item.metadata is not None and size is not None:
-                item.metadata.frame_width, item.metadata.frame_height = size
-        return result
+                items.append(ImageMetadata(path=path, metadata=None, error=found))
+        return ImagesMetadata(items=items, failed=sum(i.error is not None for i in items))
 
     def edit_one(path: str, adjustments: AdjustmentsArg, raw_edits: list[RawEdit] | None, full: bool) -> LiveEditResult:
         """``edit_profile`` of the one image at ``path``."""
@@ -1066,8 +1101,7 @@ def main() -> None:
     )  # fmt: skip
     parser.add_argument(
         "--art-dir",
-        help="ART's install folder: its ART executable and bundled exiftool "
-        "(default: ART_DIR, PATH, newest install)",
+        help="ART's install folder: its ART executable (default: ART_DIR, PATH, newest install)",
     )
     parser.add_argument(
         "--inline-previews",
@@ -1079,11 +1113,9 @@ def main() -> None:
     program_files = artdir.windows_install_root(os.environ)
     art_dir = artdir.find_art_dir(args.art_dir, os.environ, program_files)
     backend = GuiCmdBackend(art_dir=art_dir, timeout=args.timeout)
-    exiftool_path = artdir.locate_exiftool(art_dir, os.environ, program_files)
     sweep_stale()
     build_server(
         backend,
-        exiftool=Exiftool((str(exiftool_path),)) if exiftool_path else None,
         previews=PreviewFolder(default_root()),
         inline_previews=args.inline_previews,
     ).run()

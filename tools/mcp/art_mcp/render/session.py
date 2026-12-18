@@ -20,7 +20,6 @@ from art_mcp.concurrency import ImageLocks, image_key
 from art_mcp.frame import Rect
 from art_mcp.keyfile import KeyFile
 from art_mcp.layering import overlay
-from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder
 from art_mcp.profile import WorkingChanges, crop_problem, crop_rect, ppversion_of
 from art_mcp.render.errors import render_error
@@ -63,7 +62,6 @@ class RenderSession:
         backend: ArtBackend,
         config_dir: Path,
         previews: PreviewFolder,
-        exiftool: Exiftool | None = None,
         inline_previews: bool = False,
         store: ProfileStore | None = None,
         locks: ImageLocks | None = None,
@@ -72,7 +70,6 @@ class RenderSession:
         self.backend = backend
         self.config_dir = config_dir
         self.previews = previews
-        self.exiftool = exiftool
         self.inline_previews = inline_previews
         self.store: ProfileStore = store if store is not None else MemoryStore()
         self._locks = locks if locks is not None else ImageLocks()
@@ -172,10 +169,9 @@ class RenderSession:
         self, image: Path, profile: Path | None = None
     ) -> tuple[OpenSource, tuple[dict[str, Any], dict[str, Any]] | None]:
         """Like ``open``, also reading ``(get-metadata, get-info)`` on the same
-        backend session when ``self.exiftool is None`` (None if metadata cannot
-        be read)."""
+        backend session (None if metadata cannot be read)."""
         with self._locks.hold(image):
-            return self._load(image, None, profile, read_meta=self.exiftool is None)
+            return self._load(image, None, profile, read_meta=True)
 
     def reset(self, path: str, to: ProfileSource) -> ProfileSource:
         """Reload the open image's working profile from ``to``."""

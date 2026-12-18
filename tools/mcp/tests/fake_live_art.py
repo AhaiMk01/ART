@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from fake_backend import _to_exiv2_metadata
 
 from art_mcp import keyfile
 from art_mcp.live.backend import ArtNotRunning, GuiCmdError, GuiCmdTimeout
@@ -85,6 +88,7 @@ class FakeEditor:
             "get-version": answer({"version": "1.26.test"}),
             "get-files": self._get_files,
             "get-info": self._get_info,
+            "get-metadata": self._get_metadata,
             "get-params": self._get_params,
             "get-default-params": self._get_default_params,
             "get-history": self._get_history,
@@ -106,6 +110,7 @@ class FakeEditor:
         height: int | None = 4000,
         *,
         default_profile: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         key = os.path.normcase(path)
         self.images[key] = {
@@ -115,6 +120,7 @@ class FakeEditor:
             "history": [("Photo loaded", keyfile.loads(profile))],
             "position": 0,
             "default_profile": default_profile if default_profile is not None else profile,
+            "metadata": metadata,
         }
         if key not in self.order:
             self.order.append(key)
@@ -142,6 +148,19 @@ class FakeEditor:
             info["full_width"] = image["width"]
             info["full_height"] = image["height"]
         return info
+
+    def _get_metadata(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
+        image = self._active()
+        if image["metadata"] is not None:
+            return dict(image["metadata"])
+        p = Path(image["path"])
+        sidecar = p.with_name(p.name + ".exif.json")
+        if sidecar.is_file():
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            if "__error__" in data:
+                raise GuiCmdError("error", str(data["__error__"]))
+            return _to_exiv2_metadata(data)
+        raise GuiCmdError("error", f"cannot read the metadata of {image['path']}")
 
     def _get_params(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
         image = self._active()

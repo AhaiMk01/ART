@@ -20,8 +20,6 @@ def test_binary_names_per_system(tmp_path):
     assert artdir.find_cli(tmp_path, "macos") == tmp_path / "art-cli"
     touch(tmp_path / "ART-cli")
     assert artdir.find_cli(tmp_path, "macos") == tmp_path / "ART-cli"
-    touch(tmp_path / "exiftool.exe")
-    assert artdir.find_exiftool(tmp_path, "linux") is None
 
 
 def test_macos_lookup_order(tmp_path):
@@ -49,18 +47,6 @@ def test_macos_bundle_frameworks_before_macos_folder(tmp_path):
     assert artdir.find_art_dir(None, {}, None, system="macos", home=tmp_path / "h", root=tmp_path) == frameworks
 
 
-def test_macos_exiftool_from_pkg_or_homebrew(tmp_path):
-    root, home = tmp_path / "root", tmp_path / "home"
-    kw = {"system": "macos", "home": home, "root": root}
-    assert artdir.locate_exiftool(None, {}, None, **kw) is None
-    brew = touch(root / "opt" / "homebrew" / "bin" / "exiftool")
-    assert artdir.locate_exiftool(None, {}, None, **kw) == brew
-    pkg = touch(root / "usr" / "local" / "bin" / "exiftool")
-    assert artdir.locate_exiftool(None, {}, None, **kw) == pkg
-    beside = touch(tmp_path / "art" / "exiftool")
-    assert artdir.locate_exiftool(beside.parent, {}, None, **kw) == beside
-
-
 def test_linux_lookup_order(tmp_path):
     root, home = tmp_path / "root", tmp_path / "home"
     kw = {"system": "linux", "home": home, "root": root}
@@ -80,23 +66,6 @@ def test_linux_lookup_order(tmp_path):
     assert artdir.find_art_dir(None, {"PATH": str(on_path)}, None, **kw) == on_path
     given = tmp_path / "given"
     assert artdir.find_art_dir(None, {"ART_DIR": str(given), "PATH": str(on_path)}, None, **kw) == given
-
-
-def test_linux_exiftool_lookup_order(tmp_path):
-    root, home = tmp_path / "root", tmp_path / "home"
-    kw = {"system": "linux", "home": home, "root": root}
-    bundle = touch(root / "opt" / "ART" / "ART-cli").parent
-    assert artdir.locate_exiftool(bundle, {}, None, **kw) is None
-
-    bundled = touch(bundle / "lib" / "exiftool" / "exiftool")  # tools/linux/bundle_ART.py layout
-    assert artdir.locate_exiftool(bundle, {}, None, **kw) == bundled
-    assert artdir.locate_exiftool(None, {}, None, **kw) == bundled  # found via /opt/ART*
-    usr = touch(root / "usr" / "bin" / "exiftool")
-    assert artdir.locate_exiftool(None, {}, None, **kw) == usr
-    on_path = touch(tmp_path / "bin" / "exiftool")
-    path_env = {"PATH": str(on_path.parent)}
-    assert artdir.locate_exiftool(bundle, path_env, None, **kw) == bundled  # beside ART-cli wins
-    assert artdir.locate_exiftool(None, path_env, None, **kw) == on_path
 
 
 def test_linux_config_dir_follows_glib(tmp_path):

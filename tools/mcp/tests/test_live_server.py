@@ -1,13 +1,8 @@
-import json
-import sys
-from pathlib import Path
-
 import pytest
 from fake_live_art import FakeEditor, FakeGuiBackend, answer, fail
 from mcp.client.client import Client
 
 from art_mcp.live.server import build_server
-from art_mcp.metadata import Exiftool
 
 pytestmark = pytest.mark.anyio
 
@@ -131,24 +126,24 @@ async def test_describe_adjustments_is_the_shared_schema(art):
     assert {"exposure", "white_balance", "crop", "lens_profile"} <= result.structured_content["tools"].keys()
 
 
-def live_with_exiftool(art):
-    fake = Path(__file__).with_name("fake_exiftool.py")
-    return build_server(art, exiftool=Exiftool((sys.executable, str(fake))))
-
-
 async def test_inspect_image_reads_metadata_of_an_image_open_in_art(art, tmp_path):
     image = tmp_path / "a.ARW"
     image.write_bytes(b"raw")
-    image.with_name("a.ARW.exif.json").write_text(json.dumps({"Make": "SONY", "Model": "ILCE-7M3"}))
     art.verbs["get-files"] = answer([str(image)])
     art.verbs["get-info"] = answer({"file": str(image)})
+    art.verbs["get-metadata"] = answer({
+        "Exif.Image.Make": "SONY",
+        "Exif.Image.Model": "ILCE-7M3",
+        "Exif.Image.Software": "v1",
+    })
 
-    async with Client(live_with_exiftool(art)) as client:
-        result = await client.call_tool("inspect_image", {"path": str(image)})
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("inspect_image", {"path": str(image), "tags": ["Software"]})
         other = await client.call_tool("inspect_image", {"path": str(tmp_path / "b.ARW")})
 
     assert not result.is_error, result.content
     assert (result.structured_content["make"], result.structured_content["model"]) == ("SONY", "ILCE-7M3")
+    assert result.structured_content["tags"] == {"Software": "v1"}
     assert other.is_error and "not_open:" in other.content[0].text
 
 
@@ -156,11 +151,11 @@ async def test_inspect_reports_the_editors_frame_next_to_the_recorded_size(art, 
     """The size crop coordinates are in is what the editor's get-info reports, not the file's."""
     image = tmp_path / "a.ARW"
     image.write_bytes(b"raw")
-    image.with_name("a.ARW.exif.json").write_text(json.dumps({"ImageWidth": 6048, "ImageHeight": 4024}))
     art.verbs["get-files"] = answer([str(image)])
     art.verbs["get-info"] = answer({"file": str(image), "full_width": 6016, "full_height": 4016})
+    art.verbs["get-metadata"] = answer({"Exif.Image.ImageWidth": 6048, "Exif.Image.ImageLength": 4024})
 
-    async with Client(live_with_exiftool(art)) as client:
+    async with Client(build_server(art)) as client:
         result = await client.call_tool("inspect_image", {"path": str(image)})
 
     assert not result.is_error, result.content
@@ -172,11 +167,11 @@ async def test_inspect_reports_the_editors_frame_next_to_the_recorded_size(art, 
 async def test_inspect_frame_is_null_until_the_editor_knows_the_size(art, tmp_path):
     image = tmp_path / "a.ARW"
     image.write_bytes(b"raw")
-    image.with_name("a.ARW.exif.json").write_text(json.dumps({"ImageWidth": 6048, "ImageHeight": 4024}))
     art.verbs["get-files"] = answer([str(image)])
     art.verbs["get-info"] = answer({"file": str(image)})
+    art.verbs["get-metadata"] = answer({"Exif.Image.ImageWidth": 6048, "Exif.Image.ImageLength": 4024})
 
-    async with Client(live_with_exiftool(art)) as client:
+    async with Client(build_server(art)) as client:
         result = await client.call_tool("inspect_image", {"path": str(image)})
 
     assert not result.is_error, result.content
@@ -220,7 +215,7 @@ async def test_relative_paths_are_made_absolute_but_links_are_not_resolved(art, 
     assert not result.is_error, result.content
 
 
-async def test_inspect_without_exiftool_is_metadata_unavailable(art, tmp_path):
+async def test_inspect_without_get_metadata_is_metadata_unavailable(art, tmp_path):
     image = tmp_path / "a.ARW"
     image.write_bytes(b"raw")
     art.verbs["get-files"] = answer([str(image)])
@@ -230,6 +225,29 @@ async def test_inspect_without_exiftool_is_metadata_unavailable(art, tmp_path):
         result = await client.call_tool("inspect_image", {"path": str(image)})
 
     assert result.is_error and "metadata_unavailable" in result.content[0].text
+
+
+async def test_inspect_with_bad_tag_name_is_invalid_tag(art, tmp_path):
+    image = tmp_path / "a.ARW"
+    image.write_bytes(b"raw")
+    art.verbs["get-files"] = answer([str(image)])
+
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("inspect_image", {"path": str(image), "tags": ["-overwrite_original"]})
+
+    assert result.is_error and "invalid_tag" in result.content[0].text
+
+
+async def test_inspect_when_get_metadata_fails_is_metadata_failed(art, tmp_path):
+    image = tmp_path / "a.ARW"
+    image.write_bytes(b"raw")
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-metadata"] = fail("error", "cannot read metadata")
+
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("inspect_image", {"path": str(image)})
+
+    assert result.is_error and "metadata_failed" in result.content[0].text
 
 
 async def test_sample_spots_calls_official_verb_and_parses_result(art, tmp_path):

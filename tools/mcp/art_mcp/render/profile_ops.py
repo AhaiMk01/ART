@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, RootModel
 
 from art_mcp.concurrency import image_key
 from art_mcp.filmnegative import Estimate, SamplingUnsupported, estimate_for
-from art_mcp.metadata import ExiftoolError
+from art_mcp.metadata import parse_art_metadata
 from art_mcp.profile import Conflict as EditConflict
 from art_mcp.profile import (
     EditBatch,
@@ -34,7 +34,7 @@ from art_mcp.profile import (
     version_warnings,
 )
 from art_mcp.render.errors import RenderError, render_error
-from art_mcp.render.metadata_ops import MetadataSummary, parse_art_metadata, summarize
+from art_mcp.render.metadata_ops import MetadataSummary, summarize
 from art_mcp.render.sampling_ops import sample_working_profile
 from art_mcp.render.session import OpenSource, ProfileSource, RenderSession
 from art_mcp.render.store import WorkingProfile
@@ -61,7 +61,7 @@ class OpenedImage(BaseModel):
     `default` profile, or the `profile` file given (over ART's default)."""
     art_version: str
     metadata: MetadataSummary | None = None
-    """None when exiftool is unavailable or couldn't read the file; call
+    """None when metadata is unavailable or couldn't be read; call
     inspect_image for the reason."""
 
 
@@ -74,7 +74,7 @@ class OpenItem(OmitNone):
     """As the single-image result; left out when this image failed."""
     metadata: MetadataSummary | None = None
     """As the single-image result (the same `metadata` summary); left out when
-    exiftool is unavailable or couldn't read the file, and when this image
+    metadata is unavailable or couldn't be read, and when this image
     failed."""
     error: str | None = None
     """`<code>: <message>` when this image failed (`not_found`, a render
@@ -146,12 +146,7 @@ def load_image(session: RenderSession, image: Path, preset: Path | None) -> tupl
     its working profile came from and its metadata summary."""
     source, raw_meta = session.open_with_metadata(image, preset)
     summary = None
-    if session.exiftool is not None:
-        try:
-            summary = summarize(session.exiftool.read(image))
-        except ExiftoolError:
-            pass  # opening still works; inspect_image reports the reason
-    elif raw_meta is not None:
+    if raw_meta is not None:
         candidate = summarize(parse_art_metadata(raw_meta[0], raw_meta[1]))
         if any(
             v is not None
