@@ -1007,13 +1007,23 @@ def _is_num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _is_fully_qualified_path(path):
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False
+    if IS_WIN:
+        import ntpath
+        drive, tail = ntpath.splitdrive(path)
+        return bool(drive) and tail[:1] in ("\\", "/")
+    return os.path.isabs(path)
+
+
 def t_sample_spots(a):
     spots = a.get("spots")
     if not isinstance(spots, list) or not (1 <= len(spots) <= 64):
         raise ArtError("`spots` must be a list of 1..64 {x, y} objects")
     size = a.get("size", 32)
-    if not _is_int(size) or size < 1:
-        raise ArtError("`size` must be an integer >= 1")
+    if not _is_int(size) or not (1 <= size <= 256):
+        raise ArtError("`size` must be an integer from 1 to 256")
     space = a.get("space", "working")
     if space not in ("working", "input", "camera"):
         raise ArtError("`space` must be 'working', 'input', or 'camera'")
@@ -1053,7 +1063,7 @@ def _parse_region(region):
         raise ArtError("`region` coordinates must be fractions in 0..1")
     if not (vals[0] < vals[2] and vals[1] < vals[3]):
         raise ArtError("`region` requires x0 < x1 and y0 < y1")
-    return "%.6g,%.6g,%.6g,%.6g" % tuple(vals)
+    return ",".join(repr(0.0 if v == 0.0 else v) for v in vals)
 
 
 def t_stage_stats(a):
@@ -1066,15 +1076,20 @@ def t_stage_stats(a):
     maxsize = a.get("maxsize", 0)
     if not _is_int(maxsize) or maxsize < 0:
         raise ArtError("`maxsize` must be an integer >= 0")
+    overwrite = a.get("overwrite", False)
+    if not isinstance(overwrite, bool):
+        raise ArtError("`overwrite` must be a boolean")
     args = ["stage-stats", "--stage", stage, "--bins", bins, "--maxsize", maxsize]
     region = a.get("region")
     if region is not None:
         args += ["--region", _parse_region(region)]
     preview_path = a.get("preview_path")
     if preview_path is not None:
-        if not isinstance(preview_path, str) or not preview_path or not os.path.isabs(preview_path):
+        if not _is_fully_qualified_path(preview_path):
             raise ArtError("`preview_path` must be an absolute path")
         args += ["--preview", preview_path]
+    if overwrite:
+        args.append("--overwrite")
     return [text(json.dumps(run_cmd(*args), ensure_ascii=False, indent=1))]
 
 
@@ -1096,7 +1111,7 @@ _FORK_TOOLS = [
      _obj({"spots": {"type": "array", "minItems": 1, "maxItems": 64,
                      "items": _obj({"x": {"type": "integer"}, "y": {"type": "integer"}},
                                    ["x", "y"])},
-           "size": {"type": "integer", "minimum": 1, "default": 32},
+           "size": {"type": "integer", "minimum": 1, "maximum": 256, "default": 32},
            "space": {"type": "string", "enum": ["working", "input", "camera"],
                      "default": "working"},
            "stage": {"type": "string", "enum": ["source", "converted"],
@@ -1105,13 +1120,15 @@ _FORK_TOOLS = [
     ("art_stage_stats", "Whole-image float statistics and histogram of a pipeline stage "
      "(server backend only). stage: 'converted' (default); bins: 2..1024 (default 256); "
      "maxsize: longest edge downscale or 0 for full resolution; region: optional [x0,y0,x1,y1] "
-     "fractions in 0..1; preview_path: optional absolute path for a diagnostic JPEG.",
+     "fractions in 0..1; preview_path: optional absolute path for a diagnostic JPEG "
+     "(existing file is not replaced unless overwrite is true).",
      _obj({"stage": {"type": "string", "enum": ["converted"], "default": "converted"},
            "bins": {"type": "integer", "minimum": 2, "maximum": 1024, "default": 256},
            "maxsize": {"type": "integer", "minimum": 0, "default": 0},
            "region": {"type": "array", "minItems": 4, "maxItems": 4,
                       "items": {"type": "number", "minimum": 0, "maximum": 1}},
-           "preview_path": {"type": "string"}}),
+           "preview_path": {"type": "string"},
+           "overwrite": {"type": "boolean", "default": False}}),
      t_stage_stats),
     ("art_queue_start", "Start ART's batch export queue (GUI backend only). Returns JSON "
      "with running and already_running flags.",

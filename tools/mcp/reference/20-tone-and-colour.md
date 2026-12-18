@@ -174,7 +174,6 @@ exponents give a flat or crushed image with a colour cast.
 | `RefOutput` | 3 floats `R;G;B;` | `0;0;0;` | | Output RGB corresponding to `RefInput`. If the green value is `<= 0`, defaults to 65535/24 for each channel (median mapped to roughly 4% of full scale), i.e. an automatic output level and balance. |
 | `BackCompat` | int | `0` (not written when 0) | 0 current, 1 v1, 2 v2 | Marks profiles from older ART versions so their reference values are upgraded on load. Never write it. |
 | `RedBase`, `GreenBase`, `BlueBase` | double | n/a | | Only read from old (profile version 1011..1038) files and only written when `BackCompat=2`. Do not write. |
-| `FormatVersion` | int | `2` | `1`, `2` | Tool-local schema version decoupling fork defaults from upstream `PPVERSION` (v1: `CineonReferenceWhite=0.9`, `NamiColorFitBaseAnchor=code95`, NamiColor matrix enabled; v2: `TransmissionFloor=1/65535`). Usually written automatically by ART. |
 | `Method` | string | `power_law` | `power_law`, `namicolor` | Inversion model: `power_law` (standard per-channel negative power law) or `namicolor` (log-density, 3x3 dye matrix, and Cineon decode). |
 | `FilmType` | string | `negative` | `negative`, `reversal` | Film polarity (`negative` inverts; `reversal` for positive/slide film). |
 | `InputGamma` | double | `1.0` | `0.5..2.8` | Source-transfer linearisation override for explicitly unprofiled non-RAW scans (`1.0` = no-op). |

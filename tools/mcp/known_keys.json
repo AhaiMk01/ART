@@ -2,7 +2,6 @@
  "groups": {
   "Film Negative": [
    "Method",
-   "FormatVersion",
    "Enabled",
    "FilmType",
    "RedRatio",
