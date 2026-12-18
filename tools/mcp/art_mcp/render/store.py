@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Protocol
 
 from art_mcp.concurrency import image_key
+from art_mcp.frame import Rect
 from art_mcp.keyfile import KeyFile
 from art_mcp.profile import WorkingChanges
-from art_mcp.render.artcli import Rect
 
 FrameKey = tuple[str, int, int, str]
 """(image, mtime in ns, size, frame-defining profile layer)."""

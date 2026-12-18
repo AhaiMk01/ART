@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from art_mcp.axi.args import add_paths, names
-from art_mcp.axi.core import DESCRIPTION, Context, Parser, art_cli_location, call, edit_count
+from art_mcp.axi.core import DESCRIPTION, Context, Parser, art_lib_location, call, edit_count
 from art_mcp.axi.output import as_number, home_relative, image_labels, progress, prune, rows, shown
 from art_mcp.axi.state import DiskStore
 from art_mcp.render.errors import RenderError
@@ -18,7 +18,7 @@ def run_home(ctx: Context) -> dict[str, Any]:
     out: dict[str, Any] = {
         "bin": home_relative(Path(sys.argv[0]).resolve()),
         "description": DESCRIPTION,
-        "art_cli": art_cli_location(ctx.art_dir),
+        "libart": art_lib_location(ctx.art_dir),
     }
     if open_images:
         out["images"] = rows(

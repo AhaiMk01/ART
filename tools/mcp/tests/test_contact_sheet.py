@@ -1,31 +1,24 @@
 import json
-import sys
 from datetime import datetime
 from pathlib import Path
 
 import anyio
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 from PIL import Image
 
 from art_mcp.contactsheet import HEADER_HEIGHT, LABEL_HEIGHT, PAD
 from art_mcp.preview import PreviewFolder
 from art_mcp.render import sheet_ops
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
-
-
-@pytest.fixture(autouse=True)
-def real_jpegs(monkeypatch):
-    monkeypatch.setenv("FAKE_REAL_JPEG", "1")
 
 
 @pytest.fixture
@@ -46,10 +39,10 @@ def out(tmp_path):
     return folder
 
 
-def make_server(tmp_path, previews, **cli_args):
+def make_server(tmp_path, previews, backend=None, **backend_args):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
-    return build_server(ArtCli((sys.executable, str(FAKE)), **cli_args), config, PreviewFolder(tmp_path / previews))
+    return build_server(backend or FakeArtBackend(**backend_args), config, PreviewFolder(tmp_path / previews))
 
 
 @pytest.fixture
@@ -104,20 +97,18 @@ def same_colour(a, b):
     return all(abs(p - q) <= 3 for p, q in zip(a, b, strict=True))
 
 
-async def test_thumbnails_are_small_fast_renders_of_each_working_profile(images, out, tmp_path, monkeypatch):
-    log = tmp_path / "args.jsonl"
-    monkeypatch.setenv("FAKE_ARGS_LOG", str(log))
-    # one art-cli at a time: the fake's log is not safe for concurrent appends
-    server = make_server(tmp_path, "previews", max_processes=1)
+async def test_thumbnails_are_small_fast_renders_of_each_working_profile(images, out, tmp_path):
+    backend = FakeArtBackend(max_workers=1)
+    server = make_server(tmp_path, "previews", backend=backend)
     async with Client(server) as client:
         await open_all(client, images)
         await client.call_tool("edit_profile", {"path": str(images[1]), "raw_edits": compensation("1.5")})
-        log.write_text("")
+        backend.reset_calls()
         result = await sheet(client, images, out, thumb_size=200)
 
-    runs = [json.loads(line) for line in log.read_text().splitlines()]
+    runs = backend.calls_for("preview")
     assert len(runs) == 3
-    assert all("-f" in r and "-d" not in r for r in runs)
+    assert all(args != (":default",) for args in backend.calls_for("apply"))
     data = result.structured_content
     first, second, third = data["images"]
     assert max(first["box"][2:]) == 200  # long edge = thumb_size
@@ -291,12 +282,10 @@ async def test_numbers_come_out_in_their_shortest_form_in_the_result_and_the_rec
     assert [e["profile"]["Exposure"]["Compensation"] for e in kept.values()] == ["1.3700000000000001"]
 
 
-async def test_a_curve_is_shortened_token_by_token(images, out, tmp_path, monkeypatch):
-    default = tmp_path / "default.arp"
-    default.write_text("[Exposure]\nCompensation=0\n\n[ToneCurve]\nEnabled=false\nCurve=0;\n")
-    monkeypatch.setenv("FAKE_DEFAULT_PROFILE", str(default))
+async def test_a_curve_is_shortened_token_by_token(images, out, tmp_path):
+    default_text = "[Exposure]\nCompensation=0\n\n[ToneCurve]\nEnabled=false\nCurve=0;\n"
     curve = "1;0.098000000000000004;0;0.59999999999999998;0.59999999999999998;1;1;"
-    async with Client(make_server(tmp_path, "previews")) as client:
+    async with Client(make_server(tmp_path, "previews", default_profile=default_text)) as client:
         await open_all(client, images[:1])
         await sheet(client, images[:1], out)
         edit = await client.call_tool(
@@ -332,11 +321,9 @@ async def test_a_number_written_differently_is_not_a_change(server, images, out)
 
 
 async def test_values_art_writes_back_as_32_bit_floats_are_not_changes_but_a_real_change_beside_them_is(
-    images, out, tmp_path, monkeypatch
+    images, out, tmp_path
 ):
-    default = tmp_path / "default.arp"
-    default.write_text("[Exposure]\nCompensation=0\n\n[Film Negative]\nRefInput=0;0;0;\nRefOutput=0;0;0;\n")
-    monkeypatch.setenv("FAKE_DEFAULT_PROFILE", str(default))
+    default_text = "[Exposure]\nCompensation=0\n\n[Film Negative]\nRefInput=0;0;0;\nRefOutput=0;0;0;\n"
 
     def reference(compensation_value, ref_input, ref_output):
         return [
@@ -347,7 +334,7 @@ async def test_values_art_writes_back_as_32_bit_floats_are_not_changes_but_a_rea
 
     typed = reference("0.3", "6450.7;3750;2347.9", "6000;6000;6000")
     written_back = reference("0.4000000059604645", "6450.7001953125;3750;2347.89990234375;", "6000;6000;6000;")
-    async with Client(make_server(tmp_path, "previews")) as client:
+    async with Client(make_server(tmp_path, "previews", default_profile=default_text)) as client:
         await open_all(client, images[:1])
         edits = [await client.call_tool("edit_profile", {"path": str(images[0]), "raw_edits": typed})]
         await sheet(client, images[:1], out)

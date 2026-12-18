@@ -2,18 +2,14 @@
 MCP tool has a CLI command, or is listed here as MCP-only on purpose. A new
 tool that is neither fails, so whoever adds it decides."""
 
-import sys
-from pathlib import Path
-
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 
 from art_mcp.axi import cli, core
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 MCP_ONLY = {
@@ -28,7 +24,7 @@ def anyio_backend():
 
 
 async def mcp_tool_names(tmp_path) -> set[str]:
-    server = build_server(ArtCli((sys.executable, str(FAKE))), tmp_path, PreviewFolder(tmp_path / "previews"))
+    server = build_server(FakeArtBackend(), tmp_path, PreviewFolder(tmp_path / "previews"))
     async with Client(server) as client:
         return {tool.name for tool in (await client.list_tools()).tools}
 

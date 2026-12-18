@@ -19,6 +19,16 @@ CLI_NAMES = {
     "macos": ("ART-cli", "art-cli"),
     "linux": ("ART-cli", "art-cli"),
 }
+GUI_NAMES = {
+    "windows": ("ART.exe", "ART"),
+    "macos": ("ART",),
+    "linux": ("ART",),
+}
+LIBART_NAMES = {
+    "windows": ("libART.dll", "ART.dll"),
+    "macos": ("libART.dylib",),
+    "linux": ("libART.so",),
+}
 EXIFTOOL_NAMES = {
     "windows": ("exiftool.exe", "exiftool"),
     "macos": ("exiftool",),
@@ -27,6 +37,8 @@ EXIFTOOL_NAMES = {
 # ART's Linux bundle (tools/linux/bundle_ART.py) keeps exiftool in lib/exiftool
 # of the install folder, next to the ART-cli wrapper script.
 BUNDLED_EXIFTOOL_SUBDIR = Path("lib") / "exiftool"
+# Markers that identify ART's data directory (data_dir for libART in-process).
+DATA_DIR_MARKERS = ("camconst.json", "iccprofiles")
 
 
 def host_system() -> str:
@@ -49,6 +61,106 @@ def find_cli(folder: Path, system: str | None = None) -> Path | None:
         if (folder / name).is_file():
             return folder / name
     return None
+
+
+def find_gui(folder: Path, system: str | None = None) -> Path | None:
+    for name in GUI_NAMES[system or host_system()]:
+        if (folder / name).is_file():
+            return folder / name
+    return None
+
+
+def find_libart(folder: Path, system: str | None = None) -> Path | None:
+    """Locate ``libART`` (.dll / .so / .dylib) in or adjacent to ``folder``
+    (handles installed layouts, macOS app bundles, and CMake build trees)."""
+    names = LIBART_NAMES[system or host_system()]
+    search_dirs = (
+        folder,
+        folder / "lib",
+        folder / "lib64",
+        folder / "Frameworks",
+        folder / "src" / "libart",
+        folder.parent / "lib",
+        folder.parent / "lib64",
+        folder.parent / "Frameworks",
+        folder.parent / "src" / "libart",
+    )
+    for directory in search_dirs:
+        for name in names:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _is_data_dir(folder: Path) -> bool:
+    return folder.is_dir() and any((folder / marker).exists() for marker in DATA_DIR_MARKERS)
+
+
+def find_data_dir(
+    art_dir: Path | None,
+    env: Environ,
+    *,
+    lib_path: Path | None = None,
+    system: str | None = None,
+    root: Path | None = None,
+) -> Path | None:
+    """ART's data directory (holding ``camconst.json``, ``iccprofiles/``, ...):
+    ``ART_DATA_DIR`` if set, else derived from ``art_dir`` / ``lib_path``
+    (installed share/art, macOS Resources, Windows install root, or CMake repo
+    ``data/``), else standard POSIX share dirs."""
+    system = system or host_system()
+    if env.get("ART_DATA_DIR"):
+        candidate = Path(env["ART_DATA_DIR"])
+        if candidate.is_dir():
+            return candidate
+    anchors = [p for p in (art_dir, lib_path.parent if lib_path else None) if p is not None]
+    for anchor in anchors:
+        candidates = [
+            anchor,
+            anchor / "data",
+            anchor / "Resources",
+            anchor / "share" / "art",
+            anchor.parent / "data",
+            anchor.parent / "Resources",
+            anchor.parent / "share" / "art",
+            anchor.parent.parent / "data",
+            anchor.parent.parent / "share" / "art",
+            anchor.parent.parent.parent / "data",
+        ]
+        for candidate in candidates:
+            if _is_data_dir(candidate):
+                return candidate
+    if system != "windows":
+        base = root if root is not None else Path("/")
+        for candidate in (base / "usr" / "local" / "share" / "art", base / "usr" / "share" / "art"):
+            if _is_data_dir(candidate):
+                return candidate
+    return None
+
+
+def windows_dll_dirs(lib_path: Path | None, env: Environ) -> list[Path]:
+    """Directories to register via ``os.add_dll_directory`` on Windows before
+    loading ``libART.dll`` (library folder, ``ART_DLL_DIR``, and existing PATH
+    or MSYS2 UCRT64 runtime folders)."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        key = os.path.normcase(os.path.normpath(str(path)))
+        if key not in seen and path.is_dir():
+            seen.add(key)
+            dirs.append(path)
+
+    if lib_path is not None:
+        add(lib_path.parent)
+    for var in ("ART_DLL_DIR", "PATH"):
+        for entry in env.get(var, "").split(os.pathsep):
+            if entry:
+                add(Path(entry))
+    for msys in (Path(r"C:\msys64\ucrt64\bin"), Path(r"C:\msys64\usr\local\bin")):
+        add(msys)
+    return dirs
 
 
 def find_exiftool(folder: Path, system: str | None = None) -> Path | None:
@@ -128,23 +240,60 @@ def find_art_dir(
     home: Path | None = None,
     root: Path | None = None,
 ) -> Path | None:
-    """The folder holding ART-cli: --art-dir, else ART_DIR, else PATH, else
-    the system's usual install locations (``standard_dirs``; on Windows the
-    newest versioned folder under ``program_files``)."""
+    """The folder holding ART (``libART`` or ``ART-cli``): --art-dir, else
+    ``ART_DIR``, else ``PATH``, else the system's usual install locations
+    (``standard_dirs``; on Windows the newest versioned folder under
+    ``program_files``)."""
     system = system or host_system()
     for given in (flag, env.get("ART_DIR")):
         if given:
             return Path(given)
     for entry in _path_dirs(env):
-        if find_cli(entry, system):
+        if find_cli(entry, system) or find_libart(entry, system):
             return entry
     if program_files is not None and program_files.is_dir():
-        installs = [d for d in program_files.iterdir() if find_cli(d, system)]
+        installs = [d for d in program_files.iterdir() if find_cli(d, system) or find_libart(d, system)]
         if installs:
             return max(installs, key=_version_key)
     for folder in standard_dirs(system, env, home, root):
-        if find_cli(folder, system):
+        if find_cli(folder, system) or find_libart(folder, system):
             return folder
+    return None
+
+
+def locate_libart(
+    art_dir: Path | None,
+    env: Environ,
+    program_files: Path | None,
+    *,
+    system: str | None = None,
+    home: Path | None = None,
+    root: Path | None = None,
+) -> Path | None:
+    """``libART`` shared library: ``ART_LIBRARY`` if set, else in/beside
+    ``art_dir``, else on ``PATH``, else under ``program_files``, else in
+    ``standard_dirs`` (and standard POSIX ``lib`` / ``lib64`` dirs)."""
+    system = system or host_system()
+    if env.get("ART_LIBRARY"):
+        candidate = Path(env["ART_LIBRARY"])
+        if candidate.is_file():
+            return candidate
+    if art_dir is not None:
+        found = find_libart(art_dir, system)
+        if found:
+            return found
+    for entry in _path_dirs(env):
+        found = find_libart(entry, system)
+        if found:
+            return found
+    if program_files is not None and program_files.is_dir():
+        installs = [d for d in program_files.iterdir() if find_libart(d, system)]
+        if installs:
+            return find_libart(max(installs, key=_version_key), system)
+    for folder in standard_dirs(system, env, home, root):
+        found = find_libart(folder, system)
+        if found:
+            return found
     return None
 
 

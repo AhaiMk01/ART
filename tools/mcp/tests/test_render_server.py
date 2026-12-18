@@ -4,17 +4,15 @@ import sys
 from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend, peak_overlap
 from mcp.client.client import Client
-from test_artcli_run import peak_overlap
 
+from art_mcp.backend import BackendCommandError, BackendTimeout
 from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder
 from art_mcp.render import export_ops
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
-CTL = Path(__file__).with_name("fake_artcli_ctl.py")
 pytestmark = pytest.mark.anyio
 
 
@@ -32,11 +30,15 @@ def image(tmp_path):
 
 
 @pytest.fixture
-def server(tmp_path):
-    cli = ArtCli((sys.executable, str(FAKE)))
+def backend():
+    return FakeArtBackend()
+
+
+@pytest.fixture
+def server(tmp_path, backend):
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(cli, config, PreviewFolder(tmp_path / "previews"))
+    return build_server(backend, config, PreviewFolder(tmp_path / "previews"))
 
 
 async def test_open_then_preview_returns_a_jpeg_file(server, image, tmp_path):
@@ -82,13 +84,11 @@ async def test_same_image_by_another_spelling_is_the_same_image(server, image):
 
 
 async def test_art_cli_timeout_is_reported_as_timeout(tmp_path, image):
-    slow = tmp_path / "slow.py"
-    slow.write_text("import time; time.sleep(10)\n")
     config = tmp_path / "config"
     config.mkdir()
-    server = build_server(
-        ArtCli((sys.executable, str(slow)), timeout=0.5), config, PreviewFolder(tmp_path / "p")
-    )
+    backend = FakeArtBackend()
+    backend.fail_verbs["open"] = BackendTimeout("timed out")
+    server = build_server(backend, config, PreviewFolder(tmp_path / "p"))
     async with Client(server) as client:
         result = await client.call_tool("open_image", {"path": str(image)})
 
@@ -117,7 +117,7 @@ async def test_get_profile_types_curated_tools_and_leaves_the_rest_raw(server, i
     assert profile["raw"] == {}
 
 
-async def test_raw_edit_changes_the_working_profile_and_the_next_render(server, image):
+async def test_raw_edit_changes_the_working_profile_and_the_next_render(server, backend, image):
     edit = {"group": "Exposure", "key": "Compensation", "value": "1.5"}
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
@@ -128,7 +128,7 @@ async def test_raw_edit_changes_the_working_profile_and_the_next_render(server, 
         assert not result.is_error, result.content
         assert result.structured_content["changed"] == {"Exposure": {"Compensation": "1.5"}}
         assert profile.structured_content["adjustments"]["exposure"]["compensation"] == 1.5
-        assert b"Compensation=1.5" in Path(preview.structured_content["path"]).read_bytes()
+        assert backend.preview_profiles[preview.structured_content["path"]]["Exposure"]["Compensation"] == "1.5"
 
 
 async def test_unknown_key_is_rejected_and_nothing_changes(server, image):
@@ -153,7 +153,7 @@ async def export(client, image, output, **args):
     )
 
 
-async def test_export_renders_the_working_profile_to_output_with_no_arp_beside_it(server, image, tmp_path):
+async def test_export_renders_the_working_profile_to_output_with_no_arp_beside_it(server, backend, image, tmp_path):
     out = tmp_path / "out" / "final.jpg"
     out.parent.mkdir()
     async with Client(server) as client:
@@ -163,7 +163,7 @@ async def test_export_renders_the_working_profile_to_output_with_no_arp_beside_i
 
         assert not result.is_error, result.content
         assert result.structured_content["path"] == str(out)
-        assert b"Compensation=1.5" in out.read_bytes()
+        assert backend.exported_by_image[str(image.resolve())]["Exposure"]["Compensation"] == "1.5"
         assert sorted(p.name for p in out.parent.iterdir()) == ["final.jpg"]
 
 
@@ -542,26 +542,25 @@ async def test_reset_of_several_images_reports_progress_per_image(server, roll):
     assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
 
 
-def pooled_server(tmp_path, max_processes=2):
-    """A server whose art-cli can be slowed down and watched (``FAKE_ARTCLI_LOG``, ``FAKE_ARTCLI_SLEEP``)."""
+def pooled_server(tmp_path, max_workers=2):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
-    cli = ArtCli((sys.executable, str(CTL)), max_processes=max_processes)
-    return build_server(cli, config, PreviewFolder(tmp_path / "previews"))
+    backend = FakeArtBackend(max_workers=max_workers)
+    return build_server(backend, config, PreviewFolder(tmp_path / "previews")), backend
 
 
-async def test_reset_of_several_images_runs_through_the_bounded_pool(tmp_path, roll, monkeypatch):
-    log = tmp_path / "runs"
-    log.mkdir()
-    async with Client(pooled_server(tmp_path)) as client:
+async def test_reset_of_several_images_runs_through_the_bounded_pool(tmp_path, roll):
+    server, backend = pooled_server(tmp_path)
+    async with Client(server) as client:
         await open_roll(client, roll)
-        monkeypatch.setenv("FAKE_ARTCLI_LOG", str(log))
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "0.3")
+        backend.reset_calls()
+        backend.verb_delays["open"] = 0.08
         result = await client.call_tool("reset_profile", {"paths": [str(f) for f in roll] * 2, "to": "default"})
 
     assert not result.is_error, result.content
     assert result.structured_content["failed"] == 0
-    assert peak_overlap(log) == (6, 2)  # six resolves, two at a time: the cap, and in parallel
+    assert len(backend.calls_for("open")) == 6
+    assert peak_overlap(backend.intervals) == 2  # six resolves, two at a time: the cap, and in parallel
 
 
 async def test_the_tool_describes_paths_and_its_two_result_shapes_for_reset(server):
@@ -579,13 +578,13 @@ async def test_the_tool_describes_paths_and_its_two_result_shapes_for_reset(serv
 FAKE_EXIFTOOL = Path(__file__).with_name("fake_exiftool.py")
 
 
-def exif_server(tmp_path, exiftool=...):
+def exif_server(tmp_path, exiftool=..., backend=None):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
     if exiftool is ...:
         exiftool = Exiftool((sys.executable, str(FAKE_EXIFTOOL)))
     return build_server(
-        ArtCli((sys.executable, str(FAKE))),
+        backend or FakeArtBackend(),
         config,
         PreviewFolder(tmp_path / "previews"),
         exiftool=exiftool,
@@ -626,18 +625,12 @@ async def test_inspect_reports_the_frame_ART_works_in_next_to_the_recorded_size(
     assert (data["frame_width"], data["frame_height"]) == (6000, 4000)
 
 
-async def test_inspect_frame_is_null_when_art_cli_cannot_measure_it(tmp_path, tagged, monkeypatch):
-    config = tmp_path / "config"
-    config.mkdir(exist_ok=True)
-    server = build_server(
-        ArtCli((sys.executable, str(FAKE.with_name("fake_artcli_ctl.py")))),
-        config,
-        PreviewFolder(tmp_path / "previews"),
-        exiftool=Exiftool((sys.executable, str(FAKE_EXIFTOOL))),
-    )
+async def test_inspect_frame_is_null_when_art_cli_cannot_measure_it(tmp_path, tagged):
+    backend = FakeArtBackend()
+    server = exif_server(tmp_path, backend=backend)
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(tagged)})
-        monkeypatch.setenv("FAKE_ARTCLI_EXIT", "1")
+        backend.fail_verbs["get-info"] = BackendCommandError("get-info", "boom")
         result = await client.call_tool("inspect_image", {"path": str(tagged)})
 
     assert not result.is_error, result.content
@@ -652,8 +645,22 @@ async def test_inspect_image_not_opened_is_not_open(tmp_path, tagged):
     assert result.is_error and "not_open" in result.content[0].text
 
 
-async def test_inspect_without_exiftool_says_metadata_unavailable(tmp_path, tagged):
+async def test_inspect_without_exiftool_uses_libart_get_metadata(tmp_path, tagged):
     async with Client(exif_server(tmp_path, exiftool=None)) as client:
+        opened = await client.call_tool("open_image", {"path": str(tagged)})
+        result = await client.call_tool("inspect_image", {"path": str(tagged), "tags": ["Software"]})
+
+    assert not opened.is_error and opened.structured_content["metadata"]["camera"] == "SONY ILCE-7M3"
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert (data["make"], data["model"], data["iso"], data["width"]) == ("SONY", "ILCE-7M3", 400, 6000)
+    assert data["tags"] == {"Software": "v1"}
+
+
+async def test_inspect_without_exiftool_or_get_metadata_says_metadata_unavailable(tmp_path, tagged):
+    backend = FakeArtBackend()
+    backend.metadata_unsupported = True
+    async with Client(exif_server(tmp_path, exiftool=None, backend=backend)) as client:
         opened = await client.call_tool("open_image", {"path": str(tagged)})
         result = await client.call_tool("inspect_image", {"path": str(tagged)})
 
@@ -739,60 +746,40 @@ async def test_max_size_is_between_1_and_2576(server, image):
     assert ok.structured_content["max_size"] == 2576
 
 
-async def test_max_size_sets_the_resize_layer(server, image):
+async def test_max_size_scales_the_preview_without_upscaling(server, backend, image):
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        jpeg, _ = await preview_bytes(client, image, max_size=640)
+        _, res = await preview_bytes(client, image, max_size=640)
 
-    assert b"Width=640" in jpeg and b"Height=640" in jpeg
-
-
-async def used_fast_export(client, image, **args):
-    jpeg, _ = await preview_bytes(client, image, **args)
-    return b" -f " in jpeg.split(b"args: ")[1]
-
-
-async def test_fast_export_only_when_max_size_fits_the_users_fast_export_box(server, image, tmp_path):
-    async with Client(server) as client:
-        await client.call_tool("open_image", {"path": str(image)})
-
-        assert await used_fast_export(client, image)  # 1024, default box 1920
-        assert await used_fast_export(client, image, max_size=1920)
-        assert not await used_fast_export(client, image, max_size=1921)
-
-    (tmp_path / "config" / "options").write_text(
-        "[Fast Export]\nfastexport_resize_width=2400\nfastexport_resize_height=2400\n"
-    )
-    async with Client(server) as client:
-        assert await used_fast_export(client, image, max_size=2400)
-        assert not await used_fast_export(client, image, max_size=2401)
+    assert (res.structured_content["width"], res.structured_content["height"]) == (640, 427)
 
 
 REGION = {"x": 0.25, "y": 0.5, "w": 0.5, "h": 0.25}
 
 
-async def test_region_preview_crops_at_1_to_1_without_fast_export(server, image):
+async def test_region_preview_crops_and_scales_without_changing_profile(server, backend, image):
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        jpeg, _ = await preview_bytes(client, image, region=REGION, max_size=2000)
+        _, res = await preview_bytes(client, image, region=REGION, max_size=2000)
         profile = await client.call_tool("get_profile", {"path": str(image)})
 
     # The fake image is 6000x4000: the region is 1500,2000 3000x1000 pixels.
-    assert b"X=1500\nY=2000\nW=3000\nH=1000" in jpeg
-    assert b"Width=2000" in jpeg  # the resize layer only caps at max_size
-    assert b" -f " not in jpeg.split(b"args: ")[1]
+    assert res.structured_content["shown"] == {"x": 1500, "y": 2000, "w": 3000, "h": 1000}
+    assert (res.structured_content["width"], res.structured_content["height"]) == (2000, 667)
+    assert "--crop" in backend.calls_for("preview")[-1] and "1500,2000,3000,1000" in backend.calls_for("preview")[-1]
     assert "Crop" not in profile.structured_content["raw"]
 
 
-async def test_region_is_relative_to_the_working_crop_when_there_is_one(server, image):
+async def test_region_is_relative_to_the_working_crop_when_there_is_one(server, backend, image):
     image.with_name(image.name + ".arp").write_text(
         "[Crop]\nEnabled=true\nX=1000\nY=500\nW=2000\nH=1000\nFixedRatio=false\n"
     )
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        jpeg, _ = await preview_bytes(client, image, region=REGION)
+        _, res = await preview_bytes(client, image, region=REGION)
 
-    assert b"X=1500\nY=1000\nW=1000\nH=250" in jpeg
+    assert res.structured_content["shown"] == {"x": 1500, "y": 1000, "w": 1000, "h": 250}
+    assert "1500,1000,1000,250" in backend.calls_for("preview")[-1]
 
 
 @pytest.mark.parametrize(
@@ -820,10 +807,9 @@ def images(result):
 
 @pytest.fixture
 def inline_server(tmp_path):
-    cli = ArtCli((sys.executable, str(FAKE)))
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(cli, config, PreviewFolder(tmp_path / "previews"), inline_previews=True)
+    return build_server(FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"), inline_previews=True)
 
 
 async def test_previews_are_not_inline_by_default(server, image):
@@ -865,10 +851,11 @@ async def test_a_preview_can_be_written_to_a_path_of_the_callers_choice(server, 
 
     assert not result.is_error, result.content
     assert result.structured_content == {
-        "path": str(out), "max_size": 640, "shown": {"x": 0, "y": 0, "w": 6000, "h": 4000},
+        "path": str(out), "max_size": 640, "width": 640, "height": 427,
+        "shown": {"x": 0, "y": 0, "w": 6000, "h": 4000},
     }  # fmt: skip
     jpeg = out.read_bytes()
-    assert jpeg.startswith(b"\xff\xd8") and b"Width=640" in jpeg
+    assert jpeg.startswith(b"\xff\xd8")
     assert leftovers(tmp_path) == []  # the server's own copy is not kept next to it
 
 

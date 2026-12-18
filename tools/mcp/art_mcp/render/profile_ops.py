@@ -34,7 +34,7 @@ from art_mcp.profile import (
     version_warnings,
 )
 from art_mcp.render.errors import RenderError, render_error
-from art_mcp.render.metadata_ops import MetadataSummary, summarize
+from art_mcp.render.metadata_ops import MetadataSummary, parse_art_metadata, summarize
 from art_mcp.render.sampling_ops import sample_working_profile
 from art_mcp.render.session import OpenSource, ProfileSource, RenderSession
 from art_mcp.render.store import WorkingProfile
@@ -144,13 +144,20 @@ def profile_file(profile: str | None) -> Path | None:
 def load_image(session: RenderSession, image: Path, preset: Path | None) -> tuple[OpenSource, MetadataSummary | None]:
     """Open ``image`` (``preset``: the ``.arp`` to start from, if any); where
     its working profile came from and its metadata summary."""
-    source = session.open(image, preset)
+    source, raw_meta = session.open_with_metadata(image, preset)
     summary = None
     if session.exiftool is not None:
         try:
             summary = summarize(session.exiftool.read(image))
         except ExiftoolError:
             pass  # opening still works; inspect_image reports the reason
+    elif raw_meta is not None:
+        candidate = summarize(parse_art_metadata(raw_meta[0], raw_meta[1]))
+        if any(
+            v is not None
+            for v in (candidate.camera, candidate.lens, candidate.capture_date, candidate.width, candidate.height)
+        ):
+            summary = candidate
     return source, summary
 
 
@@ -287,7 +294,7 @@ def run_in_pool(
     reports a failure of its own job in its result."""
     results: list[Result | None] = [None] * len(jobs)
     done = 0
-    with ThreadPoolExecutor(max_workers=max(1, session.cli.max_processes)) as pool:
+    with ThreadPoolExecutor(max_workers=session.max_workers) as pool:
         futures = {pool.submit(work, job): i for i, job in enumerate(jobs)}
         for future in as_completed(futures):
             results[futures[future]] = future.result()

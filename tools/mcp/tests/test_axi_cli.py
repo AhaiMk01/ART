@@ -2,13 +2,16 @@ import sys
 from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend
 
 from art_mcp.axi import cli, core
 from art_mcp.axi.state import DiskStore, FileImageLocks, StatePreviews
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.session import RenderSession
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
+
+@pytest.fixture
+def backend():
+    return FakeArtBackend()
 
 
 @pytest.fixture
@@ -20,8 +23,8 @@ def image(tmp_path):
 
 
 @pytest.fixture
-def axi(tmp_path, monkeypatch, capsys):
-    """Runs `art-axi <args>` against the fake art-cli, each run a fresh session
+def axi(tmp_path, monkeypatch, capsys, backend):
+    """Runs `art-axi <args>` against the fake backend, each run a fresh session
     over one state folder (as separate processes would be)."""
     home = tmp_path / "state"
     monkeypatch.setenv("ART_AXI_HOME", str(home))
@@ -30,8 +33,9 @@ def axi(tmp_path, monkeypatch, capsys):
 
     def factory(ctx):
         return RenderSession(
-            ArtCli((sys.executable, str(FAKE))), config, StatePreviews(ctx.home / "previews"), None, False,
+            backend, config, StatePreviews(ctx.home / "previews"), None, False,
             store=DiskStore(ctx.home), locks=FileImageLocks(ctx.home / "locks"),
+            open_editor_files=lambda: [],
         )  # fmt: skip
 
     def run(*args):
@@ -257,13 +261,13 @@ def test_reset_says_what_it_discarded(axi, image):
 
 
 @pytest.fixture
-def rendered_png(tmp_path, monkeypatch):
-    """What the fake art-cli renders for stats: a real 8-bit PNG."""
+def rendered_png(tmp_path, backend):
+    """What the fake backend renders for stats: a real 8-bit PNG."""
     from PIL import Image
 
     png = tmp_path / "render.png"
     Image.new("RGB", (64, 48), (120, 130, 140)).save(png)
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(png))
+    backend.png_source = png
 
 
 def test_stats_set_measures_without_storing(axi, image, rendered_png):

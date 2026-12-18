@@ -4,19 +4,17 @@ import base64
 import io
 import json
 import random
-import sys
 from pathlib import Path
 
 import pytest
-from fake_live_art import FakeArt, FakeEditor, answer, fail, write_preview
+from fake_backend import FakeArtBackend, peak_overlap
+from fake_live_art import FakeEditor, FakeGuiBackend, answer, fail, write_preview
 from mcp.client.client import Client
 from PIL import Image
-from test_artcli_run import peak_overlap
 
-from art_mcp.live.channel import ControlChannel
+from art_mcp.frame import Rect, region_rect
 from art_mcp.live.server import build_server as build_live
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli, Rect, region_rect
 from art_mcp.render.preview_tools import Region
 from art_mcp.render.server import build_server as build_render
 from art_mcp.sampling import (
@@ -34,8 +32,6 @@ from art_mcp.sampling import (
     spot_runs,
 )
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
-CTL = Path(__file__).with_name("fake_artcli_ctl.py")
 pytestmark = pytest.mark.anyio
 
 EDITOR_PROFILE = "[Exposure]\nCompensation=0\n"
@@ -456,21 +452,21 @@ def image(tmp_path):
 
 
 @pytest.fixture
-def render(tmp_path, monkeypatch):
-    log = tmp_path / "args.log"
-    monkeypatch.setenv("FAKE_ARGS_LOG", str(log))
+def render(tmp_path):
     config = tmp_path / "config"
     config.mkdir()
-    server = build_render(ArtCli((sys.executable, str(FAKE))), config, PreviewFolder(tmp_path / "previews"))
-    return server, log
+    backend = FakeArtBackend()
+    server = build_render(backend, config, PreviewFolder(tmp_path / "previews"))
+    return server, backend
 
 
-def logged(log):
-    return [json.loads(line) for line in log.read_text().splitlines()]
+def spot_coords(args):
+    pos = [v for i, v in enumerate(args) if v != "--stage" and (i == 0 or args[i - 1] != "--stage")]
+    return [int(v) for v in pos[2::2]]
 
 
-async def test_render_sample_spots_runs_x_without_an_output_file(render, image):
-    server, log = render
+async def test_render_sample_spots_runs_sample_spots_verb(render, image):
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool(
@@ -483,18 +479,16 @@ async def test_render_sample_spots_runs_x_without_an_output_file(render, image):
         "width": 6000, "height": 4000, "space": "working", "size": 8,
         "stage": "source", "unit": "linear_65535",
         "spots": [
-            {"x": 10, "y": 20, "size": 8, "avg": [10, 20, 8], "max": [11, 21, 9]},
-            {"x": 5999, "y": 3999, "size": 8, "avg": [5999, 3999, 8], "max": [6000, 4000, 9]},
+            {"x": 10, "y": 20, "size": 8, "avg": [10, 20, 8], "max": [11, 21, 9], "sd": [0.0, 0.0, 0.0]},
+            {"x": 5999, "y": 3999, "size": 8, "avg": [5999, 3999, 8], "max": [6000, 4000, 9], "sd": [0.0, 0.0, 0.0]},
         ],
     }  # fmt: skip
-    [call] = [a for a in logged(log) if "-x" in a]
-    assert call[call.index("-x") + 1] == "8,working,10,20,5999,3999"
-    assert "-o" not in call and "-O" not in call and "-p" in call
-    assert call[call.index("-c") + 1] == str(image)
+    [call] = backend.calls_for("sample-spots")
+    assert call == ("8", "working", "10", "20", "5999", "3999", "--stage", "source")
 
 
 async def test_render_sample_spots_default_size_and_input_space(render, image):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool(
@@ -502,8 +496,8 @@ async def test_render_sample_spots_default_size_and_input_space(render, image):
         )
 
     assert result.structured_content["size"] == 32 and result.structured_content["space"] == "input"
-    [call] = [a for a in logged(log) if "-x" in a]
-    assert call[call.index("-x") + 1] == "32,input,1,2"
+    [call] = backend.calls_for("sample-spots")
+    assert call[:4] == ("32", "input", "1", "2")
 
 
 @pytest.mark.parametrize(
@@ -520,20 +514,18 @@ async def test_render_sample_spots_default_size_and_input_space(render, image):
     ],
 )
 async def test_render_sample_spots_validates_before_running(render, image, arguments):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        before = len(logged(log))
         result = await client.call_tool("sample_spots", {"path": str(image), **arguments})
 
     assert result.is_error and "out_of_range:" in result.content[0].text
-    assert not [a for a in logged(log)[before:] if "-x" in a]
+    assert not backend.calls_for("sample-spots")
 
 
-@pytest.mark.parametrize("mode", ["release", "silent"])
-async def test_render_sample_spots_without_fork_support_is_unsupported(render, image, monkeypatch, mode):
-    server, _ = render
-    monkeypatch.setenv("FAKE_SPOTS", mode)
+async def test_render_sample_spots_without_fork_support_is_unsupported(render, image):
+    server, backend = render
+    backend.spots_mode = "unsupported"
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("sample_spots", {"path": str(image), "spots": [{"x": 1, "y": 1}]})
@@ -555,27 +547,22 @@ def forty_spots():
     return [{"x": n, "y": 100 + n} for n in range(1, 41)]
 
 
-def sampling_runs(log):
-    """The x of every spot of each art-cli run that sampled, in the order the runs started."""
-    runs = []
-    for call in logged(log):
-        if "-x" in call:
-            coords = call[call.index("-x") + 1].split(",")[2:]
-            runs.append([int(v) for v in coords[::2]])
-    return runs
+def sampling_runs(backend):
+    """The x of every spot of each sample-spots call, in the order the runs started."""
+    return [spot_coords(call) for call in backend.calls_for("sample-spots")]
 
 
-async def test_render_sample_spots_40_spots_make_3_runs_and_come_back_in_order(render, image, monkeypatch):
-    server, log = render
+async def test_render_sample_spots_40_spots_make_3_runs_and_come_back_in_order(render, image):
+    server, backend = render
     # the first run is the slowest: it finishes last, the answer still follows the request
-    monkeypatch.setenv("FAKE_SPOTS_SLOW_X", "1")
+    backend.spots_slow_x = 1
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        before = len(logged(log))
+        backend.reset_calls()
         result = await client.call_tool("sample_spots", {"path": str(image), "spots": forty_spots(), "size": 8})
 
     assert not result.is_error, result.content
-    runs = sampling_runs(log)
+    runs = sampling_runs(backend)
     assert sorted(len(r) for r in runs) == [8, 16, 16]
     assert sorted(sum(runs, [])) == list(range(1, 41))
     sampled = result.structured_content
@@ -583,53 +570,53 @@ async def test_render_sample_spots_40_spots_make_3_runs_and_come_back_in_order(r
     assert [(s["x"], s["y"]) for s in sampled["spots"]] == [(n, 100 + n) for n in range(1, 41)]
     assert [s["avg"] for s in sampled["spots"]] == [[n, 100 + n, 8] for n in range(1, 41)]
     assert [s["max"] for s in sampled["spots"]] == [[n + 1, 101 + n, 9] for n in range(1, 41)]
-    # the frame is measured once (a row and a column probe), not per run
-    assert len([a for a in logged(log)[before:] if "-x" not in a]) == 2
+    # the frame is measured once via get-info, not per run
+    assert len(backend.calls_for("get-info")) == 1
 
 
 async def test_render_sample_spots_takes_64_spots_in_4_runs_and_17_in_2(render, image):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         many = [{"x": n, "y": 5} for n in range(1, 65)]
         result = await client.call_tool("sample_spots", {"path": str(image), "spots": many})
         assert not result.is_error, result.content
         assert [s["x"] for s in result.structured_content["spots"]] == list(range(1, 65))
-        assert sorted(len(r) for r in sampling_runs(log)) == [16, 16, 16, 16]
-        start = len(sampling_runs(log))
+        assert sorted(len(r) for r in sampling_runs(backend)) == [16, 16, 16, 16]
+        start = len(sampling_runs(backend))
         result = await client.call_tool("sample_spots", {"path": str(image), "spots": many[:17]})
         assert not result.is_error and len(result.structured_content["spots"]) == 17
-        assert sorted(len(r) for r in sampling_runs(log)[start:]) == [1, 16]
+        assert sorted(len(r) for r in sampling_runs(backend)[start:]) == [1, 16]
 
 
-async def test_render_sample_spots_16_spots_stay_one_run_with_the_plain_error(render, image, monkeypatch):
-    server, log = render
-    monkeypatch.setenv("FAKE_SPOTS_FAIL_X", "3")
+async def test_render_sample_spots_16_spots_stay_one_run_with_the_plain_error(render, image):
+    server, backend = render
+    backend.spots_fail_x = 3
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("sample_spots", {"path": str(image), "spots": forty_spots()[:16]})
 
-    assert len(sampling_runs(log)) == 1
-    assert result.is_error and "render_failed: art-cli exited with 3: sampling failed" in result.content[0].text
+    assert len(sampling_runs(backend)) == 1
+    assert result.is_error and "render_failed: sampling failed" in result.content[0].text
     assert "spots " not in result.content[0].text
 
 
-async def test_render_sample_spots_a_failing_run_fails_the_call_and_says_which_spots(render, image, monkeypatch):
-    server, _ = render
-    monkeypatch.setenv("FAKE_SPOTS_FAIL_X", "20")  # spot 20 is in the second run, spots 17 to 32
+async def test_render_sample_spots_a_failing_run_fails_the_call_and_says_which_spots(render, image):
+    server, backend = render
+    backend.spots_fail_x = 20  # spot 20 is in the second run, spots 17 to 32
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("sample_spots", {"path": str(image), "spots": forty_spots()})
 
     assert result.is_error and not result.structured_content
     text = result.content[0].text
-    assert "render_failed: art-cli exited with 3: sampling failed" in text
+    assert "render_failed: sampling failed" in text
     assert "(spots 17 to 32 of 40; no result returned)" in text
 
 
-async def test_render_sample_spots_40_spots_without_spot_sampling_is_unsupported(render, image, monkeypatch):
-    server, _ = render
-    monkeypatch.setenv("FAKE_SPOTS", "release")
+async def test_render_sample_spots_40_spots_without_spot_sampling_is_unsupported(render, image):
+    server, backend = render
+    backend.spots_mode = "unsupported"
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("sample_spots", {"path": str(image), "spots": forty_spots()})
@@ -650,30 +637,18 @@ async def test_sample_spots_description_is_generic_and_points_at_the_skills(rend
 
 
 @pytest.mark.parametrize("histogram", [False, True])
-async def test_render_image_stats_of_a_known_image(render, image, known_png, monkeypatch, histogram, tmp_path):
-    server, log = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(known_png))
+async def test_render_image_stats_of_a_known_image(render, image, known_png, histogram, tmp_path):
+    server, backend = render
+    backend.png_source = known_png
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("image_stats", {"path": str(image), "histogram": histogram})
 
     assert not result.is_error, result.content
     check_known_stats(result.structured_content, histogram)
-    [call] = [a for a in logged(log) if "-b8" in a]
-    assert "-f" in call and "-n" in call and call[call.index("-o") + 1].endswith(".png")
+    [call] = backend.calls_for("preview")
+    assert call[0].endswith(".png")
     assert not list((tmp_path / "previews").glob("stats-*"))
-
-
-async def test_render_image_stats_beyond_the_fast_box_does_not_use_f(render, image, known_png, monkeypatch):
-    server, log = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(known_png))
-    async with Client(server) as client:
-        await client.call_tool("open_image", {"path": str(image)})
-        result = await client.call_tool("image_stats", {"path": str(image), "max_size": 2000})
-
-    assert not result.is_error, result.content
-    [call] = [a for a in logged(log) if "-b8" in a]
-    assert "-f" not in call
 
 
 @pytest.mark.parametrize("size", [0, 2577])
@@ -695,17 +670,17 @@ OUTSIDE_THE_IMAGE = [
 
 
 async def test_render_image_stats_of_a_region_is_one_render_cropped_afterwards(
-    render, image, lamps, monkeypatch, tmp_path
+    render, image, lamps, tmp_path
 ):
-    server, log = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(lamps))
+    server, backend = render
+    backend.png_source = lamps
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         calls = {}
         for name, arguments in (("whole", {}), ("left", {"region": LEFT}), ("right", {"region": RIGHT})):
-            before = len(logged(log))
+            before = len(backend.calls_for("preview"))
             calls[name] = await client.call_tool("image_stats", {"path": str(image), "detail": "full", **arguments})
-            assert len(logged(log)) == before + 1, name  # one art-cli run: no frame probe, no crop render
+            assert len(backend.calls_for("preview")) == before + 1, name
 
     for result in calls.values():
         assert not result.is_error, result.content
@@ -713,14 +688,14 @@ async def test_render_image_stats_of_a_region_is_one_render_cropped_afterwards(
     check_lamp_halves(calls["whole"].structured_content, left, right)
     assert left["region"] == LEFT_PIXELS and right["region"] == RIGHT_PIXELS
     assert (left["width"], left["height"]) == (20, 10)
-    for call in [a for a in logged(log) if "-b8" in a]:
-        assert "-f" in call and call.count("-p") == 2  # the whole-image render, no crop layer
+    for call in backend.calls_for("preview"):
+        assert "0,0,6000,4000" in call  # whole-image render; region cropped in Python
     assert not list((tmp_path / "previews").glob("stats-*"))
 
 
-async def test_render_image_stats_region_and_bins_of_a_part(render, image, lamps, monkeypatch):
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(lamps))
+async def test_render_image_stats_region_and_bins_of_a_part(render, image, lamps):
+    server, backend = render
+    backend.png_source = lamps
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool(
@@ -736,22 +711,22 @@ async def test_render_image_stats_region_and_bins_of_a_part(render, image, lamps
 
 @pytest.mark.parametrize("region", OUTSIDE_THE_IMAGE)
 async def test_render_image_stats_region_outside_the_image_is_out_of_range(render, image, region):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        before = len(logged(log))
+        before = len(backend.calls_for("preview"))
         result = await client.call_tool("image_stats", {"path": str(image), "region": region})
         preview = await client.call_tool("render_preview", {"path": str(image), "region": region})
-        assert len(logged(log)) == before  # refused before anything ran
+        assert len(backend.calls_for("preview")) == before  # refused before anything ran
 
     assert result.is_error and "out_of_range:" in result.content[0].text
     # one rectangle, one rule: the same refusal as render_preview's
     assert result.content[0].text.partition("out_of_range:")[2] == preview.content[0].text.partition("out_of_range:")[2]
 
 
-async def test_render_image_stats_region_of_a_few_pixels_is_out_of_range(render, image, lamps, monkeypatch, tmp_path):
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(lamps))
+async def test_render_image_stats_region_of_a_few_pixels_is_out_of_range(render, image, lamps, tmp_path):
+    server, backend = render
+    backend.png_source = lamps
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool(
@@ -764,18 +739,18 @@ async def test_render_image_stats_region_of_a_few_pixels_is_out_of_range(render,
 
 @pytest.mark.parametrize("bins", [0, 7, 12, 128, 256])
 async def test_render_image_stats_bins_out_of_range(render, image, bins):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        before = len(logged(log))
+        before = len(backend.calls_for("preview"))
         result = await client.call_tool("image_stats", {"path": str(image), "bins": bins})
-        assert len(logged(log)) == before
+        assert len(backend.calls_for("preview")) == before
     assert result.is_error and "out_of_range:" in result.content[0].text and "8, 16, 32 or 64" in result.content[0].text
 
 
-async def test_render_image_stats_summary_numbers_and_bins_of_a_known_image(render, image, shape, monkeypatch):
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(shape))
+async def test_render_image_stats_summary_numbers_and_bins_of_a_known_image(render, image, shape):
+    server, backend = render
+    backend.png_source = shape
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         default = await client.call_tool("image_stats", {"path": str(image)})
@@ -798,13 +773,13 @@ async def test_render_image_stats_documents_region_and_bins(render):
 # -- Render: detail levels and several images -------------------------------------
 
 
-def render_server(tmp_path, *, cli=FAKE, max_processes=2):
-    """A Render server without the argument log (the fake's appends are not safe for several runs at once)."""
+def render_server(tmp_path, *, backend=None, max_workers=2):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
-    return build_render(
-        ArtCli((sys.executable, str(cli)), max_processes=max_processes), config, PreviewFolder(tmp_path / "previews")
-    )
+    b = backend or FakeArtBackend(max_workers=max_workers)
+    if (tmp_path / "pngs").is_dir() and b.png_dir is None:
+        b.png_dir = tmp_path / "pngs"
+    return build_render(b, config, PreviewFolder(tmp_path / "previews"))
 
 
 async def open_all(client, frames):
@@ -823,8 +798,8 @@ STANDARD_KEYS = FULL_KEYS - {"std", "min", "max", "mode"}
 
 
 @pytest.fixture
-def roll(tmp_path, monkeypatch):
-    """Three raws of 10 x 10 pixels, each 'rendered' by the fake art-cli from a PNG of its own:
+def roll(tmp_path):
+    """Three raws of 10 x 10 pixels, each 'rendered' by the fake backend from a PNG of its own:
     1 is (100, 150, 200) throughout; 2 has 10 black pixels in 100, the rest grey 50; 3 has 5 white
     pixels in 100, the rest grey 200."""
     folder, pngs = tmp_path / "roll", tmp_path / "pngs"
@@ -841,7 +816,6 @@ def roll(tmp_path, monkeypatch):
         frame.write_bytes(b"raw")
         save_pixels(pngs / f"FILM_{n}.png", (10, 10), look)
         frames.append(frame)
-    monkeypatch.setenv("FAKE_PNG_DIR", str(pngs))
     return frames
 
 
@@ -856,9 +830,9 @@ def check_roll_compact(items):
         assert third[channel] == level(0, 0.05, 200, 200, 255)
 
 
-async def test_render_image_stats_default_is_standard_detail_without_nulls(render, image, known_png, monkeypatch):
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(known_png))
+async def test_render_image_stats_default_is_standard_detail_without_nulls(render, image, known_png):
+    server, backend = render
+    backend.png_source = known_png
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("image_stats", {"path": str(image)})
@@ -881,9 +855,9 @@ async def test_render_image_stats_default_is_standard_detail_without_nulls(rende
         ("full", FULL_KEYS, STANDARD_PERCENTILES),
     ],
 )
-async def test_render_image_stats_detail_levels(render, image, known_png, monkeypatch, detail, keys, percentiles):
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(known_png))
+async def test_render_image_stats_detail_levels(render, image, known_png, detail, keys, percentiles):
+    server, backend = render
+    backend.png_source = known_png
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("image_stats", {"path": str(image), "detail": detail})
@@ -895,10 +869,10 @@ async def test_render_image_stats_detail_levels(render, image, known_png, monkey
     assert "null" not in result.content[0].text
 
 
-async def test_render_image_stats_output_schema_keeps_the_omitted_fields_optional(render, image, lamps, monkeypatch):
+async def test_render_image_stats_output_schema_keeps_the_omitted_fields_optional(render, image, lamps):
     jsonschema = pytest.importorskip("jsonschema")
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(lamps))
+    server, backend = render
+    backend.png_source = lamps
     everything = {"detail": "full", "bins": 8, "histogram": True, "region": LEFT}
     async with Client(server) as client:
         tool = {t.name: t for t in (await client.list_tools()).tools}["image_stats"]
@@ -922,13 +896,13 @@ async def test_render_image_stats_output_schema_keeps_the_omitted_fields_optiona
 
 
 async def test_render_image_stats_unknown_detail_is_out_of_range_before_rendering(render, image):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        before = len(logged(log))
+        before = len(backend.calls_for("preview"))
         result = await client.call_tool("image_stats", {"path": str(image), "detail": "huge"})
         several = await client.call_tool("image_stats", {"paths": [str(image)], "detail": "huge"})
-        assert len(logged(log)) == before
+        assert len(backend.calls_for("preview")) == before
 
     for refused in (result, several):
         assert refused.is_error and "out_of_range:" in refused.content[0].text
@@ -948,12 +922,12 @@ async def test_render_image_stats_unknown_detail_is_out_of_range_before_renderin
     ],
 )
 async def test_render_image_stats_refuses_a_bad_call_before_rendering_anything(render, image, arguments, words):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        before = len(logged(log))
+        before = len(backend.calls_for("preview"))
         result = await client.call_tool("image_stats", arguments(image))
-        assert len(logged(log)) == before
+        assert len(backend.calls_for("preview")) == before
 
     assert result.is_error and "out_of_range:" in result.content[0].text and words in result.content[0].text
 
@@ -1008,10 +982,20 @@ async def test_render_image_stats_of_several_images_gives_each_the_same_options(
 
 async def test_render_image_stats_one_image_that_fails_is_its_own_error_and_the_others_come_back(tmp_path, roll):
     unopened = str(roll[0].with_name("FILM_9.ARW"))
-    unreadable = roll[0].with_name("FILM_4.ARW")  # no PNG of its own: the fake's render does not decode
+    unreadable = roll[0].with_name("FILM_4.ARW")
     unreadable.write_bytes(b"raw")
     paths = [str(roll[0]), unopened, str(roll[2]), str(unreadable)]
-    async with Client(render_server(tmp_path)) as client:
+    backend = FakeArtBackend()
+    backend.png_dir = tmp_path / "pngs"
+
+    def corrupt_fourth(verb, args, handle):
+        if verb == "preview" and handle.image and handle.image.name == "FILM_4.ARW":
+            Path(args[0]).write_bytes(b"not a png")
+            return {"width": 1, "height": 1}
+        return None
+
+    backend.on_call = corrupt_fourth
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, [roll[0], roll[2], unreadable])
         result = await client.call_tool("image_stats", {"paths": paths})
 
@@ -1051,24 +1035,24 @@ async def test_render_image_stats_of_several_images_reports_progress_per_image(t
     assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
 
 
-async def test_render_image_stats_of_several_images_runs_through_the_bounded_pool(tmp_path, roll, monkeypatch):
-    log = tmp_path / "runs"
-    log.mkdir()
+async def test_render_image_stats_of_several_images_runs_through_the_bounded_pool(tmp_path, roll):
     many = []
     for n in range(6):
         frame = roll[0].with_name(f"FILM_{n + 10}.ARW")
         frame.write_bytes(b"raw")
         many.append(frame)
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(tmp_path / "pngs" / "FILM_1.png"))
-    async with Client(render_server(tmp_path, cli=CTL, max_processes=2)) as client:
+    backend = FakeArtBackend(max_workers=2)
+    backend.png_source = tmp_path / "pngs" / "FILM_1.png"
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, many)
-        monkeypatch.setenv("FAKE_ARTCLI_LOG", str(log))
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "0.3")
+        backend.intervals.clear()
+        backend.verb_delays["preview"] = 0.08
         result = await client.call_tool("image_stats", {"paths": [str(f) for f in many]})
 
     assert not result.is_error, result.content
     assert result.structured_content["failed"] == 0
-    assert peak_overlap(log) == (6, 2)  # six renders, two at a time: the cap, and in parallel
+    assert len(backend.calls_for("preview")) == 6
+    assert peak_overlap(backend.intervals) == 2  # six renders, two at a time: the cap, and in parallel
 
 
 async def test_render_image_stats_documents_detail_and_paths(render):
@@ -1090,7 +1074,7 @@ async def test_render_image_stats_says_where_the_statistics_are_for_path_and_for
     assert STATS_SHAPE in " ".join(tool.description.split())
 
 
-async def test_render_image_stats_results_are_small(tmp_path, monkeypatch):
+async def test_render_image_stats_results_are_small(tmp_path):
     """The default result is about 700 characters, the compact one about 450 (370 with nothing clipped: the
     fractions are not rounded), twelve compact ones about 5 KB."""
     rng = random.Random(7)
@@ -1098,7 +1082,6 @@ async def test_render_image_stats_results_are_small(tmp_path, monkeypatch):
     img = Image.new("RGB", (97, 61))  # an awkward pixel count: the fractions have all their decimals
     img.putdata([tuple(min(255, max(0, int(rng.gauss(mid, 70)))) for mid in (90, 120, 150)) for _ in range(97 * 61)])
     img.save(photo)
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(photo))
     frames = []
     for n in range(12):
         frame = tmp_path / "roll" / f"FILM_{n}.ARW"
@@ -1110,7 +1093,9 @@ async def test_render_image_stats_results_are_small(tmp_path, monkeypatch):
         assert not result.is_error, result.content
         return len(json.dumps(result.structured_content, separators=(",", ":")))
 
-    async with Client(render_server(tmp_path)) as client:
+    backend = FakeArtBackend()
+    backend.png_source = photo
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, frames)
         standard = size(await client.call_tool("image_stats", {"path": str(frames[0])}))
         compact = size(await client.call_tool("image_stats", {"path": str(frames[0]), "detail": "compact"}))
@@ -1124,23 +1109,21 @@ async def test_render_image_stats_results_are_small(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def art(tmp_path):
-    fake = FakeArt(tmp_path / "config")
-    yield fake
-    fake.close()
+def art():
+    return FakeGuiBackend()
 
 
-def requests(art, op):
-    return [json.loads(line) for line in art.received[1:] if json.loads(line).get("op") == op]
+def requests(art, verb):
+    return art.calls_for(verb)
 
 
 async def test_live_sample_spots_sends_the_op_and_returns_its_result(art, tmp_path):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE)
     values = {"x": 7, "y": 9, "avg": [100.5, 200, 300], "max": [110, 210, 310]}
-    art.ops["sample_spots"] = answer({"width": 6000, "height": 4000, "spots": [values]})
+    art.verbs["sample-spots"] = answer({"width": 6000, "height": 4000, "spots": [values]})
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool(
             "sample_spots", {"path": photo, "spots": [{"x": 7, "y": 9}], "size": 16, "space": "input"}
         )
@@ -1150,8 +1133,7 @@ async def test_live_sample_spots_sends_the_op_and_returns_its_result(art, tmp_pa
         "width": 6000, "height": 4000, "space": "input", "size": 16,
         "stage": "source", "unit": "linear_65535", "spots": [{**values, "size": 16}],
     }  # fmt: skip
-    [req] = requests(art, "sample_spots")
-    assert req["args"] == {"path": photo, "spots": [[7, 9]], "size": 16, "space": "input"}
+    assert requests(art, "sample-spots") == [["16", "input", "7", "9"]]
 
 
 @pytest.mark.parametrize(
@@ -1167,73 +1149,80 @@ async def test_live_sample_spots_sends_the_op_and_returns_its_result(art, tmp_pa
 async def test_live_sample_spots_validates_before_asking_art(art, tmp_path, arguments):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE)
-    art.ops["sample_spots"] = answer({"width": 1, "height": 1, "spots": []})
+    art.verbs["sample-spots"] = answer({"width": 1, "height": 1, "spots": []})
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": photo, **arguments})
 
     assert result.is_error and "out_of_range:" in result.content[0].text
-    assert not requests(art, "sample_spots")
+    assert not requests(art, "sample-spots")
 
 
 async def test_live_sample_spots_skips_the_frame_check_while_size_unknown(art, tmp_path):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE, width=None, height=None)
-    art.ops["sample_spots"] = answer({"width": 100, "height": 100, "spots": []})
+    art.verbs["sample-spots"] = answer({"width": 100, "height": 100, "spots": []})
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": photo, "spots": [{"x": 99999, "y": 1}]})
 
     assert not result.is_error, result.content
-    assert requests(art, "sample_spots")
+    assert requests(art, "sample-spots")
 
 
 async def test_live_sample_spots_art_errors_pass_through(art, tmp_path):
-    art.ops["sample_spots"] = fail("not_open", "a.ARW is not open in ART")
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    FakeEditor(art)
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": str(tmp_path / "a.ARW"), "spots": [{"x": 1, "y": 1}]})
     assert result.is_error and "not_open:" in result.content[0].text
 
 
 async def test_live_sample_spots_garbled_reply_is_bad_reply(art, tmp_path):
-    art.ops["sample_spots"] = answer("nonsense")
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("sample_spots", {"path": str(tmp_path / "a.ARW"), "spots": [{"x": 1, "y": 1}]})
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
+    art.verbs["sample-spots"] = answer("nonsense")
+    async with Client(build_live(art)) as client:
+        result = await client.call_tool("sample_spots", {"path": photo, "spots": [{"x": 1, "y": 1}]})
     assert result.is_error and "bad_reply:" in result.content[0].text
 
 
 @pytest.mark.parametrize("histogram", [False, True])
 async def test_live_image_stats_asks_for_a_png_preview(art, tmp_path, known_png, histogram):
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
     previews = PreviewFolder(tmp_path / "previews")
-    art.ops["preview"] = write_preview(known_png.read_bytes(), width=10, height=10)
+    art.verbs["preview"] = write_preview(known_png.read_bytes(), width=10, height=10)
 
-    async with Client(build_live(ControlChannel(art.config_dir), previews=previews)) as client:
+    async with Client(build_live(art, previews=previews)) as client:
         result = await client.call_tool(
-            "image_stats", {"path": str(tmp_path / "a.ARW"), "max_size": 800, "histogram": histogram}
+            "image_stats", {"path": photo, "max_size": 800, "histogram": histogram}
         )
 
     assert not result.is_error, result.content
     check_known_stats(result.structured_content, histogram)
     [req] = requests(art, "preview")
-    assert req["args"]["output"].endswith(".png") and req["args"]["max_size"] == 800
+    assert req[0].endswith(".png") and "--scale" in req
     assert not list((tmp_path / "previews").glob("*.png"))
 
 
 async def test_live_image_stats_unreadable_preview_is_bad_reply(art, tmp_path):
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
     previews = PreviewFolder(tmp_path / "previews")
-    art.ops["preview"] = write_preview(b"not a png", width=1, height=1)
-    async with Client(build_live(ControlChannel(art.config_dir), previews=previews)) as client:
-        result = await client.call_tool("image_stats", {"path": str(tmp_path / "a.ARW")})
+    art.verbs["preview"] = write_preview(b"not a png", width=1, height=1)
+    async with Client(build_live(art, previews=previews)) as client:
+        result = await client.call_tool("image_stats", {"path": photo})
     assert result.is_error and "bad_reply:" in result.content[0].text
     assert not list((tmp_path / "previews").glob("*.png"))
 
 
 async def test_live_image_stats_of_a_region_crops_the_one_preview(art, tmp_path, lamps):
-    previews = PreviewFolder(tmp_path / "previews")
-    art.ops["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
     photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
+    previews = PreviewFolder(tmp_path / "previews")
+    art.verbs["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
 
-    async with Client(build_live(ControlChannel(art.config_dir), previews=previews)) as client:
+    async with Client(build_live(art, previews=previews)) as client:
         results = {
             name: await client.call_tool("image_stats", {"path": photo, "detail": "full", **arguments})
             for name, arguments in (("whole", {}), ("left", {"region": LEFT}), ("right", {"region": RIGHT}))
@@ -1248,15 +1237,17 @@ async def test_live_image_stats_of_a_region_crops_the_one_preview(art, tmp_path,
     # ART is asked for the whole preview each time: the region is not sent to it
     previews_asked = requests(art, "preview")
     assert len(previews_asked) == 3
-    assert all(set(req["args"]) == {"path", "output", "max_size"} for req in previews_asked)
+    assert all("--crop" not in req for req in previews_asked)
     assert not list((tmp_path / "previews").glob("*.png"))
 
 
 async def test_live_image_stats_region_and_bins_of_a_part(art, tmp_path, lamps):
-    art.ops["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
-    async with Client(build_live(ControlChannel(art.config_dir), previews=PreviewFolder(tmp_path / "p"))) as client:
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
+    art.verbs["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
+    async with Client(build_live(art, previews=PreviewFolder(tmp_path / "p"))) as client:
         result = await client.call_tool(
-            "image_stats", {"path": str(tmp_path / "a.ARW"), "region": LEFT, "bins": 8, "detail": "full"}
+            "image_stats", {"path": photo, "region": LEFT, "bins": 8, "detail": "full"}
         )
     assert not result.is_error, result.content
     assert result.structured_content["r"]["bins"] == [0, 0, 0, 0, 0, 0, 0.8, 0.2]
@@ -1268,19 +1259,21 @@ async def test_live_image_stats_region_and_bins_of_a_part(art, tmp_path, lamps):
     [*({"region": r} for r in OUTSIDE_THE_IMAGE), {"bins": 7}, {"bins": 256}],
 )
 async def test_live_image_stats_bad_region_or_bins_is_out_of_range_before_asking_art(art, tmp_path, arguments):
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("image_stats", {"path": str(tmp_path / "a.ARW"), **arguments})
     assert result.is_error and "out_of_range:" in result.content[0].text
     assert not requests(art, "preview")
 
 
 async def test_live_image_stats_region_of_a_few_pixels_is_out_of_range(art, tmp_path, lamps):
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
     previews = PreviewFolder(tmp_path / "previews")
-    art.ops["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
-    async with Client(build_live(ControlChannel(art.config_dir), previews=previews)) as client:
+    art.verbs["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
+    async with Client(build_live(art, previews=previews)) as client:
         result = await client.call_tool(
             "image_stats",
-            {"path": str(tmp_path / "a.ARW"), "region": {"x": 0, "y": 0, "w": 0.1, "h": 0.1}},
+            {"path": photo, "region": {"x": 0, "y": 0, "w": 0.1, "h": 0.1}},
         )
     assert result.is_error and "out_of_range:" in result.content[0].text
     assert "at least 16 pixels" in result.content[0].text
@@ -1288,84 +1281,68 @@ async def test_live_image_stats_region_of_a_few_pixels_is_out_of_range(art, tmp_
 
 
 async def test_live_image_stats_says_where_the_statistics_are_for_path_and_for_paths(art):
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         tool = {t.name: t for t in (await client.list_tools()).tools}["image_stats"]
     assert STATS_SHAPE in " ".join(tool.description.split())
 
 
 async def test_live_image_stats_documents_region_and_bins(art):
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         tool = {t.name: t for t in (await client.list_tools()).tools}["image_stats"]
     assert {"region", "bins"} <= set(tool.input_schema["properties"])
     for needle in ("`region`", "fractions", "render_preview", "`bins`", "16", "std"):
         assert needle in tool.description
 
 
-async def test_live_sample_spots_retries_while_art_is_busy(art, tmp_path):
-    photo = str(tmp_path / "a.ARW")
-    FakeEditor(art).add(photo, EDITOR_PROFILE)
-    busy = fail("busy", "the editor is processing")
-    ready = answer({"width": 6000, "height": 4000, "spots": []})
-    replies = [busy, busy, ready]
-    art.ops["sample_spots"] = lambda req: replies.pop(0)(req)
-
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("sample_spots", {"path": photo, "spots": [{"x": 1, "y": 1}]})
-
-    assert not result.is_error, result.content
-    assert len(requests(art, "sample_spots")) == 3
-
-
-async def test_live_sample_spots_still_busy_at_the_deadline_is_a_timeout(art, tmp_path, monkeypatch):
-    import art_mcp.live.server as live_server
-
-    monkeypatch.setattr(live_server, "ART_PREVIEW_WAIT", 0.3)
-    monkeypatch.setattr(live_server, "BUSY_RETRY_SECONDS", 0.05)
-    photo = str(tmp_path / "a.ARW")
-    FakeEditor(art).add(photo, EDITOR_PROFILE)
-    art.ops["sample_spots"] = fail("busy", "the editor is processing")
-
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("sample_spots", {"path": photo, "spots": [{"x": 1, "y": 1}]})
-
-    assert result.is_error and "timeout:" in result.content[0].text, result.content
-
-
 async def test_live_sample_spots_unknown_op_is_unsupported(art, tmp_path):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE)
-    art.ops["sample_spots"] = fail("unknown_op", "no such op")
+    art.verbs["sample-spots"] = fail("unsupported", "unknown command: sample-spots")
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": photo, "spots": [{"x": 1, "y": 1}]})
 
     assert result.is_error
     assert "unsupported: needs an ART build with spot sampling" in result.content[0].text
 
 
-def echo_spots(req):
-    """ART's sample_spots op answering with one value per spot asked for: avg [x, y, size]."""
-    args = req["args"]
-    size = args["size"]
-    spots = [{"x": x, "y": y, "avg": [x, y, size], "max": [x + 1, y + 1, size + 1]} for x, y in args["spots"]]
-    return answer({"width": 6000, "height": 4000, "spots": spots})(req)
+def _parse_spot_cmd(args: list[str]) -> tuple[int, str, list[tuple[int, int]]]:
+    size = int(args[0])
+    space = args[1]
+    coords: list[int] = []
+    i = 2
+    while i < len(args):
+        if args[i] == "--stage":
+            i += 2
+        else:
+            coords.append(int(args[i]))
+            i += 1
+    points = [(coords[j], coords[j + 1]) for j in range(0, len(coords), 2)]
+    return size, space, points
+
+
+def echo_spots(args: list[str], _timeout: float | None):
+    """ART's sample-spots verb answering with one value per spot asked for: avg [x, y, size]."""
+    size, _space, points = _parse_spot_cmd(args)
+    spots = [{"x": x, "y": y, "avg": [x, y, size], "max": [x + 1, y + 1, size + 1]} for x, y in points]
+    return {"width": 6000, "height": 4000, "spots": spots}
 
 
 async def test_live_sample_spots_40_spots_make_3_requests_and_come_back_in_order(art, tmp_path):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE)
-    art.ops["sample_spots"] = echo_spots
+    art.verbs["sample-spots"] = echo_spots
     spots = [{"x": n, "y": 100 + n} for n in range(1, 41)]
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": photo, "spots": spots, "size": 8, "space": "input"})
 
     assert not result.is_error, result.content
-    asked = requests(art, "sample_spots")
-    assert [[x for x, _ in req["args"]["spots"]] for req in asked] == [
+    asked = [_parse_spot_cmd(req) for req in requests(art, "sample-spots")]
+    assert [[x for x, _ in pts] for _, _, pts in asked] == [
         list(range(1, 17)), list(range(17, 33)), list(range(33, 41))
     ]  # fmt: skip
-    assert all(req["args"]["size"] == 8 and req["args"]["space"] == "input" for req in asked)
+    assert all(size == 8 and space == "input" for size, space, _ in asked)
     sampled = result.structured_content
     assert (sampled["width"], sampled["height"], sampled["space"], sampled["size"]) == (6000, 4000, "input", 8)
     assert [(s["x"], s["y"]) for s in sampled["spots"]] == [(n, 100 + n) for n in range(1, 41)]
@@ -1375,87 +1352,77 @@ async def test_live_sample_spots_40_spots_make_3_requests_and_come_back_in_order
 async def test_live_sample_spots_17_spots_take_2_requests_and_64_take_4(art, tmp_path):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE)
-    art.ops["sample_spots"] = echo_spots
+    art.verbs["sample-spots"] = echo_spots
     spots = [{"x": n, "y": 5} for n in range(1, 65)]
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": photo, "spots": spots[:17]})
         assert not result.is_error and len(result.structured_content["spots"]) == 17
-        assert [len(req["args"]["spots"]) for req in requests(art, "sample_spots")] == [16, 1]
+        assert [len(_parse_spot_cmd(req)[2]) for req in requests(art, "sample-spots")] == [16, 1]
         result = await client.call_tool("sample_spots", {"path": photo, "spots": spots})
         assert not result.is_error and [s["x"] for s in result.structured_content["spots"]] == list(range(1, 65))
-        assert [len(req["args"]["spots"]) for req in requests(art, "sample_spots")[2:]] == [16] * 4
+        assert [len(_parse_spot_cmd(req)[2]) for req in requests(art, "sample-spots")[2:]] == [16] * 4
 
 
 async def test_live_sample_spots_a_failing_request_fails_the_call_and_says_which_spots(art, tmp_path):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE)
     failing = fail("render_failed", "the editor lost the image")
-    art.ops["sample_spots"] = lambda req: failing(req) if req["args"]["spots"][0][0] == 17 else echo_spots(req)
+    art.verbs["sample-spots"] = (
+        lambda args, t: failing(args, t) if _parse_spot_cmd(args)[2][0][0] == 17 else echo_spots(args, t)
+    )
     spots = [{"x": n, "y": 5} for n in range(1, 41)]
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": photo, "spots": spots})
 
     assert result.is_error and not result.structured_content
     text = result.content[0].text
     assert "render_failed: the editor lost the image" in text
     assert text.endswith("(spots 17 to 32 of 40; no result returned)")
-    assert len(requests(art, "sample_spots")) == 2  # the third was not asked for
+    assert len(requests(art, "sample-spots")) == 2  # the third was not asked for
 
 
 async def test_live_sample_spots_16_spots_keep_the_plain_error(art, tmp_path):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE)
-    art.ops["sample_spots"] = fail("render_failed", "the editor lost the image")
+    art.verbs["sample-spots"] = fail("render_failed", "the editor lost the image")
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": photo, "spots": [{"x": 1, "y": 1}] * 16})
 
     assert result.is_error and result.content[0].text.endswith("render_failed: the editor lost the image")
-
-
-async def test_live_sample_spots_each_request_waits_for_a_busy_editor_by_itself(art, tmp_path):
-    photo = str(tmp_path / "a.ARW")
-    FakeEditor(art).add(photo, EDITOR_PROFILE)
-    busy = fail("busy", "the editor is processing")
-    replies = [echo_spots, busy, echo_spots]  # the second request finds it busy once, then it settles
-    art.ops["sample_spots"] = lambda req: replies.pop(0)(req)
-    spots = [{"x": n, "y": 5} for n in range(1, 33)]
-
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("sample_spots", {"path": photo, "spots": spots})
-
-    assert not result.is_error, result.content
-    assert [s["x"] for s in result.structured_content["spots"]] == list(range(1, 33))
-    assert len(requests(art, "sample_spots")) == 3
 
 
 # -- Live: detail levels and several images ----------------------------------------
 
 
 def live_stats_server(art, tmp_path):
-    return build_live(ControlChannel(art.config_dir), previews=PreviewFolder(tmp_path / "previews"))
+    return build_live(art, previews=PreviewFolder(tmp_path / "previews"))
 
 
 def previews_of_the_roll(art, tmp_path, roll):
-    """ART's preview op answering with the PNG of the frame asked for, `not_open` for any other."""
+    """Register `roll` open in the fake editor and answer `preview` with the active frame's PNG."""
+    editor = FakeEditor(art)
     pngs = {frame.name: tmp_path / "pngs" / f"{frame.stem}.png" for frame in roll}
+    for frame in roll:
+        editor.add(str(frame), EDITOR_PROFILE, width=6000, height=4000)
 
-    def reply(req):
-        path = req["args"]["path"]
-        png = pngs.get(Path(path).name)
-        if png is None:
-            return fail("not_open", f"{path} is not open in ART")(req)
-        return write_preview(png.read_bytes(), width=10, height=10)(req)
+    def reply(args, timeout):
+        active = editor._active()["path"]
+        png = pngs[Path(active).name]
+        return write_preview(png.read_bytes(), width=10, height=10)(args, timeout)
 
-    art.ops["preview"] = reply
+    art.verbs["preview"] = reply
+    return editor
 
 
 async def test_live_image_stats_default_is_standard_detail_without_nulls(art, tmp_path, known_png):
-    art.ops["preview"] = write_preview(known_png.read_bytes(), width=10, height=10)
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
+    art.verbs["preview"] = write_preview(known_png.read_bytes(), width=10, height=10)
     async with Client(live_stats_server(art, tmp_path)) as client:
-        result = await client.call_tool("image_stats", {"path": str(tmp_path / "a.ARW")})
+        result = await client.call_tool("image_stats", {"path": photo})
 
     assert not result.is_error, result.content
     stats = result.structured_content
@@ -1476,9 +1443,11 @@ async def test_live_image_stats_default_is_standard_detail_without_nulls(art, tm
     ],
 )
 async def test_live_image_stats_detail_levels(art, tmp_path, known_png, detail, keys, percentiles):
-    art.ops["preview"] = write_preview(known_png.read_bytes(), width=10, height=10)
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
+    art.verbs["preview"] = write_preview(known_png.read_bytes(), width=10, height=10)
     async with Client(live_stats_server(art, tmp_path)) as client:
-        result = await client.call_tool("image_stats", {"path": str(tmp_path / "a.ARW"), "detail": detail})
+        result = await client.call_tool("image_stats", {"path": photo, "detail": detail})
 
     assert not result.is_error, result.content
     for channel in CHANNELS:
@@ -1489,12 +1458,14 @@ async def test_live_image_stats_detail_levels(art, tmp_path, known_png, detail, 
 
 async def test_live_image_stats_output_schema_keeps_the_omitted_fields_optional(art, tmp_path, lamps):
     jsonschema = pytest.importorskip("jsonschema")
-    art.ops["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
+    art.verbs["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
     everything = {"detail": "full", "bins": 8, "histogram": True, "region": LEFT}
     async with Client(live_stats_server(art, tmp_path)) as client:
         tool = {t.name: t for t in (await client.list_tools()).tools}["image_stats"]
         results = [
-            await client.call_tool("image_stats", {"path": str(tmp_path / "a.ARW"), **arguments})
+            await client.call_tool("image_stats", {"path": photo, **arguments})
             for arguments in ({}, {"detail": "compact"}, everything)
         ]
 
@@ -1552,8 +1523,8 @@ async def test_live_image_stats_of_several_images_asks_art_for_each_in_order_and
         assert set(item) == {"path", "stats"} and (item["stats"]["width"], item["stats"]["height"]) == (10, 10)
     check_roll_compact(data["items"])
     asked = requests(art, "preview")
-    assert [req["args"]["path"] for req in asked] == paths
-    assert all(req["args"]["max_size"] == 800 for req in asked)
+    assert len(asked) == 3
+    assert all("--scale" in req for req in asked)
     assert "null" not in result.content[0].text and json.loads(result.content[0].text) == data
     assert not list((tmp_path / "previews").glob("*.png"))
 
@@ -1599,14 +1570,16 @@ async def test_live_image_stats_one_image_that_fails_is_its_own_error_and_the_ot
     assert set(first) == {"path", "stats"} and set(third) == {"path", "stats"}
     assert set(missing) == {"path", "error"} and missing["error"].startswith("not_open:")
     assert first["stats"]["r"]["percentiles"]["50"] == 100 and third["stats"]["r"]["clipped_high"] == 0.05
-    assert len(requests(art, "preview")) == 3  # the others were still asked for
+    assert len(requests(art, "preview")) == 2  # the open ones were previewed; the unopened one failed first
 
 
 async def test_live_image_stats_a_preview_that_is_not_an_image_is_that_images_bad_reply(art, tmp_path, roll):
-    previews_of_the_roll(art, tmp_path, roll)
-    good = art.ops["preview"]
-    art.ops["preview"] = lambda req: (
-        write_preview(b"not a png", width=1, height=1)(req) if req["args"]["path"] == str(roll[1]) else good(req)
+    editor = previews_of_the_roll(art, tmp_path, roll)
+    good = art.verbs["preview"]
+    art.verbs["preview"] = lambda args, t: (
+        write_preview(b"not a png", width=1, height=1)(args, t)
+        if editor._active()["path"] == str(roll[1])
+        else good(args, t)
     )
     async with Client(live_stats_server(art, tmp_path)) as client:
         result = await client.call_tool("image_stats", {"paths": [str(f) for f in roll]})
@@ -1618,15 +1591,15 @@ async def test_live_image_stats_a_preview_that_is_not_an_image_is_that_images_ba
     assert not list((tmp_path / "previews").glob("*.png"))
 
 
-async def test_live_image_stats_of_several_images_without_art_fails_the_call(tmp_path, roll):
-    async with Client(build_live(ControlChannel(tmp_path / "no-art"))) as client:
+async def test_live_image_stats_of_several_images_without_art_fails_the_call(roll):
+    async with Client(build_live(FakeGuiBackend(running=False))) as client:
         result = await client.call_tool("image_stats", {"paths": [str(f) for f in roll]})
 
     assert result.is_error and "art_not_running:" in result.content[0].text
 
 
 async def test_live_image_stats_documents_detail_and_paths(art):
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         tool = {t.name: t for t in (await client.list_tools()).tools}["image_stats"]
     properties = tool.input_schema["properties"]
     assert {"path", "paths", "detail"} <= set(properties)
@@ -1704,22 +1677,22 @@ def test_check_stats_band_rejects_anything_else(lum_min, lum_max, why):
     assert str(caught.value).startswith("out_of_range:")
 
 
-async def test_render_image_stats_with_a_band_leaves_the_lamps_out(render, image, lamps, monkeypatch):
-    server, log = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(lamps))
+async def test_render_image_stats_with_a_band_leaves_the_lamps_out(render, image, lamps):
+    server, backend = render
+    backend.png_source = lamps
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        before = len(logged(log))
+        before = len(backend.calls_for("preview"))
         result = await client.call_tool("image_stats", {"path": str(image), "lum_max": 254, "detail": "full"})
-        assert len(logged(log)) == before + 1  # one render, the band is cut from it
+        assert len(backend.calls_for("preview")) == before + 1  # one render, the band is cut from it
     assert not result.is_error, result.content
     stats = result.structured_content
     assert stats["r"]["clipped_high"] == 0 and stats["r"]["mean"] == 98.89 and stats["in_band"] == 0.9
 
 
-async def test_render_image_stats_many_images_share_the_band(render, image, lamps, monkeypatch):
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(lamps))
+async def test_render_image_stats_many_images_share_the_band(render, image, lamps):
+    server, backend = render
+    backend.png_source = lamps
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("image_stats", {"paths": [str(image)], "lum_min": 100, "lum_max": 254})
@@ -1730,18 +1703,18 @@ async def test_render_image_stats_many_images_share_the_band(render, image, lamp
 
 @pytest.mark.parametrize("arguments", [{"lum_min": -1}, {"lum_max": 256}, {"lum_min": 200, "lum_max": 100}])
 async def test_render_image_stats_bad_band_is_out_of_range_before_rendering(render, image, arguments):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        before = len(logged(log))
+        before = len(backend.calls_for("preview"))
         result = await client.call_tool("image_stats", {"path": str(image), **arguments})
-        assert len(logged(log)) == before
+        assert len(backend.calls_for("preview")) == before
     assert result.is_error and "out_of_range:" in result.content[0].text
 
 
-async def test_render_image_stats_an_empty_band_is_out_of_range(render, image, lamps, monkeypatch, tmp_path):
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(lamps))
+async def test_render_image_stats_an_empty_band_is_out_of_range(render, image, lamps, tmp_path):
+    server, backend = render
+    backend.png_source = lamps
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool("image_stats", {"path": str(image), "lum_min": 21, "lum_max": 199})
@@ -1750,12 +1723,14 @@ async def test_render_image_stats_an_empty_band_is_out_of_range(render, image, l
 
 
 async def test_live_image_stats_with_a_band_leaves_the_lamps_out(art, tmp_path, lamps):
-    art.ops["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
-    async with Client(build_live(ControlChannel(art.config_dir), previews=PreviewFolder(tmp_path / "p"))) as client:
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
+    art.verbs["preview"] = write_preview(lamps.read_bytes(), width=20, height=10)
+    async with Client(build_live(art, previews=PreviewFolder(tmp_path / "p"))) as client:
         result = await client.call_tool(
-            "image_stats", {"path": str(tmp_path / "a.ARW"), "lum_max": 254, "detail": "full"}
+            "image_stats", {"path": photo, "lum_max": 254, "detail": "full"}
         )
-        bad = await client.call_tool("image_stats", {"path": str(tmp_path / "a.ARW"), "lum_min": 256})
+        bad = await client.call_tool("image_stats", {"path": photo, "lum_min": 256})
     assert not result.is_error, result.content
     assert result.structured_content["r"]["clipped_high"] == 0 and result.structured_content["in_band"] == 0.9
     assert bad.is_error and "out_of_range:" in bad.content[0].text
@@ -1781,19 +1756,19 @@ def check_histogram_chart(result):
         assert min(chart.getpixel((x, 348))) > 200
 
 
-async def test_render_histogram_chart_preserves_stats_without_an_extra_render(render, image, known_png, monkeypatch):
-    server, log = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(known_png))
+async def test_render_histogram_chart_preserves_stats_without_an_extra_render(render, image, known_png):
+    server, backend = render
+    backend.png_source = known_png
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         results = []
         for histogram in (False, True):
-            before = len(logged(log))
+            before = len(backend.calls_for("preview"))
             result = await client.call_tool(
                 "image_stats", {"path": str(image), "histogram_image": True, "histogram": histogram}
             )
             assert not result.is_error, result.content
-            assert len(logged(log)) == before + 1
+            assert len(backend.calls_for("preview")) == before + 1
             check_known_stats(result.structured_content, histogram)
             check_histogram_chart(result)
             results.append(result)
@@ -1801,18 +1776,20 @@ async def test_render_histogram_chart_preserves_stats_without_an_extra_render(re
 
 
 async def test_live_histogram_chart_uses_the_same_measured_preview(art, tmp_path, known_png):
-    art.ops["preview"] = write_preview(known_png.read_bytes(), width=10, height=10)
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("image_stats", {"path": str(tmp_path / "a.ARW"), "histogram_image": True})
+    photo = str(tmp_path / "a.ARW")
+    FakeEditor(art).add(photo, EDITOR_PROFILE)
+    art.verbs["preview"] = write_preview(known_png.read_bytes(), width=10, height=10)
+    async with Client(build_live(art)) as client:
+        result = await client.call_tool("image_stats", {"path": photo, "histogram_image": True})
     assert not result.is_error, result.content
     check_known_stats(result.structured_content, False)
     check_histogram_chart(result)
     assert len(requests(art, "preview")) == 1
 
 
-async def test_histogram_chart_batch_skips_errors_and_obeys_region_and_band(render, image, lamps, monkeypatch):
-    server, _ = render
-    monkeypatch.setenv("FAKE_PNG_SOURCE", str(lamps))
+async def test_histogram_chart_batch_skips_errors_and_obeys_region_and_band(render, image, lamps):
+    server, backend = render
+    backend.png_source = lamps
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool(
@@ -1856,7 +1833,7 @@ def test_check_spots_checks_each_spots_own_size():
 
 
 async def test_render_sample_spots_one_run_per_size_and_results_in_request_order(render, image):
-    server, log = render
+    server, backend = render
     spots = [
         {"x": 10, "y": 1}, {"x": 20, "y": 2, "size": 8}, {"x": 30, "y": 3, "size": 64}, {"x": 40, "y": 4, "size": 8}
     ]
@@ -1865,8 +1842,8 @@ async def test_render_sample_spots_one_run_per_size_and_results_in_request_order
         result = await client.call_tool("sample_spots", {"path": str(image), "spots": spots, "size": 16})
 
     assert not result.is_error, result.content
-    runs = [a[a.index("-x") + 1].split(",") for a in logged(log) if "-x" in a]
-    assert sorted((r[0], tuple(r[2:])) for r in runs) == [
+    runs = backend.calls_for("sample-spots")
+    assert sorted((r[0], tuple(r[2:-2])) for r in runs) == [
         ("16", ("10", "1")), ("64", ("30", "3")), ("8", ("20", "2", "40", "4"))
     ]  # fmt: skip
     got = result.structured_content
@@ -1877,7 +1854,7 @@ async def test_render_sample_spots_one_run_per_size_and_results_in_request_order
 
 
 async def test_render_sample_spots_a_spots_size_out_of_range_is_refused(render, image):
-    server, log = render
+    server, backend = render
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
         result = await client.call_tool(
@@ -1885,21 +1862,21 @@ async def test_render_sample_spots_a_spots_size_out_of_range_is_refused(render, 
         )
 
     assert result.is_error and "out_of_range" in result.content[0].text and "spot 2" in result.content[0].text
-    assert not [a for a in logged(log) if "-x" in a]  # nothing was sampled
+    assert not backend.calls_for("sample-spots")  # nothing was sampled
 
 
 async def test_live_sample_spots_one_request_per_size_and_results_in_request_order(art, tmp_path):
     photo = str(tmp_path / "a.ARW")
     FakeEditor(art).add(photo, EDITOR_PROFILE)
-    art.ops["sample_spots"] = echo_spots
+    art.verbs["sample-spots"] = echo_spots
     spots = [{"x": 1, "y": 1}, {"x": 2, "y": 2, "size": 100}, {"x": 3, "y": 3}]
 
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("sample_spots", {"path": photo, "spots": spots, "size": 8})
 
     assert not result.is_error, result.content
-    asked = requests(art, "sample_spots")
-    assert [(r["args"]["size"], r["args"]["spots"]) for r in asked] == [(8, [[1, 1], [3, 3]]), (100, [[2, 2]])]
+    asked = [_parse_spot_cmd(req) for req in requests(art, "sample-spots")]
+    assert [(size, pts) for size, _, pts in asked] == [(8, [(1, 1), (3, 3)]), (100, [(2, 2)])]
     assert [(s["x"], s["size"], s["avg"][2]) for s in result.structured_content["spots"]] == [
         (1, 8, 8), (2, 100, 100), (3, 8, 8)
     ]  # fmt: skip

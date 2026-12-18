@@ -22,9 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from art_mcp.concurrency import ImageLocks, image_key
+from art_mcp.frame import Rect
 from art_mcp.preview import PreviewFolder
 from art_mcp.profile import WorkingChanges
-from art_mcp.render.artcli import Rect
 from art_mcp.render.store import FrameKey, WorkingProfile
 
 PREVIEW_LIFETIME = 24 * 3600

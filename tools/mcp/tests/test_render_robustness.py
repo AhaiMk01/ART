@@ -1,19 +1,18 @@
-"""The Render server against a slow, hanging or failing fake art-cli."""
+"""The Render server against a slow, timing-out or failing backend."""
 
-import sys
+import threading
 import time
-from pathlib import Path
 
 import anyio
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 
+from art_mcp.backend import BackendCommandError, BackendTimeout
 from art_mcp.preview import PreviewFolder
 from art_mcp.render import save_ops
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-CTL = Path(__file__).with_name("fake_artcli_ctl.py")
 pytestmark = pytest.mark.anyio
 
 
@@ -31,44 +30,47 @@ def image(tmp_path):
 
 
 @pytest.fixture
-def server(tmp_path):
+def backend():
+    return FakeArtBackend()
+
+
+@pytest.fixture
+def server(tmp_path, backend):
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(
-        ArtCli((sys.executable, str(CTL)), timeout=5.0), config, PreviewFolder(tmp_path / "previews")
-    )
+    return build_server(backend, config, PreviewFolder(tmp_path / "previews"), open_editor_files=lambda: [])
 
 
 def error_text(result):
     return result.content[0].text.split("Error executing tool ")[-1].split(": ", 1)[-1]
 
 
-async def test_a_hung_render_is_killed_and_reported_as_timeout(server, image, monkeypatch):
+async def test_a_hung_render_is_reported_as_timeout(server, backend, image):
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "30")
-        started = time.monotonic()
+        backend.fail_verbs["preview"] = BackendTimeout("timeout while rendering the preview")
         result = await client.call_tool("render_preview", {"path": str(image)})
 
     assert result.is_error
     assert error_text(result).startswith("timeout")
-    assert time.monotonic() - started < 10
 
 
-async def test_a_save_waiting_for_a_render_does_not_stall_the_server(server, image, monkeypatch, tmp_path):
+async def test_a_save_waiting_for_a_render_does_not_stall_the_server(server, backend, image, monkeypatch):
     # save_sidecar takes the image's lock, which a render holds; waiting for it must leave the event
-    # loop (pings, other calls) running. The editor check, which waits for the lock off the loop,
-    # is skipped: the lock is busy only after it (a render started meanwhile, or while the user
-    # answers the conflict question).
+    # loop (pings, other calls) running.
     monkeypatch.setattr(save_ops, "check_not_in_editor", lambda session, path: None)
-    log = tmp_path / "runs"
-    log.mkdir()
+    started = threading.Event()
     gaps: list[float] = []
+
+    def slow_preview(verb, args, handle):
+        if verb == "preview":
+            started.set()
+            time.sleep(0.5)
+        return None
 
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "1.5")
-        monkeypatch.setenv("FAKE_ARTCLI_LOG", str(log))
+        backend.on_call = slow_preview
 
         async def render():
             result = await client.call_tool("render_preview", {"path": str(image)})
@@ -81,9 +83,9 @@ async def test_a_save_waiting_for_a_render_does_not_stall_the_server(server, ima
                 gaps.append(time.monotonic() - before)
 
         async def save():
-            with anyio.fail_after(30):
-                while not any(p.name.endswith("-start") for p in log.iterdir()):
-                    await anyio.sleep(0.02)
+            with anyio.fail_after(10):
+                while not started.is_set():
+                    await anyio.sleep(0.01)
             async with anyio.create_task_group() as ticking:
                 ticking.start_soon(tick)
                 result = await client.call_tool("save_sidecar", {"path": str(image)})
@@ -94,28 +96,28 @@ async def test_a_save_waiting_for_a_render_does_not_stall_the_server(server, ima
             tg.start_soon(render)
             tg.start_soon(save)
 
-    assert gaps and max(gaps) < 0.5, f"the event loop ran at these intervals: {gaps}"
+    assert gaps and max(gaps) < 0.3, f"the event loop ran at these intervals: {gaps}"
 
 
-async def test_a_skipped_output_is_render_failed(server, image, monkeypatch):
+async def test_a_skipped_output_is_render_failed(server, backend, image):
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        monkeypatch.setenv("FAKE_ARTCLI_SKIP", "1")
+        backend.skip_output = True
         result = await client.call_tool("render_preview", {"path": str(image)})
 
     assert result.is_error
     assert error_text(result).startswith("render_failed")
-    assert "no output" in error_text(result)
+    assert "no preview" in error_text(result)
 
 
-async def test_a_failing_art_cli_explains_its_exit_code(server, image, monkeypatch):
-    monkeypatch.setenv("FAKE_ARTCLI_EXIT", "-2")
+async def test_a_failing_backend_explains_its_error(server, backend, image):
+    backend.fail_verbs["open"] = BackendCommandError("open", "cannot load the image")
     async with Client(server) as client:
         result = await client.call_tool("open_image", {"path": str(image)})
 
     assert result.is_error
     assert error_text(result).startswith("render_failed")
-    assert "load or save" in error_text(result)
+    assert "cannot load" in error_text(result)
 
 
 EDITS = [
@@ -124,32 +126,31 @@ EDITS = [
 ]
 
 
-async def test_an_edit_during_a_render_waits_and_never_shows_half_of_itself(
-    server, image, monkeypatch, tmp_path
-):
+async def test_an_edit_during_a_render_waits_and_never_shows_half_of_itself(server, backend, image):
     done: dict[str, float] = {}
-    previews: list[bytes] = []
-    log = tmp_path / "runs"
-    log.mkdir()
+    rendered_paths: list[str] = []
+    started = threading.Event()
+
+    def slow_preview(verb, args, handle):
+        if verb == "preview":
+            started.set()
+            time.sleep(0.3)
+        return None
 
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "0.8")
-        monkeypatch.setenv("FAKE_ARTCLI_LOG", str(log))
+        backend.on_call = slow_preview
 
         async def render():
             result = await client.call_tool("render_preview", {"path": str(image)})
             assert not result.is_error, result.content
             done["render"] = time.monotonic()
-            previews.append(Path(result.structured_content["path"]).read_bytes())
+            rendered_paths.append(result.structured_content["path"])
 
         async def edit():
-            # Wait until art-cli is actually running (the render holds the
-            # image's lock by then), not a fixed time: under load, starting
-            # can take longer than any guess.
-            with anyio.fail_after(30):
-                while not any(p.name.endswith("-start") for p in log.iterdir()):
-                    await anyio.sleep(0.02)
+            with anyio.fail_after(10):
+                while not started.is_set():
+                    await anyio.sleep(0.01)
             result = await client.call_tool("edit_profile", {"path": str(image), "raw_edits": EDITS})
             assert not result.is_error, result.content
             done["edit"] = time.monotonic()
@@ -158,12 +159,12 @@ async def test_an_edit_during_a_render_waits_and_never_shows_half_of_itself(
             tg.start_soon(render)
             tg.start_soon(edit)
 
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "0")
-        monkeypatch.delenv("FAKE_ARTCLI_LOG")
+        backend.on_call = None
         after = await client.call_tool("render_preview", {"path": str(image)})
-        previews.append(Path(after.structured_content["path"]).read_bytes())
+        rendered_paths.append(after.structured_content["path"])
 
     assert done["edit"] >= done["render"]
-    during, later = previews
-    assert b"Compensation=1.5" not in during and b"Black=0.5" not in during
-    assert b"Compensation=1.5" in later and b"Black=0.5" in later
+    during = backend.preview_profiles[rendered_paths[0]]["Exposure"]
+    later = backend.preview_profiles[rendered_paths[1]]["Exposure"]
+    assert during["Compensation"] == "0" and during["Black"] == "0"
+    assert later["Compensation"] == "1.5" and later["Black"] == "0.5"

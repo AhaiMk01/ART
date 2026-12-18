@@ -7,6 +7,7 @@ from fractions import Fraction
 import pytest
 from PIL import Image
 
+from art_mcp.frame import Rect
 from art_mcp.marks import (
     DARK,
     LIGHT,
@@ -19,7 +20,6 @@ from art_mcp.marks import (
     mark_file,
     save_jpeg,
 )
-from art_mcp.render.artcli import Rect
 from art_mcp.render.errors import RenderError, render_error
 
 GREY = (128, 128, 128)

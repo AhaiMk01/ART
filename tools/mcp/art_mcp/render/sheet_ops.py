@@ -20,7 +20,7 @@ from pathlib import Path
 from PIL import Image
 from pydantic import BaseModel
 
-from art_mcp import artdir, keyfile, sidecar
+from art_mcp import keyfile, sidecar
 from art_mcp.concurrency import image_key
 from art_mcp.contactsheet import PAD, Cell, compose, side_by_side
 from art_mcp.keyfile import KeyFile
@@ -208,18 +208,17 @@ def render_all(
     on_progress: Callable[[int, int], None] | None,
 ) -> None:
     """Render a thumbnail for every frame that has a profile, up to
-    ``session.cli.max_processes`` at once; a failure is that frame's error."""
-    fast = thumb_size <= artdir.fast_export_box(session.config_dir)
+    ``session.max_workers`` at once; a failure is that frame's error."""
     jobs = [f for f in frames if f.profile is not None]
 
     def run(frame: Frame) -> None:
         assert frame.profile is not None
         frame.thumbnail, frame.cli_warnings = render_jpeg(
-            session, frame.image, keyfile.dumps(frame.profile), thumb_size, fast=fast
+            session, frame.image, keyfile.dumps(frame.profile), thumb_size
         )
 
     done = 0
-    with ThreadPoolExecutor(max_workers=max(1, session.cli.max_processes)) as pool:
+    with ThreadPoolExecutor(max_workers=session.max_workers) as pool:
         futures = {pool.submit(run, frame): frame for frame in jobs}
         for future in as_completed(futures):
             try:

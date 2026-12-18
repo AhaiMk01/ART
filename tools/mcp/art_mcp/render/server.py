@@ -1,4 +1,4 @@
-"""The Render server: open images and render previews headlessly via art-cli.
+"""The Render server: open images and render previews headlessly via in-process libART.
 
 Edits live in a per-image *working profile* held in memory, seeded from the
 image's sidecar (or ART's default profile) and never written back by renders.
@@ -11,13 +11,14 @@ against it.
 import argparse
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
 from art_mcp import artdir, calllog
+from art_mcp.backend import ArtBackend, LibArtBackend
 from art_mcp.compactschema import CompactToolSchemas
 from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder, default_root, sweep_stale
@@ -31,25 +32,33 @@ from art_mcp.render import (
     save_tools,
     sheet_tools,
 )
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.session import RenderSession
 
 
 def build_server(
-    cli: ArtCli,
+    backend: ArtBackend,
     config_dir: Path,
     previews: PreviewFolder,
     *,
     exiftool: Exiftool | None = None,
     inline_previews: bool = False,
+    open_editor_files: Callable[[], Sequence[str]] | None = None,
 ) -> MCPServer:
-    session = RenderSession(cli, config_dir, previews, exiftool, inline_previews)
+    session = RenderSession(
+        backend,
+        config_dir,
+        previews,
+        exiftool,
+        inline_previews,
+        open_editor_files=open_editor_files,
+    )
 
     @asynccontextmanager
     async def lifespan(_: MCPServer) -> AsyncIterator[None]:
         try:
             yield
         finally:
+            session.close()
             previews.remove()
 
     server = MCPServer(
@@ -73,15 +82,10 @@ def build_server(
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="art-mcp-render", description=__doc__)
-    parser.add_argument("--art-dir", help="folder holding ART-cli (default: ART_DIR, PATH, newest install)")
-    parser.add_argument(
-        "--preview-timeout", type=float, default=60.0, metavar="SECONDS",
-        help="kill art-cli and report `timeout` when a preview render takes longer (default 60)",
-    )  # fmt: skip
-    parser.add_argument(
-        "--export-timeout", type=float, default=120.0, metavar="SECONDS",
-        help="the same for exports (default 120)",
-    )  # fmt: skip
+    parser.add_argument("--art-dir", help="folder holding ART / libART (default: ART_DIR, PATH, newest install)")
+    parser.add_argument("--library", help="path to libART shared library (default: ART_LIBRARY or discovered)")
+    parser.add_argument("--data-dir", help="path to ART data directory (default: ART_DATA_DIR or discovered)")
+    parser.add_argument("--workers", type=int, default=2, help="concurrent in-process libART engines (default 2)")
     parser.add_argument(
         "--inline-previews",
         action="store_true",
@@ -92,15 +96,21 @@ def main() -> None:
 
     program_files = artdir.windows_install_root(os.environ)
     folder = artdir.find_art_dir(args.art_dir, os.environ, program_files)
-    cli_path = artdir.find_cli(folder) if folder else None
-    if cli_path is None:
-        sys.exit("art-mcp-render: ART-cli not found; pass --art-dir or set ART_DIR")
+    env = dict(os.environ)
+    if args.library:
+        env["ART_LIBRARY"] = args.library
+    if args.data_dir:
+        env["ART_DATA_DIR"] = args.data_dir
+    try:
+        backend = LibArtBackend.from_art_dir(args.art_dir, env=env, max_workers=args.workers)
+    except FileNotFoundError as e:
+        sys.exit(f"art-mcp-render: {e}")
 
     sweep_stale()
     exiftool_path = artdir.locate_exiftool(folder, os.environ, program_files)
     server = build_server(
-        ArtCli((str(cli_path),), timeout=args.preview_timeout, export_timeout=args.export_timeout),
-        artdir.user_config_dir(os.environ, art_dir=folder),
+        backend,
+        backend.config_dir or artdir.user_config_dir(os.environ, art_dir=folder),
         PreviewFolder(default_root()),
         exiftool=Exiftool((str(exiftool_path),)) if exiftool_path else None,
         inline_previews=args.inline_previews,

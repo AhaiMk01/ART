@@ -9,21 +9,11 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel
 
-from art_mcp import artdir, keyfile
+from art_mcp import keyfile
 from art_mcp.concurrency import image_key
+from art_mcp.frame import Rect, region_rect
 from art_mcp.marks import Mark, check_marks, draw_marks, labels_of, mark_file, save_jpeg
-from art_mcp.render.artcli import (
-    ArtCliError,
-    ArtCliTimeout,
-    Rect,
-    cli_warnings,
-    crop_profile,
-    looks_like_help,
-    preview_args,
-    region_rect,
-    resize_profile,
-    stage_stats_args,
-)
+from art_mcp.profile import crop_rect
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.export_ops import move_over
 from art_mcp.render.session import RenderSession
@@ -170,7 +160,7 @@ def render_previews(
         item.warnings = done.warnings or None
 
     done = 0
-    with ThreadPoolExecutor(max_workers=max(1, session.cli.max_processes)) as pool:
+    with ThreadPoolExecutor(max_workers=session.max_workers) as pool:
         futures = {pool.submit(run, item): item for item in items}
         for future in as_completed(futures):
             try:
@@ -204,37 +194,46 @@ def render_jpeg(
     profile_text: str,
     max_size: int,
     *,
-    fast: bool,
-    crop_text: str | None = None,
+    shown: Rect | None = None,
 ) -> tuple[Path, list[str]]:
-    """Render ``image`` with the complete profile ``profile_text`` (and the
-    optional ``crop_text`` layer) to a new JPEG in the previews folder, its
-    long edge at most ``max_size``; the caller removes the file. The ``fast``
-    flag makes art-cli resize before processing. Returns the JPEG and
-    art-cli's warnings."""
-    previews = session.previews
-    profile = previews.new_file("profile", ".arp")
-    crop = previews.new_file("crop", ".arp")
-    resize = previews.new_file("resize", ".arp")
-    output = previews.new_file("preview", ".jpg")
+    """Render ``image`` with the complete profile ``profile_text`` to a new
+    JPEG in the previews folder, its long edge at most ``max_size``; the
+    caller removes the file. When ``shown`` is given, renders that frame
+    rectangle; otherwise uses the profile's enabled ``[Crop]`` or the whole
+    frame. Returns the JPEG and any backend warnings."""
+    output = session.previews.new_file("preview", ".jpg")
     try:
-        profile.write_text(profile_text, encoding="utf-8")
-        if crop_text is not None:
-            crop.write_text(crop_text, encoding="utf-8")
-        resize.write_text(resize_profile(max_size), encoding="utf-8")
-        warnings = session.run(
-            preview_args(
-                image, output, profile, resize, fast=fast,
-                crop=crop if crop_text is not None else None,
-            ),
-            output,
-        )  # fmt: skip
+        with session.backend.session(image) as eng:
+            session.apply_profile_text(eng, image, profile_text)
+            area = shown
+            if area is None:
+                profile = keyfile.loads(profile_text)
+                x, y, w, h = crop_rect(profile)
+                if profile.get("Crop", {}).get("Enabled") == "true" and x >= 0 and y >= 0 and w > 0 and h > 0:
+                    area = Rect(x, y, w, h)
+                else:
+                    info = session.run_on(eng, "get-info")
+                    fw, fh = info.get("full_width"), info.get("full_height")
+                    if not isinstance(fw, int) or not isinstance(fh, int) or fw <= 0 or fh <= 0:
+                        raise render_error("render_failed", f"ART get-info returned invalid frame size: {info!r}")
+                    area = Rect(0, 0, fw, fh)
+            scale = min(1.0, max_size / max(area.w, area.h))
+            reply = session.run_on(
+                eng,
+                "preview",
+                str(output),
+                "--scale",
+                format(scale, ".9g"),
+                "--crop",
+                f"{area.x},{area.y},{area.w},{area.h}",
+            )
+        if not output.is_file():
+            raise render_error("render_failed", f"ART wrote no preview to {output}")
+        raw_warnings = reply.get("warnings")
+        warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
     except BaseException:
         output.unlink(missing_ok=True)
         raise
-    finally:
-        for temporary in (profile, crop, resize):
-            temporary.unlink(missing_ok=True)
     return output, warnings
 
 
@@ -309,26 +308,20 @@ def render_preview(
     warnings: list[str] = []
     tiles: list[ZoomTile] | None = None
     with session.image(path) as wp:
-        # -f resizes before processing, which approximates sharpening and
-        # local effects: only worth it for a whole-image preview that fits the
-        # user's fast-export box (-f would shrink anything larger into it).
-        fast = region is None and max_size <= artdir.fast_export_box(session.config_dir)
-        crop_text = None
         shown = session.frame_of(wp)
         if region is not None:
             shown = region_rect(shown, x=region.x, y=region.y, w=region.w, h=region.h)
-            crop_text = crop_profile(shown)
         if marks:
             whole = session.whole_frame(wp)
             check_marks(marks, (whole.w, whole.h), render_error)
         if zoom:
             rendered, warnings = render_jpeg(
-                session, wp.image, keyfile.dumps(wp.changes.profile), max(shown.w, shown.h), fast=False
+                session, wp.image, keyfile.dumps(wp.changes.profile), max(shown.w, shown.h), shown=shown
             )
             tiles = zoom_rendering(rendered, marks, shown)
         else:
             rendered, warnings = render_jpeg(
-                session, wp.image, keyfile.dumps(wp.changes.profile), max_size, fast=fast, crop_text=crop_text
+                session, wp.image, keyfile.dumps(wp.changes.profile), max_size, shown=shown
             )
             if marks:
                 warnings = mark_rendering(rendered, marks, shown) + warnings
@@ -351,37 +344,40 @@ def render_stage_view(
     output: str | None,
     overwrite: bool,
 ) -> Preview:
-    """The film pipeline's own data at ``stage`` as a JPEG (art-cli ``-X``
-    with an output file): converted through the sRGB curve, no colour
-    management, crop applied; ``region`` is a fraction of the cropped frame."""
+    """The film pipeline's own data at ``stage`` as a JPEG (``stage-stats --preview``):
+    converted through the sRGB curve, no colour management, crop applied;
+    ``region`` is a fraction of the cropped frame."""
     dest = check_output(output, Path(path), overwrite) if output is not None else None
     box = None if region is None else (region.x, region.y, min(region.x + region.w, 1.0), min(region.y + region.h, 1.0))
     with session.image(path) as wp:
         shown = session.frame_of(wp)
         if region is not None:
             shown = region_rect(shown, x=region.x, y=region.y, w=region.w, h=region.h)
-        profile = session.previews.new_file("profile", ".arp")
         rendered = session.previews.new_file("stage", ".jpg")
         try:
-            profile.write_text(keyfile.dumps(wp.changes.profile), encoding="utf-8")
-            args = stage_stats_args(wp.image, profile, stage, 2, max_size, box)
-            at = args.index("-c")
-            args[at:at] = ["-o", str(rendered)]
-            try:
-                warnings = cli_warnings(session.cli.run(args))
-            except ArtCliTimeout as e:
-                raise render_error("timeout", str(e)) from e
-            except ArtCliError as e:
-                if e.returncode == -1 and looks_like_help(str(e)):
-                    raise render_error("unsupported", UNSUPPORTED_STAGE) from e
-                raise render_error("render_failed", str(e)) from e
-            if not rendered.exists():
+            args = [
+                "--stage", stage,
+                "--bins", "2",
+                "--maxsize", str(max_size),
+                "--preview", str(rendered),
+            ]
+            if box is not None:
+                args += ["--region", ",".join(format(v, ".9g") for v in box)]
+            with session.backend.session(wp.image) as eng:
+                session.apply_profile_text(eng, wp.image, keyfile.dumps(wp.changes.profile))
+                try:
+                    reply = session.run_on(eng, "stage-stats", *args)
+                except RenderError as e:
+                    if e.code == "unsupported":
+                        raise render_error("unsupported", UNSUPPORTED_STAGE) from e
+                    raise
+            if not rendered.is_file():
                 raise render_error("unsupported", UNSUPPORTED_STAGE)
+            raw_warnings = reply.get("warnings")
+            warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
         except BaseException:
             rendered.unlink(missing_ok=True)
             raise
-        finally:
-            profile.unlink(missing_ok=True)
     if dest is not None:
         place_output(rendered, dest, overwrite)
         rendered = dest

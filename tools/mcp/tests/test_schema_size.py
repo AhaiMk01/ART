@@ -8,21 +8,17 @@ pydantic models validate exactly as before.
 """
 
 import json
-import sys
-from pathlib import Path
 
 import pytest
-from fake_live_art import FakeArt
+from fake_backend import FakeArtBackend
+from fake_live_art import FakeGuiBackend
 from mcp.client.client import Client
 
 from art_mcp.compactschema import compact_tool_schema
-from art_mcp.live.channel import ControlChannel
 from art_mcp.live.server import build_server as build_live
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server as build_render
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 EDIT_PROFILE_CEILING = 20_000
@@ -55,12 +51,10 @@ def compact_size(node) -> int:
 def servers(tmp_path):
     config = tmp_path / "config"
     config.mkdir()
-    art = FakeArt(tmp_path / "live")
     yield {
-        "render": build_render(ArtCli((sys.executable, str(FAKE))), config, PreviewFolder(tmp_path / "previews")),
-        "live": build_live(ControlChannel(art.config_dir)),
+        "render": build_render(FakeArtBackend(), config, PreviewFolder(tmp_path / "previews")),
+        "live": build_live(FakeGuiBackend()),
     }
-    art.close()
 
 
 async def tools_of(server):

@@ -8,20 +8,26 @@ Skipped without ART_DIR; skipped too when that build has no staged sampling.
 """
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 from mcp.client.client import Client
 from PIL import Image
 from test_integration_film_negative import CLI, run_cli
 
-from art_mcp import keyfile
+from art_mcp import artdir, keyfile
+from art_mcp.backend import LibArtBackend
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
+
+PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ART"
+ART_DIR = artdir.find_art_dir(None, os.environ, PROGRAM_FILES)
+LIBART = artdir.find_libart(ART_DIR) if ART_DIR else None
 
 pytestmark = [
     pytest.mark.anyio,
-    pytest.mark.skipif(CLI is None, reason="ART_DIR does not name an ART build"),
+    pytest.mark.skipif(CLI is None or LIBART is None, reason="ART_DIR does not name an ART build with libART"),
 ]
 
 PATCHES = [(32, 24, 16), (96, 48, 32), (128, 96, 48), (200, 160, 128)]
@@ -47,7 +53,11 @@ def scan(tmp_path):
 def server(tmp_path):
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(ArtCli((str(CLI),)), config, PreviewFolder(tmp_path / "previews"))
+    backend = LibArtBackend.from_art_dir(ART_DIR)
+    try:
+        yield build_server(backend, config, PreviewFolder(tmp_path / "previews"))
+    finally:
+        backend.close()
 
 
 async def opened(client, scan):

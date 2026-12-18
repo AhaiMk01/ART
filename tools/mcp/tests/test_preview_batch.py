@@ -1,17 +1,15 @@
 """render_preview(paths=[...]): many frames in one call, each rendered like a single preview."""
 
 import base64
-import sys
 from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 REGION = {"x": 0.25, "y": 0.5, "w": 0.5, "h": 0.25}
 
@@ -33,11 +31,11 @@ def photos(tmp_path):
     return paths
 
 
-def server_with(tmp_path, inline=False):
+def server_with(tmp_path, inline=False, backend=None):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
     return build_server(
-        ArtCli((sys.executable, str(FAKE))), config, PreviewFolder(tmp_path / "previews"), inline_previews=inline
+        backend or FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"), inline_previews=inline
     )
 
 
@@ -72,24 +70,30 @@ async def test_a_batch_returns_one_preview_file_per_image_in_request_order(tmp_p
 async def test_each_frame_of_a_batch_is_rendered_from_its_own_profile(tmp_path, photos):
     first, second = photos[:2]
     Path(second + ".arp").write_text("[Exposure]\nCompensation=1\n")
-    async with Client(server_with(tmp_path)) as client:
+    backend = FakeArtBackend()
+    async with Client(server_with(tmp_path, backend=backend)) as client:
         await open_all(client, [first, second])
         result = await client.call_tool("render_preview", {"paths": [first, second]})
-        a, b = (Path(item["preview_path"]).read_bytes() for item in result.structured_content["items"])
-    assert b"Compensation=1" in b and b"Compensation=1" not in a
+        a_path, b_path = (item["preview_path"] for item in result.structured_content["items"])
+    assert backend.preview_profiles[b_path]["Exposure"]["Compensation"] == "1"
+    assert backend.preview_profiles[a_path]["Exposure"]["Compensation"] == "0"
 
 
 async def test_max_size_and_region_apply_to_every_frame(tmp_path, photos):
     wanted = photos[:3]
-    async with Client(server_with(tmp_path)) as client:
+    backend = FakeArtBackend()
+    async with Client(server_with(tmp_path, backend=backend)) as client:
         await open_all(client, wanted)
         result = await client.call_tool(
             "render_preview", {"paths": wanted, "max_size": 640, "region": REGION}
         )
         assert not result.is_error, result.content
-        jpegs = [Path(item["preview_path"]).read_bytes() for item in result.structured_content["items"]]
-    for jpeg in jpegs:  # the fake image is 6000x4000: the region is 1500,2000 3000x1000 pixels
-        assert b"X=1500\nY=2000\nW=3000\nH=1000" in jpeg and b"Width=640" in jpeg
+        items = result.structured_content["items"]
+    for item in items:  # the fake image is 6000x4000: the region is 1500,2000 3000x1000 pixels
+        assert item["shown"] == {"x": 1500, "y": 2000, "w": 3000, "h": 1000}
+        assert item["width"] == 640 and item["height"] == 213
+    for call_args in backend.calls_for("preview"):
+        assert "--crop" in call_args and "1500,2000,3000,1000" in call_args
 
 
 async def test_inline_returns_an_image_per_frame_in_request_order(tmp_path, photos):

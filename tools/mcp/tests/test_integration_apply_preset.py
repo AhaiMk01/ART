@@ -10,18 +10,18 @@ import pytest
 from mcp.client.client import Client
 
 from art_mcp import artdir
+from art_mcp.backend import LibArtBackend
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
 PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ART"
 ART_DIR = artdir.find_art_dir(None, os.environ, PROGRAM_FILES)
-CLI = artdir.find_cli(ART_DIR) if ART_DIR else None
+LIBART = artdir.find_libart(ART_DIR) if ART_DIR else None
 RAW = os.environ.get("ART_MCP_TEST_RAW")
 
 pytestmark = [
     pytest.mark.anyio,
-    pytest.mark.skipif(CLI is None, reason="ART not installed"),
+    pytest.mark.skipif(LIBART is None, reason="libART not installed"),
     pytest.mark.skipif(not RAW or not Path(RAW).is_file(), reason="ART_MCP_TEST_RAW not set"),
 ]
 
@@ -36,23 +36,27 @@ async def test_a_frames_crop_and_the_presets_keys_both_end_up_in_its_working_pro
     shutil.copyfile(RAW, raw)
     preset = tmp_path / "group.arp"
     preset.write_text("[Film Negative]\nRedRatio=1.3\nBlueRatio=0.8\n\n[Exposure]\nCompensation=0.5\n")
+    backend = LibArtBackend.from_art_dir(ART_DIR)
     server = build_server(
-        ArtCli((str(CLI),), timeout=180),
+        backend,
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
 
-    async with Client(server) as client:
-        opened = await client.call_tool("open_image", {"path": str(raw)})
-        assert not opened.is_error, opened.content
-        edit = await client.call_tool("edit_profile", {
-            "path": str(raw),
-            "adjustments": {"crop": {"x": 300, "y": 160, "w": 2400, "h": 1600, "fixed_ratio": False}},
-        })  # fmt: skip
-        assert not edit.is_error, edit.content
-        before = (await client.call_tool("get_profile", {"path": str(raw)})).structured_content["adjustments"]
-        applied = await client.call_tool("apply_preset", {"paths": [str(raw)], "profile": str(preset)})
-        after = (await client.call_tool("get_profile", {"path": str(raw)})).structured_content["adjustments"]
+    try:
+        async with Client(server) as client:
+            opened = await client.call_tool("open_image", {"path": str(raw)})
+            assert not opened.is_error, opened.content
+            edit = await client.call_tool("edit_profile", {
+                "path": str(raw),
+                "adjustments": {"crop": {"x": 300, "y": 160, "w": 2400, "h": 1600, "fixed_ratio": False}},
+            })  # fmt: skip
+            assert not edit.is_error, edit.content
+            before = (await client.call_tool("get_profile", {"path": str(raw)})).structured_content["adjustments"]
+            applied = await client.call_tool("apply_preset", {"paths": [str(raw)], "profile": str(preset)})
+            after = (await client.call_tool("get_profile", {"path": str(raw)})).structured_content["adjustments"]
+    finally:
+        backend.close()
 
     assert not applied.is_error, applied.content
     item = applied.structured_content["items"][0]

@@ -1,15 +1,12 @@
-import json
-import sys
 from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 
@@ -37,11 +34,15 @@ def out(tmp_path):
 
 
 @pytest.fixture
-def server(tmp_path):
-    cli = ArtCli((sys.executable, str(FAKE)))
+def backend():
+    return FakeArtBackend()
+
+
+@pytest.fixture
+def server(tmp_path, backend):
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(cli, config, PreviewFolder(tmp_path / "previews"))
+    return build_server(backend, config, PreviewFolder(tmp_path / "previews"))
 
 
 MINE = "[Exposure]\nCompensation=-3\n"
@@ -56,7 +57,7 @@ async def batch(client, items, folder, **kwargs):
     return await client.call_tool("export_batch", args)
 
 
-async def test_exports_each_open_image_with_its_own_working_profile(server, images, out):
+async def test_exports_each_open_image_with_its_own_working_profile(server, backend, images, out):
     async with Client(server) as client:
         for i, image in enumerate(images[:2]):
             await client.call_tool("open_image", {"path": str(image)})
@@ -67,12 +68,12 @@ async def test_exports_each_open_image_with_its_own_working_profile(server, imag
     items = result.structured_content["items"]
     assert [i["output"] for i in items] == [str(out / "FILM_1.jpg"), str(out / "FILM_2.jpg")]
     assert all(i["error"] is None for i in items)
-    assert b"Compensation=0.5" in (out / "FILM_1.jpg").read_bytes()
-    assert b"Compensation=1.5" in (out / "FILM_2.jpg").read_bytes()
+    assert backend.exported_by_image[str(images[0].resolve())]["Exposure"]["Compensation"] == "0.5"
+    assert backend.exported_by_image[str(images[1].resolve())]["Exposure"]["Compensation"] == "1.5"
     assert sorted(p.name for p in out.iterdir()) == ["FILM_1.jpg", "FILM_2.jpg"]
 
 
-async def test_profiles_layer_over_arts_default_without_opening(server, images, out, tmp_path):
+async def test_profiles_layer_over_arts_default_without_opening(server, backend, images, out, tmp_path):
     preset = tmp_path / "roll.arp"
     preset.write_text("[Film Negative]\nEnabled=true\n")
     frame = tmp_path / "frame1.arp"
@@ -81,10 +82,10 @@ async def test_profiles_layer_over_arts_default_without_opening(server, images, 
         result = await batch(client, [{"path": str(images[0]), "profiles": [str(preset), str(frame)]}], out)
 
     assert not result.is_error, result.content
-    data = (out / "FILM_1.jpg").read_bytes()
-    assert data.index(b"Enabled=true") < data.index(b"RefInput=1;2;3;")
-    # Laid over ART's default key by key here, and rendered as one complete profile.
-    assert b"AppVersion=9.9.9" in data and b" -d " not in data
+    exported = backend.exported_by_image[str(images[0].resolve())]
+    assert exported["Film Negative"]["Enabled"] == "true"
+    assert exported["Film Negative"]["RefInput"] == "1;2;3;"
+    assert exported["Version"]["AppVersion"] == "9.9.9"
 
 
 async def test_one_failing_item_does_not_stop_the_others(server, images, out):
@@ -230,17 +231,15 @@ async def test_reports_progress_per_image(server, images, out):
     assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
 
 
-async def test_renders_full_size_with_the_given_quality(server, images, out, tmp_path, monkeypatch):
-    log = tmp_path / "args.jsonl"
-    monkeypatch.setenv("FAKE_ARGS_LOG", str(log))
+async def test_renders_full_size_with_the_given_quality(server, backend, images, out):
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(images[0])})
         await batch(client, [{"path": str(images[0])}], out, quality=90)
 
-    runs = [json.loads(line) for line in log.read_text().splitlines()]
-    export_runs = [r for r in runs if "-j90" in r]
+    export_runs = backend.calls_for("export")
     assert len(export_runs) == 1
-    assert "-f" not in export_runs[0]  # full size
+    assert "--quality" in export_runs[0] and "90" in export_runs[0]
+    assert "--fast" not in export_runs[0]  # full size
 
 
 async def batch_folder(client, source, folder, **kwargs):
@@ -255,7 +254,7 @@ def preset(tmp_path):
     return path
 
 
-async def test_source_folder_exports_its_images_in_sorted_order(server, images, out, preset):
+async def test_source_folder_exports_its_images_in_sorted_order(server, backend, images, out, preset):
     source = images[0].parent
     (source / "frame_0.arw").write_bytes(b"raw")  # sorts by name whatever the case
     (source / "FILM_1.ARW.arp").write_text("[Exposure]\n")  # a sidecar is not an image
@@ -274,11 +273,11 @@ async def test_source_folder_exports_its_images_in_sorted_order(server, images, 
     assert result.structured_content["exported"] == 4
     assert sorted(p.name for p in out.iterdir()) == ["FILM_1.jpg", "FILM_2.jpg", "FILM_3.jpg", "frame_0.jpg"]
     for item in items:  # the preset layers over ART's default on every image
-        data = Path(item["output"]).read_bytes()
-        assert b"Enabled=true" in data and b"AppVersion=9.9.9" in data
+        exported = backend.exported_by_image[str(Path(item["path"]).resolve())]
+        assert exported["Film Negative"]["Enabled"] == "true" and exported["Version"]["AppVersion"] == "9.9.9"
 
 
-async def test_source_folder_without_profiles_exports_working_profiles(server, images, out):
+async def test_source_folder_without_profiles_exports_working_profiles(server, backend, images, out):
     async with Client(server) as client:
         for i, image in enumerate(images[:2]):
             await client.call_tool("open_image", {"path": str(image)})
@@ -288,8 +287,8 @@ async def test_source_folder_without_profiles_exports_working_profiles(server, i
     assert not result.is_error, result.content
     first, second, third = result.structured_content["items"]
     assert first["error"] is None and second["error"] is None
-    assert b"Compensation=0.5" in (out / "FILM_1.jpg").read_bytes()
-    assert b"Compensation=1.5" in (out / "FILM_2.jpg").read_bytes()
+    assert backend.exported_by_image[str(images[0].resolve())]["Exposure"]["Compensation"] == "0.5"
+    assert backend.exported_by_image[str(images[1].resolve())]["Exposure"]["Compensation"] == "1.5"
     assert third["error"].startswith("not_open") and third["output"] is None  # FILM_3 was never opened
     assert result.structured_content["exported"] == 2
     assert result.structured_content["failed"] == 1

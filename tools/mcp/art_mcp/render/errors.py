@@ -23,11 +23,3 @@ class RenderError(Exception):
 
 def render_error(code: ErrorCode, message: str) -> RenderError:
     return RenderError(code, message)
-
-
-def no_profile_written() -> RenderError:
-    return render_error(
-        "render_failed",
-        "art-cli wrote no profile beside its output; turn off "
-        '"Embed processing parameters in metadata" in ART\'s preferences',
-    )

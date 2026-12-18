@@ -7,24 +7,20 @@ import subprocess
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
 import pytest
-from fake_live_art import FakeArt, answer
+from fake_backend import FakeArtBackend
+from fake_live_art import FakeGuiBackend, answer
 from mcp.client.client import Client
 from mcp.server.mcpserver import MCPServer
 
 from art_mcp.calllog import ENV_VAR, CallLog, error_code, shrink_args
-from art_mcp.live.channel import ControlChannel
 from art_mcp.live.server import build_server as build_live
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server as build_render
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
-SLOW = Path(__file__).with_name("fake_artcli_ctl.py")  # sleeps FAKE_ARTCLI_SLEEP seconds first
 pytestmark = pytest.mark.anyio
 
 LINE_KEYS = {"t", "server", "tool", "ms", "ok", "error", "args", "result_chars", "images", "in_flight"}
@@ -50,10 +46,10 @@ def compact(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
-def render_server(tmp_path, script=FAKE):
+def render_server(tmp_path, backend=None):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
-    return build_render(ArtCli((sys.executable, str(script))), config, PreviewFolder(tmp_path / "previews"))
+    return build_render(backend or FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"))
 
 
 @pytest.fixture
@@ -130,13 +126,14 @@ async def test_a_tool_the_server_does_not_have_is_unknown_tool(server, log_file)
     assert (line["tool"], line["ok"], line["error"], line["args"]) == ("no_such_tool", False, "unknown_tool", {"x": 1})
 
 
-async def test_an_async_tool_is_timed_to_completion(tmp_path, images, log_file, monkeypatch):
-    server = render_server(tmp_path, SLOW)
+async def test_an_async_tool_is_timed_to_completion(tmp_path, images, log_file):
+    backend = FakeArtBackend()
+    server = render_server(tmp_path, backend)
     out = tmp_path / "out"
     out.mkdir()
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(images[0])})
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "0.4")
+        backend.verb_delays["export"] = 0.25
         result = await client.call_tool(
             "export_batch", {"items": [{"path": str(images[0])}], "folder": str(out), "format": "jpeg"}
         )
@@ -145,15 +142,16 @@ async def test_an_async_tool_is_timed_to_completion(tmp_path, images, log_file, 
     assert result.structured_content["exported"] == 1
     _, line = read_log(log_file)
     assert line["tool"] == "export_batch" and line["ok"] is True
-    assert line["ms"] >= 350
+    assert line["ms"] >= 200
 
 
-async def test_overlapping_calls_record_how_many_were_being_handled(tmp_path, images, log_file, monkeypatch):
-    server = render_server(tmp_path, SLOW)
+async def test_overlapping_calls_record_how_many_were_being_handled(tmp_path, images, log_file):
+    backend = FakeArtBackend(max_workers=3)
+    server = render_server(tmp_path, backend)
     async with Client(server) as client:
         for image in images:
             await client.call_tool("open_image", {"path": str(image)})
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "0.5")
+        backend.verb_delays["preview"] = 0.25
 
         async def render(image):
             result = await client.call_tool("render_preview", {"path": str(image)})
@@ -162,7 +160,7 @@ async def test_overlapping_calls_record_how_many_were_being_handled(tmp_path, im
         async with anyio.create_task_group() as tg:
             for image in images:
                 tg.start_soon(render, image)
-        monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "0")
+        backend.verb_delays["preview"] = 0.0
         await render(images[0])  # alone again
 
     renders = [line for line in read_log(log_file) if line["tool"] == "render_preview"]
@@ -210,13 +208,11 @@ async def test_long_arguments_are_cut_down(server, log_file):
 
 
 async def test_the_live_server_logs_under_its_own_name(tmp_path, log_file):
-    art = FakeArt(tmp_path / "art")
-    try:
-        art.ops["status"] = answer({"version": "1.26.test", "images": []})
-        async with Client(build_live(ControlChannel(art.config_dir))) as client:
-            status = await client.call_tool("status", {})
-    finally:
-        art.close()
+    art = FakeGuiBackend()
+    art.verbs["get-version"] = answer({"version": "1.26.test"})
+    art.verbs["get-files"] = answer([])
+    async with Client(build_live(art)) as client:
+        status = await client.call_tool("status", {})
 
     (line,) = read_log(log_file)
     assert (line["server"], line["tool"], line["ok"], line["error"]) == ("art-live", "status", True, None)
@@ -224,7 +220,7 @@ async def test_the_live_server_logs_under_its_own_name(tmp_path, log_file):
 
 
 async def test_the_live_server_records_a_tool_error_code(tmp_path, log_file):
-    async with Client(build_live(ControlChannel(tmp_path / "no-art"))) as client:
+    async with Client(build_live(FakeGuiBackend(running=False))) as client:
         await client.call_tool("status", {})
 
     (line,) = read_log(log_file)

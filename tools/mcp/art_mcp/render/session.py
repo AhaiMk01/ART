@@ -1,40 +1,29 @@
 """The Render server's state and the operations its tools share.
 
-A ``RenderSession`` owns the per-image locks and the plumbing the operations
-share; the working profiles and the frame-size cache live in its
-``ProfileStore`` (in memory unless another is given). A working profile is only reachable through
-``image(path)`` (or ``open``/``reset``), which hold that image's lock, so a
-tool can't read or change one without it.
+A ``RenderSession`` owns the per-image locks and the ``ArtBackend`` (in-process
+libART) the operations share; the working profiles and the frame-size cache
+live in its ``ProfileStore`` (in memory unless another is given). A working
+profile is only reachable through ``image(path)`` (or ``open``/``reset``),
+which hold that image's lock, so a tool can't read or change one without it.
 """
 
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from art_mcp import artdir, keyfile, sidecar
+from art_mcp.backend import ArtBackend, BackendError, BackendTimeout, BackendUnsupported
 from art_mcp.concurrency import ImageLocks, image_key
+from art_mcp.frame import Rect
 from art_mcp.keyfile import KeyFile
 from art_mcp.layering import overlay
 from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder
 from art_mcp.profile import WorkingChanges, crop_problem, crop_rect, ppversion_of
-from art_mcp.render.artcli import (
-    ArtCli,
-    ArtCliError,
-    ArtCliTimeout,
-    Rect,
-    cli_warnings,
-    frame_probe_layer,
-    layer_profile_args,
-    png_size,
-    probe_args,
-    resolve_profile_args,
-)
-from art_mcp.render.defaults import resolve_default_profile
-from art_mcp.render.errors import no_profile_written, render_error
+from art_mcp.render.errors import render_error
 from art_mcp.render.store import MemoryStore, ProfileStore, WorkingProfile
 from art_mcp.schema import Crop as CropAdjustment
 
@@ -42,6 +31,20 @@ ProfileSource = Literal["sidecar", "default"]
 OpenSource = Literal["sidecar", "default", "profile"]
 """Where ``open`` took the working profile from; ``profile`` is the file given
 to it."""
+
+FRAME_GROUPS = ("Coarse Transformation", "RAW")
+"""Profile groups (by name or prefix) that change the size of the frame
+``[Crop]`` addresses: coarse rotation/flip and the raw border."""
+
+
+def frame_signature(profile: KeyFile) -> str:
+    """Stable cache-key fragment for the frame-defining groups of ``profile``."""
+    groups = {
+        name: values
+        for name, values in profile.items()
+        if any(name == g or name.startswith(g + " ") for g in FRAME_GROUPS)
+    }
+    return keyfile.dumps(groups)
 
 
 def read_preset(path: Path) -> KeyFile:
@@ -57,26 +60,86 @@ def read_preset(path: Path) -> KeyFile:
 class RenderSession:
     def __init__(
         self,
-        cli: ArtCli,
+        backend: ArtBackend,
         config_dir: Path,
         previews: PreviewFolder,
-        exiftool: Exiftool | None,
-        inline_previews: bool,
+        exiftool: Exiftool | None = None,
+        inline_previews: bool = False,
         store: ProfileStore | None = None,
         locks: ImageLocks | None = None,
+        open_editor_files: Callable[[], Sequence[str]] | None = None,
     ) -> None:
-        self.cli = cli
+        self.backend = backend
         self.config_dir = config_dir
         self.previews = previews
         self.exiftool = exiftool
         self.inline_previews = inline_previews
         self.store: ProfileStore = store if store is not None else MemoryStore()
         self._locks = locks if locks is not None else ImageLocks()
+        self.open_editor_files = open_editor_files
         self._art_version: str | None = None
         self._version_guard = threading.Lock()
         self.last_sheets_folder: Path | None = None
         """The ``folder`` the last recorded ``contact_sheet`` saved a pass under
         (the parent of its ``sheets`` folder): the default of later calls."""
+
+    @property
+    def max_workers(self) -> int:
+        return max(1, self.backend.max_workers)
+
+    def close(self) -> None:
+        self.backend.close()
+
+    # -- backend helpers -------------------------------------------------
+
+    def run_on(self, eng: ArtBackend, verb: str, *args: Any) -> dict[str, Any]:
+        """Run ``verb`` on ``eng``, mapping backend failures to ``RenderError``."""
+        try:
+            return eng.run(verb, *args)
+        except BackendTimeout as e:
+            raise render_error("timeout", str(e)) from e
+        except BackendUnsupported as e:
+            raise render_error("unsupported", str(e)) from e
+        except BackendError as e:
+            raise render_error("render_failed", str(e)) from e
+
+    def parse_params(self, reply: dict[str, Any]) -> KeyFile:
+        text = reply.get("params")
+        if not isinstance(text, str):
+            raise render_error("render_failed", "ART returned no profile text from get-params")
+        try:
+            return keyfile.loads(text)
+        except ValueError as e:
+            raise render_error("render_failed", f"ART returned a profile that does not parse: {e}") from e
+
+    def apply_profile_text(self, eng: ArtBackend, image: Path, profile_text: str) -> None:
+        """Open ``image`` and apply ``profile_text`` on an exclusive engine handle."""
+        self.run_on(eng, "open", str(image))
+        temp = self.previews.new_file("profile", ".arp")
+        try:
+            temp.write_text(profile_text, encoding="utf-8")
+            self.run_on(eng, "apply", str(temp))
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _apply_and_read(self, eng: ArtBackend, profile: KeyFile) -> KeyFile:
+        temp = self.previews.new_file("profile", ".arp")
+        try:
+            temp.write_text(keyfile.dumps(profile), encoding="utf-8")
+            self.run_on(eng, "apply", str(temp))
+            return self.parse_params(self.run_on(eng, "get-params"))
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def art_version(self) -> str:
+        with self._version_guard:
+            if self._art_version is None:
+                reply = self.run_on(self.backend, "get-version")
+                version = reply.get("version")
+                if not isinstance(version, str) or not version.strip():
+                    raise render_error("render_failed", f"unexpected get-version reply: {reply!r}")
+                self._art_version = version.strip()
+            return self._art_version
 
     # -- the locking path ------------------------------------------------
 
@@ -102,7 +165,17 @@ class RenderSession:
         full or partial) it is that file over ART's default profile instead,
         and the image's own sidecar is not read."""
         with self._locks.hold(image):
-            return self._load(image, None, profile)
+            origin, _ = self._load(image, None, profile)
+            return origin
+
+    def open_with_metadata(
+        self, image: Path, profile: Path | None = None
+    ) -> tuple[OpenSource, tuple[dict[str, Any], dict[str, Any]] | None]:
+        """Like ``open``, also reading ``(get-metadata, get-info)`` on the same
+        backend session when ``self.exiftool is None`` (None if metadata cannot
+        be read)."""
+        with self._locks.hold(image):
+            return self._load(image, None, profile, read_meta=self.exiftool is None)
 
     def reset(self, path: str, to: ProfileSource) -> ProfileSource:
         """Reload the open image's working profile from ``to``."""
@@ -121,13 +194,20 @@ class RenderSession:
             raise render_error("not_open", f"{path} is not open; call open_image first")
         return wp
 
-    def _load(self, image: Path, source: ProfileSource | None, preset: Path | None = None) -> OpenSource:
-        """Resolve ``image``'s complete processing profile with one art-cli
-        run and make it the working profile. ``source`` None means the sidecar
-        if there is one, else ART's default profile; ``preset`` (an ``.arp``)
-        means that file laid over ART's default profile (``layering.overlay``,
-        a second run), without looking at the sidecar (so none is the baseline
-        for saving). Caller holds the lock."""
+    def _load(
+        self,
+        image: Path,
+        source: ProfileSource | None,
+        preset: Path | None = None,
+        *,
+        read_meta: bool = False,
+    ) -> tuple[OpenSource, tuple[dict[str, Any], dict[str, Any]] | None]:
+        """Resolve ``image``'s complete processing profile via libART and make
+        it the working profile. ``source`` None means the sidecar if there is
+        one, else ART's default profile; ``preset`` (an ``.arp``) means that
+        file laid over ART's default profile (``layering.overlay``), without
+        looking at the sidecar (so none is the baseline for saving). Caller
+        holds the lock."""
         sidecar_bytes = None
         origin: OpenSource = "profile"
         if preset is None:
@@ -137,29 +217,40 @@ class RenderSession:
                 raise render_error("not_found", f"{image.name} has no sidecar ({sidecar_file})")
             origin = source or ("sidecar" if sidecar_bytes is not None else "default")
 
-        output = self.previews.new_file("resolve", ".jpg")
-        arp = Path(str(output) + ".arp")
-        # art-cli reads a copy of exactly the bytes that are hashed, so a
-        # sidecar changing meanwhile can't make the two disagree.
-        sidecar_copy = self.previews.new_file("sidecar", ".arp")
-        try:
-            base = None
-            if origin == "sidecar" and sidecar_bytes is not None:
-                sidecar_copy.write_bytes(sidecar_bytes)
-                base = sidecar_copy
-            preset_keys = read_preset(preset) if preset is not None else None
-            self.run(resolve_profile_args(image, output, base), output)
-            if not arp.is_file():
-                raise no_profile_written()
-            profile = keyfile.loads(arp.read_text(encoding="utf-8"))
-        finally:
-            output.unlink(missing_ok=True)
-            arp.unlink(missing_ok=True)
-            sidecar_copy.unlink(missing_ok=True)
-        default = None
-        if preset_keys is not None:
-            default = profile  # resolved with no base: ART's default profile
-            profile = self.complete_profile(image, overlay(default, preset_keys))
+        preset_keys = read_preset(preset) if preset is not None else None
+        default: KeyFile | None = None
+        raw_meta: tuple[dict[str, Any], dict[str, Any]] | None = None
+        with self.backend.session(image) as eng:
+            self.run_on(eng, "open", str(image))
+            if preset_keys is not None:
+                self.run_on(eng, "apply", ":default")
+                default = self.parse_params(self.run_on(eng, "get-params"))
+                profile = self._apply_and_read(eng, overlay(default, preset_keys))
+            elif origin == "sidecar" and sidecar_bytes is not None:
+                # Apply the exact bytes hashed above so a concurrent sidecar
+                # edit on disk cannot make the baseline and loaded profile disagree.
+                sidecar_copy = self.previews.new_file("sidecar", ".arp")
+                try:
+                    sidecar_copy.write_bytes(sidecar_bytes)
+                    self.run_on(eng, "apply", ":neutral")
+                    self.run_on(eng, "apply", str(sidecar_copy))
+                    profile = self.parse_params(self.run_on(eng, "get-params"))
+                finally:
+                    sidecar_copy.unlink(missing_ok=True)
+            else:
+                self.run_on(eng, "apply", ":default")
+                profile = self.parse_params(self.run_on(eng, "get-params"))
+                default = {group: dict(entries) for group, entries in profile.items()}
+            if read_meta:
+                try:
+                    meta = eng.run("get-metadata", "--no-edits")
+                    try:
+                        info = eng.run("get-info")
+                    except BackendError:
+                        info = {}
+                    raw_meta = (meta, info)
+                except BackendError:
+                    pass
 
         self.store.put(
             WorkingProfile(
@@ -171,33 +262,28 @@ class RenderSession:
                 default=default,
             )
         )
-        return origin
+        return origin, raw_meta
 
     def layered_profile(self, wp: WorkingProfile, preset: Path) -> KeyFile:
         """``wp``'s working profile with ``preset`` (an ``.arp``, full or
         partial) laid over it: the preset's keys win, every other key stays
-        (``layering.overlay``), and art-cli loads the result and writes it back
+        (``layering.overlay``), and ART loads the result and writes it back
         complete. Doesn't change ``wp``; call with the image's lock held."""
         return self.complete_profile(wp.image, overlay(wp.changes.profile, read_preset(preset)))
 
     def complete_profile(self, image: Path, profile: KeyFile) -> KeyFile:
-        """``profile`` as art-cli loads it for ``image`` and writes it back:
+        """``profile`` as ART loads it for ``image`` and writes it back:
         complete, in ART's own spelling of every value."""
-        source = self.previews.new_file("layered", ".arp")
-        output = self.previews.new_file("layer", ".jpg")
-        arp = Path(str(output) + ".arp")
-        try:
-            source.write_text(keyfile.dumps(profile), encoding="utf-8")
-            self.run(layer_profile_args(image, output, [source]), output)
-            if not arp.is_file():
-                raise no_profile_written()
-            try:
-                return keyfile.loads(arp.read_text(encoding="utf-8"))
-            except ValueError as e:
-                raise render_error("render_failed", f"art-cli wrote a profile that does not parse: {e}") from e
-        finally:
-            for leftover in (source, output, arp):
-                leftover.unlink(missing_ok=True)
+        with self.backend.session(image) as eng:
+            self.run_on(eng, "open", str(image))
+            return self._apply_and_read(eng, profile)
+
+    def resolve_default(self, image: Path) -> KeyFile:
+        """ART's default processing profile for ``image`` (dynamic rules applied)."""
+        with self.backend.session(image) as eng:
+            self.run_on(eng, "open", str(image))
+            self.run_on(eng, "apply", ":default")
+            return self.parse_params(self.run_on(eng, "get-params"))
 
     def commit(self, wp: WorkingProfile) -> None:
         """Hand a working profile back to the store after changing it (call
@@ -205,50 +291,20 @@ class RenderSession:
         self.store.put(wp)
 
     def default_profile(self, wp: WorkingProfile) -> KeyFile:
-        """ART's default profile for the open image, resolved with art-cli the
-        first time and kept with its working profile after that (call with
+        """ART's default profile for the open image, resolved via ``apply :default``
+        the first time and kept with its working profile after that (call with
         the image's lock held)."""
         if wp.default is None:
-            wp.default = resolve_default_profile(self.cli, self.previews, wp.image)
+            wp.default = self.resolve_default(wp.image)
             self.commit(wp)
         return wp.default
-
-    # -- art-cli ---------------------------------------------------------
-
-    def art_version(self) -> str:
-        with self._version_guard:
-            if self._art_version is None:
-                self._art_version = self.cli.version()
-            return self._art_version
-
-    def run(self, args: list[str], output: Path, timeout: float | None = None) -> list[str]:
-        """Run art-cli, mapping its failures to tool errors; ``output`` must
-        exist afterwards. Returns art-cli's warnings (``cli_warnings``): the
-        render went on, but not quite as the profile asked."""
-        try:
-            text = self.cli.run(args, timeout=timeout)
-        except ArtCliTimeout as e:
-            raise render_error("timeout", str(e)) from e
-        except ArtCliError as e:
-            raise render_error("render_failed", str(e)) from e
-        if not output.is_file():
-            raise render_error("render_failed", f"art-cli wrote no output to {output}")
-        return cli_warnings(text)
 
     # -- the frame (call with the image's lock held) -----------------------
 
     def frame_of(self, wp: WorkingProfile) -> Rect:
         """The area, in the pixels ART's ``[Crop]`` addresses, that a region's
         fractions refer to: the working profile's crop if it has one (so a
-        region is a fraction of the image as previewed), else the whole frame.
-
-        The frame is the raw image after coarse rotation and the raw border,
-        and nothing in a profile or file header reports it cheaply, so it is
-        measured: art-cli clamps an oversized crop to the frame, so rendering
-        a 1 px strip with a huge crop yields a PNG as wide (then as tall) as
-        the frame (~0.5 s each on a 24 MP raw, no full render). The result is
-        cached per image file and per frame-defining profile groups.
-        """
+        region is a fraction of the image as previewed), else the whole frame."""
         profile = wp.changes.profile
         x, y, w, h = crop_rect(profile)
         if profile.get("Crop", {}).get("Enabled") == "true" and x >= 0 and y >= 0 and w > 0 and h > 0:
@@ -269,29 +325,19 @@ class RenderSession:
             raise render_error("out_of_range", problem)
 
     def whole_frame(self, wp: WorkingProfile) -> Rect:
-        """The whole frame ART's ``[Crop]`` addresses, measured (see
-        ``frame_of``) and cached."""
+        """The whole frame ART's ``[Crop]`` addresses, read via ``get-info``
+        and cached per image file and frame-defining profile groups."""
         profile = wp.changes.profile
         stat = wp.image.stat()
-        row = frame_probe_layer(profile, strip="row")
-        key = (image_key(wp.image), stat.st_mtime_ns, stat.st_size, row)
+        key = (image_key(wp.image), stat.st_mtime_ns, stat.st_size, frame_signature(profile))
         frame = self.store.get_frame(key)
         if frame is None:
-            width, _ = self.probe_size(wp.image, row)
-            _, height = self.probe_size(wp.image, frame_probe_layer(profile, strip="column"))
+            with self.backend.session(wp.image) as eng:
+                self.apply_profile_text(eng, wp.image, keyfile.dumps(profile))
+                info = self.run_on(eng, "get-info")
+            width, height = info.get("full_width"), info.get("full_height")
+            if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+                raise render_error("render_failed", f"ART get-info returned invalid frame size: {info!r}")
             frame = Rect(0, 0, width, height)
             self.store.put_frame(key, frame)
         return frame
-
-    def probe_size(self, image: Path, layer_text: str) -> tuple[int, int]:
-        layer = self.previews.new_file("probe", ".arp")
-        output = self.previews.new_file("probe", ".png")
-        try:
-            layer.write_text(layer_text, encoding="utf-8")
-            self.run(probe_args(image, output, layer), output)
-            return png_size(output)
-        except ArtCliError as e:
-            raise render_error("render_failed", str(e)) from e
-        finally:
-            layer.unlink(missing_ok=True)
-            output.unlink(missing_ok=True)

@@ -106,7 +106,7 @@ def apply_preset(
     results = [PresetItemResult(path=p, keys_changed=None, groups=[], error=None) for p in paths]
     done = 0
     try:
-        with ThreadPoolExecutor(max_workers=max(1, session.cli.max_processes)) as pool:
+        with ThreadPoolExecutor(max_workers=session.max_workers) as pool:
             futures = {pool.submit(apply_one, session, p, layer, not_in_preset): i for i, p in enumerate(paths)}
             for future in as_completed(futures):
                 i = futures[future]

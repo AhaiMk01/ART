@@ -65,29 +65,33 @@ class Context:
         return DiskStore(self.home)
 
     def session(self) -> Any:
-        """The Render session over the state folder; finds art-cli first."""
+        """The Render session over the state folder; loads libART first."""
         if self._session is None and self.session_factory is not None:
             self._session = self.session_factory(self)
         if self._session is None:
+            from art_mcp.backend import LibArtBackend
             from art_mcp.metadata import Exiftool
-            from art_mcp.render.artcli import ArtCli
             from art_mcp.render.session import RenderSession
 
             program_files = artdir.windows_install_root(os.environ)
             folder = artdir.find_art_dir(self.art_dir, os.environ, program_files)
-            cli_path = artdir.find_cli(folder) if folder else None
-            if cli_path is None:
+            try:
+                backend = LibArtBackend.from_art_dir(self.art_dir, env=os.environ)
+            except FileNotFoundError as e:
                 raise Failure(
-                    "ART-cli not found",
-                    ["set ART_DIR to the folder holding ART-cli", "or pass --art-dir <folder> to any command"],
+                    str(e),
+                    [
+                        "set ART_DIR (or ART_LIBRARY + ART_DATA_DIR) to your ART build/install",
+                        "or pass --art-dir <folder> to any command",
+                    ],
                     "art_not_found",
-                )
+                ) from e
             exiftool = artdir.locate_exiftool(folder, os.environ, program_files)
             previews = StatePreviews(self.home / "previews")
             previews.sweep()
             self._session = RenderSession(
-                ArtCli((str(cli_path),), timeout=self.timeout or 60.0, export_timeout=self.timeout or 120.0),
-                artdir.user_config_dir(os.environ, art_dir=folder),
+                backend,
+                backend.config_dir or artdir.user_config_dir(os.environ, art_dir=folder),
                 previews,
                 Exiftool((str(exiftool),)) if exiftool else None,
                 inline_previews=False,
@@ -96,11 +100,17 @@ class Context:
             )
         return self._session
 
+    def close(self) -> None:
+        if self._session is not None:
+            self._session.close()
+            self._session = None
 
-def art_cli_location(art_dir: str | None) -> str:
-    folder = artdir.find_art_dir(art_dir, os.environ, artdir.windows_install_root(os.environ))
-    cli = artdir.find_cli(folder) if folder else None
-    return shown(cli) if cli else "not found (set ART_DIR or pass --art-dir)"
+
+def art_lib_location(art_dir: str | None) -> str:
+    program_files = artdir.windows_install_root(os.environ)
+    folder = artdir.find_art_dir(art_dir, os.environ, program_files)
+    lib = artdir.locate_libart(folder, os.environ, program_files)
+    return (shown(lib) or str(lib)) if lib else "not found (set ART_DIR / ART_LIBRARY or pass --art-dir)"
 
 
 def edit_count(wp: Any) -> int:

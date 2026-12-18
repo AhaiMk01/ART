@@ -1,23 +1,30 @@
 # ART MCP servers
 
-Status: ready for implementation. Decided on the map
+Status: implemented (migrated onto upstream `libART` / `ServerCore` and official
+`ART --cmd` in 2026-12; historical per-ticket design notes below retain their
+original section numbering). Decided on the map
 [ART MCP servers](https://github.com/AhaiMk01/ART/issues/1); every section
 links the ticket that holds its reasoning. Vocabulary follows
 [`GLOSSARY.md`](../../GLOSSARY.md): *processing profile*, *partial profile*,
 *sidecar*, *working profile*, *adjustment*, *raw edit*, *Render server*,
-*Live server*, *control channel*.
+*Live server*.
 
 ## 1. Overview
 
-Two local stdio MCP servers let an AI agent (Claude Code, Claude Desktop) work
-with ART:
+Two local stdio MCP servers (plus the `art-axi` agent CLI) let an AI agent
+(Claude Code, Claude Desktop) work with ART:
 
-- **Render server** (`art-mcp-render`, built first): opens images headlessly,
-  edits a working profile, renders previews and exports through `art-cli`,
-  inspects metadata, and saves sidecars on request. No ART window needed.
+- **Render server** (`art-mcp-render`, built first): opens images headlessly
+  in-process through official `libART` (`ServerCore` / `EditSession`, extended
+  with `sample-spots` and `stage-stats`), edits working profiles, renders
+  previews and exports while reusing RAW decodes and pipeline caches, inspects
+  metadata, and saves sidecars on request. No ART window needed.
 - **Live server** (`art-mcp-live`): reads and changes images open in a running
-  ART editor through the control channel. Every change is one undoable History
-  entry the user can see.
+  ART editor through official `ART --cmd` (`libART` GUI D-Bus backend on POSIX,
+  `ART --cmd` subprocess on Windows; `src/gui/remotecmd.cc` adds `sample-spots`,
+  `save`, `get-default-params`, `queue-start`, `queue-status`). No `--live-control`
+  flag or discovery file is needed. Every change is one undoable History entry
+  the user can see.
 
 Both share one Python package, one adjustment schema, one profile read format
 and one preview delivery scheme.
@@ -72,15 +79,14 @@ tools/mcp/
     contactsheet.py # contact-sheet composition (Pillow)
     neutrals.py     # neutral-candidate scoring and selection (pure, Pillow)
     marks.py        # numbered boxes drawn on a preview (6.1; pure, Pillow)
-    artdir.py       # locating ART-cli.exe / exiftool.exe / config dir
+    frame.py        # Rect and region_rect frame geometry helpers
+    backend.py      # ArtBackend protocol and in-process LibArtBackend pool
+    artdir.py       # locating libART / data_dir / ART GUI / exiftool / config dir
     calllog.py      # opt-in call log (2.1) and its summariser
     render/         # Render server
       server.py         # build_server: wiring only; main() entry point
       session.py        # RenderSession: working profiles, per-image locks,
-                        #   frame cache, art-cli runs; the only locking path
-      artcli.py         # art-cli runner and argument builders
-      defaults.py       # ART's default profile for an image (changed_only;
-                        #   the Live server uses it too)
+                        #   frame cache, LibArtBackend runs; the only locking path
       profile_tools.py  # open_image, reset_profile, get/edit_profile,
                         #   describe_adjustments
       preset_tools.py   # apply_preset
@@ -91,7 +97,8 @@ tools/mcp/
       save_tools.py     # save_sidecar, save_partial_profile
       metadata_tools.py # inspect_image, inspect_images
       neutrals_tools.py # suggest_neutrals
-    live/           # Live server: control channel client, tools
+    live/           # Live server: GuiCmdBackend (ART --cmd), tools
+    axi/            # art-axi agent CLI over Render operations
   tests/
 ```
 

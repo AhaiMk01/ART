@@ -282,28 +282,31 @@ def run(argv: list[str], session_factory: Callable[[Context], Any] | None = None
             except ValueError:
                 raise UsageError(f"--timeout takes seconds, not {globals_['--timeout']!r}") from None
         ctx = Context(default_home(), globals_.get("--art-dir"), timeout, session_factory)
-        if not argv:
-            emit(run_home(ctx))
-            return EXIT_OK
-        if argv[0] in ("--help", "-h", "help"):
-            emit(top_help())
-            return EXIT_OK
-        command = COMMANDS.get(argv[0])
-        if command is None:
-            kind = "flag" if argv[0].startswith("-") else "command"
-            raise UsageError(f"unknown {kind} {argv[0]}", f"commands: {', '.join(COMMANDS)}; art-axi --help")
-        args = argv[1:]
-        if "--help" in args or "-h" in args:
-            print(command.parser().format_help().rstrip())
-            return EXIT_OK
-        unknown_flag_check(command, args)
-        parsed = command.parser().parse_args(args)
-        skipped = select_paths(ctx, command, parsed)
-        out = command.run(ctx, parsed)
-        if skipped:
-            out["skipped"] = skipped
-        emit(out)
-        return EXIT_FAILED if has_failures(out) else EXIT_OK
+        try:
+            if not argv:
+                emit(run_home(ctx))
+                return EXIT_OK
+            if argv[0] in ("--help", "-h", "help"):
+                emit(top_help())
+                return EXIT_OK
+            command = COMMANDS.get(argv[0])
+            if command is None:
+                kind = "flag" if argv[0].startswith("-") else "command"
+                raise UsageError(f"unknown {kind} {argv[0]}", f"commands: {', '.join(COMMANDS)}; art-axi --help")
+            args = argv[1:]
+            if "--help" in args or "-h" in args:
+                print(command.parser().format_help().rstrip())
+                return EXIT_OK
+            unknown_flag_check(command, args)
+            parsed = command.parser().parse_args(args)
+            skipped = select_paths(ctx, command, parsed)
+            out = command.run(ctx, parsed)
+            if skipped:
+                out["skipped"] = skipped
+            emit(out)
+            return EXIT_FAILED if has_failures(out) else EXIT_OK
+        finally:
+            ctx.close()
     except Failure as e:
         emit(error_output(e))
         return e.exit_code

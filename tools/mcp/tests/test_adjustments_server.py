@@ -1,21 +1,19 @@
 """edit_profile / get_profile / describe_adjustments through the MCP client,
 against the fake art-cli."""
 
-import sys
 import time
 from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 
 from art_mcp import keyfile
 from art_mcp.preview import PreviewFolder
 from art_mcp.render import profile_ops
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 from art_mcp.schema import PPVERSION
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 SIDECAR = """[Version]
@@ -50,12 +48,15 @@ def image(tmp_path):
 
 
 @pytest.fixture
-def server(tmp_path):
+def backend():
+    return FakeArtBackend()
+
+
+@pytest.fixture
+def server(tmp_path, backend):
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(
-        ArtCli((sys.executable, str(FAKE))), config, PreviewFolder(tmp_path / "previews")
-    )
+    return build_server(backend, config, PreviewFolder(tmp_path / "previews"))
 
 
 def error_text(result):
@@ -68,7 +69,7 @@ async def opened(client, image, sidecar=SIDECAR):
     await client.call_tool("open_image", {"path": str(image)})
 
 
-async def test_exposure_adjustment_changes_the_render_and_reads_back_typed(server, image):
+async def test_exposure_adjustment_changes_the_render_and_reads_back_typed(server, backend, image):
     async with Client(server) as client:
         await opened(client, image)
         result = await client.call_tool(
@@ -81,7 +82,8 @@ async def test_exposure_adjustment_changes_the_render_and_reads_back_typed(serve
         assert result.structured_content["changed"]["Exposure"] == {"Compensation": "0.7"}
         assert profile.structured_content["adjustments"]["exposure"]["compensation"] == 0.7
         assert "Compensation" not in profile.structured_content["raw"].get("Exposure", {})
-        assert b"Compensation=0.7" in Path(preview.structured_content["path"]).read_bytes()
+        rendered = backend.preview_profiles[preview.structured_content["path"]]
+        assert rendered["Exposure"]["Compensation"] == "0.7"
 
 
 async def test_out_of_range_names_the_range_and_changes_nothing(server, image):
@@ -371,13 +373,13 @@ FADED_SLIDE = {
 }
 
 
-async def test_color_correction_regions_edit_render_and_read_back_typed(server, image):
+async def test_color_correction_regions_edit_render_and_read_back_typed(server, backend, image):
     async with Client(server) as client:
         await opened(client, image, CC_SIDECAR)
         edit = await client.call_tool("edit_profile", {"path": str(image), "adjustments": FADED_SLIDE})
         profile = await client.call_tool("get_profile", {"path": str(image)})
         preview = await client.call_tool("render_preview", {"path": str(image)})
-        rendered = Path(preview.structured_content["path"]).read_bytes()
+        rendered = backend.preview_profiles[preview.structured_content["path"]]["ColorCorrection"]
 
     assert not edit.is_error, edit.content
     changed = edit.structured_content["changed"]["ColorCorrection"]
@@ -397,8 +399,8 @@ async def test_color_correction_regions_edit_render_and_read_back_typed(server, 
     assert typed["regions"][1]["mask"]["shapes"][0]["width"] == 110
     raw = profile.structured_content["raw"]["ColorCorrection"]
     assert "SlopeR_1" not in raw and "AreaMaskType_2" not in raw
-    assert b"Mode_2=RGB" in rendered and b"AreaMaskType_2=rectangle" in rendered
-    assert b"AreaMaskShapeBlur_2=0" in rendered and b"ExternalMaskFeather_2=0" in rendered
+    assert rendered["Mode_2"] == "RGB" and rendered["AreaMaskType_2"] == "rectangle"
+    assert rendered["AreaMaskShapeBlur_2"] == "0" and rendered["ExternalMaskFeather_2"] == "0"
 
 
 async def test_a_saved_partial_profile_carries_whole_color_correction_regions(server, image):

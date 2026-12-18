@@ -16,7 +16,7 @@ ninja install                                  # installs a runnable bundle into
 
 Useful options (top-level `CMakeLists.txt`): `ENABLE_VULKAN` (GPU backend, off by default), `ENABLE_LIBRAW`, `ENABLE_OCIO`, `ENABLE_CTL`, `ENABLE_SIMDE` (needed on ARM), `OPTION_OMP`, `WITH_SAN`, `WITH_LTO`. `ccache` is used automatically if found.
 
-Targets: `art_utils` and `art_engine` (static libs), `art` (GUI) and `art-cli` (batch/command-line) executables.
+Targets: `art_utils` and `art_engine` (static libs), `art` (GUI), `art-cli` (batch/command-line) executables, and `art-lib` (`libART` shared library for in-process / remote / GUI command execution).
 
 There is no test suite. Verify changes by building and running the app (or `art-cli` on a sample raw). Formatting: `.clang-format` (LLVM-based, 4-space indent, WebKit braces, 80 columns).
 
@@ -25,8 +25,9 @@ Notable compiler-flag constraints already handled in CMake: `-ffp-contract=off` 
 ## Source layout
 
 - `src/utils` — namespace `art::utils`: path helpers, threading, i18n (`multilangmgr`), `ppversion.h`.
-- `src/engine` — namespace `art::engine`: everything that touches pixels. No GTK widgets.
-- `src/gui` — namespace `art::gui`: GTKmm UI; `main.cc` → `art`, `main-cli.cc` → `art-cli`.
+- `src/engine` — namespace `art::engine`: everything that touches pixels. No GTK widgets. `src/engine/remote/` holds `ServerCore`, `EditSession`, and the shared `CommandTarget` / `Dispatcher` used by `libART`, `ART-cli --server`, and `src/gui/remotecmd.cc` (including fork verbs `sample-spots` and `stage-stats`).
+- `src/libart` — C ABI (`ART.h`) and Python `artlib.py` binding over `ServerCore` (in-process, remote socket, and POSIX D-Bus GUI backends).
+- `src/gui` — namespace `art::gui`: GTKmm UI; `main.cc` → `art`, `main-cli.cc` → `art-cli`, `remotecmd.cc` → `ART --cmd` remote command handler.
 - `data` — runtime data installed alongside the binary: `languages/` (`default` is the English source of truth for all UI strings), profiles, themes, `camconst.json`/`cammatrices.json`, DCP/ICC/LUT files.
 - `doc/gpu_pipeline.md` — detailed walkthrough of the Vulkan backend; read it before touching `src/engine/gpu/`.
 

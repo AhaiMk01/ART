@@ -3,22 +3,19 @@
 servers, against a complete ART profile (``data/art_profile.arp``: 640 lines,
 as ART writes them, with the tools at their defaults)."""
 
-import json
 import re
-import sys
 from pathlib import Path
 
 import pytest
-from fake_live_art import FakeArt, FakeEditor
+from fake_backend import FakeArtBackend
+from fake_live_art import FakeEditor, FakeGuiBackend
 from mcp.client.client import Client
 
-from art_mcp.live.channel import ControlChannel
+from art_mcp.backend import BackendCommandError
 from art_mcp.live.server import build_server as build_live
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server as build_render
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 PROFILE = Path(__file__).with_name("data") / "art_profile.arp"
 pytestmark = pytest.mark.anyio
 
@@ -65,23 +62,20 @@ def image(tmp_path):
 
 
 @pytest.fixture
-def args_log(tmp_path, monkeypatch):
-    log = tmp_path / "args.log"
-    monkeypatch.setenv("FAKE_ARGS_LOG", str(log))
-    return log
+def backend():
+    return FakeArtBackend(default_profile=PROFILE.read_text())
 
 
 @pytest.fixture
-def render(tmp_path, monkeypatch, args_log):
-    monkeypatch.setenv("FAKE_DEFAULT_PROFILE", str(PROFILE))
+def render(tmp_path, backend):
     config = tmp_path / "config"
     config.mkdir()
-    return build_render(ArtCli((sys.executable, str(FAKE))), config, PreviewFolder(tmp_path / "previews"))
+    return build_render(backend, config, PreviewFolder(tmp_path / "previews"))
 
 
-def default_runs(log):
-    """How many times art-cli was asked for ART's default profile."""
-    return sum("-d" in json.loads(line) for line in log.read_text().splitlines())
+def default_runs(backend):
+    """How many times the backend was asked for ART's default profile."""
+    return sum(args == (":default",) for args in backend.calls_for("apply"))
 
 
 async def test_get_profile_of_chosen_groups_holds_only_those(render, image):
@@ -141,38 +135,41 @@ async def test_changed_only_compares_with_the_default_not_the_sidecar(render, im
     assert changed.structured_content["adjustments"] == {"film_negative": {"red_ratio": 1.5}}
 
 
-async def test_the_default_profile_is_resolved_once_per_opened_image(render, image, args_log):
+async def test_the_default_profile_is_resolved_once_per_opened_image(render, backend, image):
+    image.with_name(image.name + ".arp").write_text(PROFILE.read_text())
     async with Client(render) as client:
         await client.call_tool("open_image", {"path": str(image)})
         await client.call_tool("get_profile", {"path": str(image), "changed_only": True})
-        resolved = default_runs(args_log)
+        resolved = default_runs(backend)
+        assert resolved == 1
         await client.call_tool("get_profile", {"path": str(image), "changed_only": True})
         await client.call_tool("get_profile", {"path": str(image)})
 
-        assert default_runs(args_log) == resolved
+        assert default_runs(backend) == resolved
 
         await client.call_tool("open_image", {"path": str(image)})
         await client.call_tool("get_profile", {"path": str(image), "changed_only": True})
 
-    assert default_runs(args_log) > resolved
+    assert default_runs(backend) > resolved
 
 
-async def test_changed_only_is_render_failed_when_art_cli_cannot_resolve_the_default(tmp_path, image, monkeypatch):
-    flaky = tmp_path / "flaky.py"
-    flaky.write_text(
-        "import os, runpy, sys\n"
-        "if os.path.exists(os.environ['FLAKY_FLAG']) and '-d' in sys.argv:\n"
-        "    sys.exit(3)\n"
-        f"runpy.run_path({str(FAKE)!r}, run_name='__main__')\n"
-    )
-    flag = tmp_path / "fail"
-    monkeypatch.setenv("FLAKY_FLAG", str(flag))
+async def test_changed_only_is_render_failed_when_art_cli_cannot_resolve_the_default(tmp_path, image):
+    image.with_name(image.name + ".arp").write_text(PROFILE.read_text())
+    backend = FakeArtBackend(default_profile=PROFILE.read_text())
+    fail_default = False
+
+    def on_call(verb, args, handle):
+        if fail_default and verb == "apply" and args == (":default",):
+            raise BackendCommandError("apply", "cannot load the default profile")
+        return None
+
+    backend.on_call = on_call
     config = tmp_path / "config"
     config.mkdir()
-    server = build_render(ArtCli((sys.executable, str(flaky))), config, PreviewFolder(tmp_path / "p"))
+    server = build_render(backend, config, PreviewFolder(tmp_path / "p"))
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        flag.write_text("")
+        fail_default = True
         result = await client.call_tool("get_profile", {"path": str(image), "changed_only": True})
         plain = await client.call_tool("get_profile", {"path": str(image)})
 
@@ -251,16 +248,14 @@ async def test_a_film_negative_edit_result_is_over_five_times_smaller_than_its_f
 
 
 @pytest.fixture
-def art(tmp_path):
-    fake = FakeArt(tmp_path / "config")
-    yield fake
-    fake.close()
+def art():
+    return FakeGuiBackend()
 
 
 @pytest.fixture
 def live_image(tmp_path):
     img = tmp_path / "a.ARW"
-    img.write_bytes(b"raw")  # art-cli, which resolves the default profile, reads it
+    img.write_bytes(b"raw")
     return str(img)
 
 
@@ -272,13 +267,8 @@ def editor(art, live_image):
 
 
 @pytest.fixture
-def live(art, tmp_path, monkeypatch, args_log):
-    monkeypatch.setenv("FAKE_DEFAULT_PROFILE", str(PROFILE))
-    return build_live(
-        ControlChannel(art.config_dir),
-        cli=ArtCli((sys.executable, str(FAKE))),
-        previews=PreviewFolder(tmp_path / "previews"),
-    )
+def live(art, tmp_path):
+    return build_live(art, previews=PreviewFolder(tmp_path / "previews"))
 
 
 async def test_live_get_profile_of_chosen_groups_holds_only_those(live, editor, live_image):
@@ -318,23 +308,24 @@ async def test_live_changed_only_holds_what_differs_from_arts_default_profile(li
     assert tokens(changed) * 10 < tokens(whole)
 
 
-async def test_live_resolves_the_default_profile_once_per_image(live, editor, live_image, args_log):
+async def test_live_resolves_the_default_profile_once_per_image(live, art, editor, live_image):
     async with Client(live) as client:
         await client.call_tool("get_profile", {"path": live_image, "changed_only": True})
         await client.call_tool("get_profile", {"path": live_image, "changed_only": True})
         await client.call_tool("get_profile", {"path": live_image})
 
-    assert default_runs(args_log) == 1
+    assert len(art.calls_for("get-default-params")) == 1
 
 
-async def test_live_changed_only_without_art_cli_is_unsupported(art, editor, live_image):
-    async with Client(build_live(ControlChannel(art.config_dir))) as client:
+async def test_live_changed_only_without_default_params_verb_is_unsupported(art, editor, live_image):
+    art.verbs.pop("get-default-params")
+    async with Client(build_live(art)) as client:
         result = await client.call_tool("get_profile", {"path": live_image, "changed_only": True})
         plain = await client.call_tool("get_profile", {"path": live_image})
 
     assert result.is_error
     text = result.content[0].text
-    assert text.split("Error executing tool get_profile: ")[-1].startswith("unsupported") and "--art-dir" in text
+    assert text.split("Error executing tool get_profile: ")[-1].startswith("unsupported")
     assert not plain.is_error
 
 

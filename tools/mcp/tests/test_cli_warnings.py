@@ -1,28 +1,15 @@
-"""art-cli's ``Warning:`` lines reach the preview and export results."""
+"""Backend warnings reach the preview, contact sheet, and export results."""
 
 import json
-import sys
-from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli, cli_warnings
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 WARNING = "cannot load the input profile x.icc; using the camera colour matrix"
-
-
-def test_warnings_are_taken_without_prefix_and_once():
-    output = f"ART, version 1, command line.\nWarning: {WARNING}\nother\n  Warning: {WARNING}\nWarning: second\n"
-
-    assert cli_warnings(output) == [WARNING, "second"]
-
-
-def test_no_warning_lines_means_none():
-    assert cli_warnings("Processing: a.ARW\nwarning: lower case is not one\n") == []
 
 
 @pytest.fixture
@@ -38,10 +25,15 @@ def image(tmp_path):
 
 
 @pytest.fixture
-def server(tmp_path):
+def backend():
+    return FakeArtBackend()
+
+
+@pytest.fixture
+def server(tmp_path, backend):
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(ArtCli((sys.executable, str(FAKE))), config, PreviewFolder(tmp_path / "previews"))
+    return build_server(backend, config, PreviewFolder(tmp_path / "previews"))
 
 
 def data(result):
@@ -49,11 +41,10 @@ def data(result):
 
 
 @pytest.mark.anyio
-async def test_preview_and_export_carry_the_warning(server, image, tmp_path, monkeypatch):
+async def test_preview_and_export_carry_the_warning(server, backend, image, tmp_path):
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
-        monkeypatch.setenv("FAKE_ARTCLI_WARNING", WARNING)
-        monkeypatch.setenv("FAKE_REAL_JPEG", "1")  # the sheet composes real thumbnails
+        backend.warnings = [WARNING]
 
         preview = data(await client.call_tool("render_preview", {"path": str(image)}))
         batch = data(await client.call_tool("render_preview", {"paths": [str(image)]}))

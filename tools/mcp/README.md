@@ -3,15 +3,14 @@
 MCP servers that let AI agents (Claude Code, Claude Desktop) work with ART.
 Design: [`docs/specs/mcp-servers.md`](../../docs/specs/mcp-servers.md).
 
-- **`art-mcp-render`**: opens images and renders previews headlessly through
-  `art-cli`, and reads metadata with ART's exiftool. Changes stay in an in-memory working profile; renders never write
-  sidecars.
-- **`art-mcp-live`**: talks to a running ART editor through its control
-  channel. Start ART with `--live-control` (it then writes
-  `live-control.json` with a port and a per-run token to its config folder,
-  and removes it on exit). Tools so far: `status()` (ART's version and the
-  images open in the editor, with sizes), `sample_spots` and `image_stats` (as on the Render server, from the open editor: `sample_spots` samples the profile it holds, unsaved edits included; `image_stats` analyses its preview saved as PNG); without a control-enabled ART it
-  fails with `art_not_running`.
+- **`art-mcp-render`**: opens images and renders previews headlessly in-process
+  through official `libART` (`ServerCore` / `EditSession`), reusing RAW decodes
+  and pipeline caches across calls. Changes stay in an in-memory working profile;
+  renders never write sidecars.
+- **`art-mcp-live`**: talks to a running ART editor through official `ART --cmd`
+  (`libART` GUI D-Bus backend on POSIX, `ART --cmd` on Windows). No special
+  startup flag or discovery file is needed; without a running ART it fails with
+  `art_not_running`.
 
 Requires Python 3.11+, [uv](https://docs.astral.sh/uv/) and an ART install
 (found via `--art-dir`, `ART_DIR`, `PATH`, then the usual install location:

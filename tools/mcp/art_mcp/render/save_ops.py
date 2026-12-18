@@ -16,7 +16,6 @@ from pydantic import BaseModel
 
 from art_mcp import artdir, keyfile, sidecar
 from art_mcp.concurrency import image_key
-from art_mcp.live.channel import ArtNotRunning, ChannelError, ChannelTimeout, ControlChannel
 from art_mcp.profile import UnknownKey, WorkingChanges, check_exclusions, drop_excluded, partial_vs_default
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.session import RenderSession
@@ -63,21 +62,29 @@ GUARD_TIMEOUT = 5.0
 """How long save_sidecar waits for a running ART to say what it has open."""
 
 
-def open_in_art(image: Path, config_dir: Path) -> bool:
-    """Whether a control-enabled ART reports ``image`` open in its editor.
+def _query_gui_open_files() -> list[str]:
+    """Ask a running ART GUI which files it has open via official ``ART --cmd get-files``.
+    Returns ``[]`` when no GUI is running or the live backend is unavailable."""
+    try:
+        from art_mcp.live.backend import GuiCmdBackend  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+    try:
+        files = GuiCmdBackend(timeout=GUARD_TIMEOUT).run("get-files")
+    except Exception:
+        return []
+    return [f for f in files if isinstance(f, str)] if isinstance(files, list) else []
+
+
+def open_in_art(image: Path, session: RenderSession) -> bool:
+    """Whether a running ART GUI reports ``image`` open in its editor.
     False when none runs or it doesn't answer: then it can't be told."""
     try:
-        status = ControlChannel(config_dir, timeout=GUARD_TIMEOUT).request("status")
-    except (ArtNotRunning, ChannelTimeout, ChannelError):
-        return False
-    images = status.get("images") if isinstance(status, dict) else None
-    if not isinstance(images, list):
+        files = session.open_editor_files() if session.open_editor_files is not None else _query_gui_open_files()
+    except Exception:
         return False
     key = image_key(image)
-    return any(
-        isinstance(i, dict) and isinstance(i.get("path"), str) and image_key(Path(i["path"]).resolve()) == key
-        for i in images
-    )
+    return any(isinstance(p, str) and image_key(Path(p).resolve()) == key for p in files)
 
 
 @dataclass
@@ -103,7 +110,7 @@ def check_not_in_editor(session: RenderSession, path: str) -> None:
     isn't open here. Talks to ART, so it may take a few seconds."""
     with session.image(path) as wp:
         image = wp.image
-    if open_in_art(image, session.config_dir):
+    if open_in_art(image, session):
         raise render_error(
             "open_in_editor",
             f"{image} is open in ART's editor, which doesn't reload sidecars and "

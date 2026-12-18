@@ -2,20 +2,17 @@
 images that are already open, keeping what the frame has set that the file
 doesn't."""
 
-import json
-import sys
 from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 
 from art_mcp import keyfile
 from art_mcp.preview import PreviewFolder
 from art_mcp.profile import RawEdit, WorkingChanges
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 PRESET = "[Exposure]\nCompensation=1.5\n\n[Film Negative]\nEnabled=true\nNamiColorMasterShift=0.3\n"
@@ -79,18 +76,15 @@ def preset(tmp_path):
 
 
 @pytest.fixture
-def args_log(tmp_path, monkeypatch):
-    log = tmp_path / "args.jsonl"
-    monkeypatch.setenv("FAKE_ARGS_LOG", str(log))
-    return log
+def backend():
+    return FakeArtBackend()
 
 
 @pytest.fixture
-def server(tmp_path):
-    cli = ArtCli((sys.executable, str(FAKE)))
+def server(tmp_path, backend):
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(cli, config, PreviewFolder(tmp_path / "previews"))
+    return build_server(backend, config, PreviewFolder(tmp_path / "previews"))
 
 
 def text_of(result):
@@ -174,21 +168,21 @@ async def test_the_preset_wins_over_what_the_frame_set_and_the_rest_stays(server
 
 
 async def test_art_cli_loads_one_merged_profile_and_no_default_profile_goes_under(
-    server, images, preset, args_log
+    server, backend, images, preset
 ):
     async with Client(server) as client:
         await open_all(client, images[:1])
-        args_log.write_text("")  # only the layering run
+        backend.reset_calls()  # only the layering run
         await apply(client, images[:1], preset)
 
-    (args,) = (json.loads(line) for line in args_log.read_text().splitlines())
-    assert "-d" not in args
-    layers = [args[i + 1] for i, a in enumerate(args) if a == "-p"]
+    apply_calls = backend.calls_for("apply")
+    assert len(apply_calls) == 1
+    assert apply_calls[0] != (":default",)
     # The preset's keys written over the working profile, not the preset as a
     # layer of its own: ART's loader resets keys a group doesn't list.
-    assert len(layers) == 1 and layers[0] != str(preset.resolve())
-    assert not Path(layers[0]).exists()  # gone once the call is over
-    assert args[-2] == "-c" and Path(args[-1]).resolve() == images[0].resolve()  # -c comes last: files only after
+    assert apply_calls[0][0] != str(preset.resolve())
+    assert not Path(apply_calls[0][0]).exists()  # gone once the call is over
+    assert backend.calls_for("open") == [(str(images[0].resolve()),)]
 
 
 async def test_several_frames_in_one_call_each_keep_their_own_state(server, images, preset):

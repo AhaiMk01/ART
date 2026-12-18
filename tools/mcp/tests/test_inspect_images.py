@@ -5,20 +5,18 @@ import sys
 from pathlib import Path
 
 import pytest
-from fake_live_art import FakeArt, answer, fail
+from fake_backend import FakeArtBackend
+from fake_live_art import FakeEditor, FakeGuiBackend, fail
 from mcp.client.client import Client
 
-from art_mcp.live.channel import ControlChannel
+from art_mcp.backend import BackendCommandError
 from art_mcp.live.server import build_server as build_live_server
 from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server as build_render_server
 
 pytestmark = pytest.mark.anyio
 
-FAKE_ARTCLI = Path(__file__).with_name("fake_artcli.py")
-FAKE_ARTCLI_CTL = Path(__file__).with_name("fake_artcli_ctl.py")
 FAKE_EXIFTOOL = Path(__file__).with_name("fake_exiftool.py")
 EXIFTOOL = Exiftool((sys.executable, str(FAKE_EXIFTOOL)))
 
@@ -62,11 +60,11 @@ def paths(frames):
 # -- Render ------------------------------------------------------------------
 
 
-def render_server(tmp_path, *, exiftool=EXIFTOOL, art_cli=FAKE_ARTCLI):
+def render_server(tmp_path, *, exiftool=EXIFTOOL, backend=None):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
     return build_render_server(
-        ArtCli((sys.executable, str(art_cli))), config, PreviewFolder(tmp_path / "previews"), exiftool=exiftool
+        backend or FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"), exiftool=exiftool
     )
 
 
@@ -138,17 +136,17 @@ async def test_render_a_path_given_twice_is_answered_twice(tmp_path, roll, exift
     assert len(exiftool_runs()[before]) == 1
 
 
-async def test_render_frame_size_is_null_unless_asked(tmp_path, roll, monkeypatch):
-    log = tmp_path / "art-cli.jsonl"
-    async with Client(render_server(tmp_path)) as client:
+async def test_render_frame_size_is_null_unless_asked(tmp_path, roll):
+    backend = FakeArtBackend()
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, roll)
-        monkeypatch.setenv("FAKE_ARGS_LOG", str(log))
+        backend.reset_calls()
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
 
     for item in result.structured_content["items"]:
         assert item["metadata"]["frame_width"] is None and item["metadata"]["frame_height"] is None
         assert (item["metadata"]["width"], item["metadata"]["height"]) == (6048, 4024)
-    assert not log.exists()  # no art-cli run
+    assert backend.calls == []  # no backend call
 
 
 async def test_render_frame_true_measures_each_frame_with_art_cli(tmp_path, roll):
@@ -169,24 +167,25 @@ async def test_render_frame_true_measures_each_frame_with_art_cli(tmp_path, roll
     assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
 
 
-async def test_render_frame_true_runs_art_cli_only_for_frames_that_have_metadata(tmp_path, roll, monkeypatch):
-    log = tmp_path / "art-cli.jsonl"
+async def test_render_frame_true_runs_art_cli_only_for_frames_that_have_metadata(tmp_path, roll):
+    backend = FakeArtBackend()
     roll[1].with_name(roll[1].name + ".exif.json").unlink()
-    async with Client(render_server(tmp_path)) as client:
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, roll)
-        monkeypatch.setenv("FAKE_ARGS_LOG", str(log))
+        backend.reset_calls()
         result = await client.call_tool("inspect_images", {"paths": paths(roll), "frame": True})
 
     items = result.structured_content["items"]
     assert items[1]["metadata"] is None and items[0]["metadata"]["frame_width"] == 6000
-    probed = {a for line in log.read_text().splitlines() for a in json.loads(line) if a.endswith(".ARW")}
+    probed = {args[0] for args in backend.calls_for("open")}
     assert probed == {str(roll[0]), str(roll[2])}
 
 
-async def test_render_frame_stays_null_when_art_cli_cannot_measure_it(tmp_path, roll, monkeypatch):
-    async with Client(render_server(tmp_path, art_cli=FAKE_ARTCLI_CTL)) as client:
+async def test_render_frame_stays_null_when_art_cli_cannot_measure_it(tmp_path, roll):
+    backend = FakeArtBackend()
+    async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, roll)
-        monkeypatch.setenv("FAKE_ARTCLI_EXIT", "1")
+        backend.fail_verbs["get-info"] = BackendCommandError("get-info", "boom")
         result = await client.call_tool("inspect_images", {"paths": paths(roll), "frame": True})
 
     assert not result.is_error, result.content
@@ -220,8 +219,21 @@ async def test_render_a_bad_tag_name_fails_the_call_even_when_no_frame_is_open(t
     assert result.is_error and "invalid_tag" in result.content[0].text
 
 
-async def test_render_without_exiftool_the_call_is_metadata_unavailable(tmp_path, roll):
+async def test_render_without_exiftool_uses_libart_get_metadata(tmp_path, roll):
     async with Client(render_server(tmp_path, exiftool=None)) as client:
+        await open_all(client, roll)
+        result = await client.call_tool("inspect_images", {"paths": paths(roll), "tags": ["Software"]})
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert [i["metadata"]["shutter_seconds"] for i in data["items"]] == list(SHUTTERS)
+    assert [i["metadata"]["tags"] for i in data["items"]] == [{"Software": "v1"}] * 3
+
+
+async def test_render_without_exiftool_or_get_metadata_is_metadata_unavailable(tmp_path, roll):
+    backend = FakeArtBackend()
+    backend.metadata_unsupported = True
+    async with Client(render_server(tmp_path, exiftool=None, backend=backend)) as client:
         await open_all(client, roll)
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
 
@@ -232,20 +244,19 @@ async def test_render_without_exiftool_the_call_is_metadata_unavailable(tmp_path
 
 
 @pytest.fixture
-def art(tmp_path):
-    fake = FakeArt(tmp_path / "config")
-    yield fake
-    fake.close()
+def art():
+    return FakeGuiBackend()
 
 
 def open_in_art(art, frames, sizes=(6016, 4016)):
-    art.ops["status"] = answer({"version": "t", "images": [
-        {"path": str(f), "active": i == 0, "width": sizes[0], "height": sizes[1]} for i, f in enumerate(frames)
-    ]})  # fmt: skip
+    editor = FakeEditor(art)
+    for f in frames:
+        editor.add(str(f), "[Exposure]\nCompensation=0\n", width=sizes[0], height=sizes[1])
+    return editor
 
 
 def live_server(art, *, exiftool=EXIFTOOL):
-    return build_live_server(ControlChannel(art.config_dir), exiftool=exiftool)
+    return build_live_server(art, exiftool=exiftool)
 
 
 async def test_live_reads_every_open_frame_with_one_exiftool_run(art, roll, exiftool_runs):
@@ -264,10 +275,9 @@ async def test_live_reads_every_open_frame_with_one_exiftool_run(art, roll, exif
 
 
 async def test_live_frame_size_comes_from_the_editors_status(art, roll):
-    art.ops["status"] = answer({"version": "t", "images": [
-        {"path": str(roll[0]), "active": True, "width": 6016, "height": 4016},
-        {"path": str(roll[1]), "active": False, "width": None, "height": None},
-    ]})  # fmt: skip
+    editor = FakeEditor(art)
+    editor.add(str(roll[0]), "[Exposure]\nCompensation=0\n", width=6016, height=4016)
+    editor.add(str(roll[1]), "[Exposure]\nCompensation=0\n", width=None, height=None)
 
     async with Client(live_server(art)) as client:
         result = await client.call_tool("inspect_images", {"paths": paths(roll[:2])})
@@ -275,7 +285,7 @@ async def test_live_frame_size_comes_from_the_editors_status(art, roll):
     first, second = (i["metadata"] for i in result.structured_content["items"])
     assert (first["frame_width"], first["frame_height"]) == (6016, 4016)
     assert (first["width"], first["height"]) == (6048, 4024)
-    assert second["frame_width"] is None and second["frame_height"] is None  # until the editor has the size
+    assert second["frame_width"] is None and second["frame_height"] is None  # inactive or unknown size
 
 
 async def test_live_a_frame_that_is_not_open_is_its_own_error(art, roll, exiftool_runs):
@@ -323,15 +333,15 @@ async def test_live_without_exiftool_the_call_is_metadata_unavailable(art, roll)
     assert result.is_error and "metadata_unavailable" in result.content[0].text
 
 
-async def test_live_without_art_the_call_is_art_not_running(tmp_path, roll):
-    async with Client(build_live_server(ControlChannel(tmp_path), exiftool=EXIFTOOL)) as client:
+async def test_live_without_art_the_call_is_art_not_running(roll):
+    async with Client(build_live_server(FakeGuiBackend(running=False), exiftool=EXIFTOOL)) as client:
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})
 
     assert result.is_error and "art_not_running" in result.content[0].text
 
 
 async def test_live_a_bad_status_reply_is_bad_reply(art, roll):
-    art.ops["status"] = fail("boom", "no")
+    art.verbs["get-files"] = fail("boom", "no")
 
     async with Client(live_server(art)) as client:
         result = await client.call_tool("inspect_images", {"paths": paths(roll)})

@@ -59,9 +59,9 @@ def register(server: MCPServer, session: RenderSession) -> None:
         `conflict` error lists the changed keys and the agent should ask the
         user, then call again with `on_conflict`.
 
-        Refuses with `open_in_editor` while a running ART (started with
-        --live-control) has the image open: ART would overwrite the sidecar
-        with its own profile. Use the Live server to edit and save it then."""
+        Refuses with `open_in_editor` while a running ART has the image open:
+        ART would overwrite the sidecar with its own profile. Use the Live
+        server to edit and save it then."""
         with as_tool_errors():
             await anyio.to_thread.run_sync(ops.check_not_in_editor, session, path)
             # Decide under the image lock, ask the user without it (the answer

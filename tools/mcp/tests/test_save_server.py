@@ -1,20 +1,16 @@
 """save_sidecar and save_partial_profile through an in-process client."""
 
-import json
-import sys
-from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 from mcp_types import ElicitResult
 
 from art_mcp import keyfile
 from art_mcp import sidecar as sidecar_files
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 SIDECAR = "[Exposure]\nEnabled=true\nCompensation=1\nBlack=0\n"
@@ -48,9 +44,13 @@ def config(tmp_path):
 
 
 @pytest.fixture
-def server(tmp_path, config):
-    cli = ArtCli((sys.executable, str(FAKE)))
-    return build_server(cli, config, PreviewFolder(tmp_path / "previews"))
+def backend():
+    return FakeArtBackend()
+
+
+@pytest.fixture
+def server(tmp_path, config, backend):
+    return build_server(backend, config, PreviewFolder(tmp_path / "previews"), open_editor_files=lambda: [])
 
 
 def edit(group, key, value):
@@ -606,13 +606,10 @@ async def test_partial_profile_with_another_baseline_is_out_of_range(
 
 
 async def test_the_default_profile_a_preset_was_opened_over_is_kept_for_vs_default(
-    server, image, preset, tmp_path, monkeypatch
+    server, backend, image, preset, tmp_path
 ):
-    log = tmp_path / "args.log"
-    monkeypatch.setenv("FAKE_ARGS_LOG", str(log))
-
     def default_runs():
-        return sum("-d" in json.loads(line) for line in log.read_text().splitlines())
+        return sum(args == (":default",) for args in backend.calls_for("apply"))
 
     async with Client(server) as client:
         await open_from_preset_and_edit(client, image, preset, edit("Exposure", "Compensation", "2"))

@@ -4,21 +4,20 @@ into the resize box, in one flat colour)."""
 
 import base64
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 from PIL import Image
 from test_marks import square
 
+from art_mcp.frame import Rect
 from art_mcp.marks import Mark
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli, Rect
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 FRAME = Rect(0, 0, 6000, 4000)
@@ -30,11 +29,6 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.fixture(autouse=True)
-def real_jpegs(monkeypatch):
-    monkeypatch.setenv("FAKE_REAL_JPEG", "1")
-
-
 @pytest.fixture
 def image(tmp_path):
     img = tmp_path / "photos" / "IMG_1.ARW"
@@ -44,26 +38,24 @@ def image(tmp_path):
 
 
 @pytest.fixture
-def log(tmp_path, monkeypatch):
-    path = tmp_path / "args.log"
-    monkeypatch.setenv("FAKE_ARGS_LOG", str(path))
-    return path
+def backend():
+    return FakeArtBackend()
 
 
-def make_server(tmp_path, **options):
+def make_server(tmp_path, backend=None, **options):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
-    return build_server(ArtCli((sys.executable, str(FAKE))), config, PreviewFolder(tmp_path / "previews"), **options)
+    return build_server(backend or FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"), **options)
 
 
 @pytest.fixture
-def server(tmp_path, log):
-    return make_server(tmp_path)
+def server(tmp_path, backend):
+    return make_server(tmp_path, backend)
 
 
-def renders(log):
-    """The preview renders (a JPEG with -j85) art-cli was asked for so far."""
-    return [a for a in map(json.loads, log.read_text().splitlines()) if "-j85" in a]
+def renders(backend):
+    """The preview renders the backend was asked for so far."""
+    return backend.calls_for("preview")
 
 
 async def prepare(client, image, *, crop=None):
@@ -214,13 +206,13 @@ async def test_a_preview_without_marks_is_what_it_was(server, image):
         ([{"x": -1, "y": 10}], "outside"),
     ],
 )
-async def test_marks_out_of_range_are_refused_before_anything_is_rendered(server, image, log, marks, word):
+async def test_marks_out_of_range_are_refused_before_anything_is_rendered(server, backend, image, marks, word):
     async with Client(server) as client:
         await prepare(client, image)
         result = await client.call_tool("render_preview", {"path": str(image), "marks": marks})
 
     assert result.is_error and "out_of_range:" in result.content[0].text and word in result.content[0].text
-    assert renders(log) == []
+    assert renders(backend) == []
 
 
 async def test_extra_fields_of_a_mark_are_ignored(server, image):
@@ -259,9 +251,15 @@ async def test_the_marked_preview_is_the_one_file_in_the_preview_folder(server, 
 
 
 async def test_a_rendering_that_cannot_be_read_back_is_render_failed_and_leaves_nothing(
-    server, image, tmp_path, monkeypatch
+    server, backend, image, tmp_path
 ):
-    monkeypatch.delenv("FAKE_REAL_JPEG")  # the fake's JPEG is then a few bytes, not an image
+    def corrupt_preview(verb, args, handle):
+        if verb == "preview":
+            Path(args[0]).write_bytes(b"not a jpeg")
+            return {"file": args[0], "width": 1, "height": 1}
+        return None
+
+    backend.on_call = corrupt_preview
     async with Client(server) as client:
         await prepare(client, image)
         result = await client.call_tool("render_preview", {"path": str(image), "marks": [{"x": 1, "y": 1}]})
@@ -341,7 +339,7 @@ async def zoomed(client, image, marks, **args):
     return result
 
 
-async def test_zoom_returns_one_sheet_with_a_tile_per_mark_and_one_full_size_render(server, image, log):
+async def test_zoom_returns_one_sheet_with_a_tile_per_mark_and_one_full_size_render(server, backend, image):
     marks = [{"x": 3000, "y": 2000, "size": 40}, {"x": 100, "y": 50, "size": 20, "label": "ab"}]
     async with Client(server) as client:
         await prepare(client, image)
@@ -349,7 +347,7 @@ async def test_zoom_returns_one_sheet_with_a_tile_per_mark_and_one_full_size_ren
         assert not result.is_error, result.content
         data = snap(result)
 
-    assert len(renders(log)) == 1  # one render for all tiles
+    assert len(renders(backend)) == 1  # one render for all tiles
     first, second = data.data["tiles"]
     assert first["label"] == "1" and second["label"] == "ab"
     assert first["window"] == {"x": 2840, "y": 1840, "w": 320, "h": 320}  # 8 x 40, centred

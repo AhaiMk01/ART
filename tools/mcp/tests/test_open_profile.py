@@ -1,20 +1,15 @@
 """open_image's `profile`: the working profile starts from a given .arp (full or
 partial, layered over ART's default profile) instead of the sidecar."""
 
-import sys
-from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend, peak_overlap
 from mcp.client.client import Client
-from test_artcli_run import peak_overlap
 
 from art_mcp import keyfile
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
-CTL = Path(__file__).with_name("fake_artcli_ctl.py")
 pytestmark = pytest.mark.anyio
 
 SIDECAR = "[Exposure]\nEnabled=true\nCompensation=7\nBlack=0\n"
@@ -76,10 +71,9 @@ def preset(tmp_path):
 
 @pytest.fixture
 def server(tmp_path):
-    cli = ArtCli((sys.executable, str(FAKE)))
     config = tmp_path / "config"
     config.mkdir()
-    return build_server(cli, config, PreviewFolder(tmp_path / "previews"))
+    return build_server(FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"))
 
 
 def text_of(result):
@@ -314,22 +308,19 @@ async def test_opening_several_images_reports_progress_per_image(server, roll):
     assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
 
 
-async def test_opening_several_images_runs_through_the_bounded_pool(tmp_path, roll, monkeypatch):
-    log = tmp_path / "runs"
-    log.mkdir()
+async def test_opening_several_images_runs_through_the_bounded_pool(tmp_path, roll):
     config = tmp_path / "config"
     config.mkdir()
-    pooled = build_server(
-        ArtCli((sys.executable, str(CTL)), max_processes=2), config, PreviewFolder(tmp_path / "previews")
-    )
-    monkeypatch.setenv("FAKE_ARTCLI_LOG", str(log))
-    monkeypatch.setenv("FAKE_ARTCLI_SLEEP", "0.3")
+    backend = FakeArtBackend(max_workers=2)
+    backend.verb_delays["open"] = 0.08
+    pooled = build_server(backend, config, PreviewFolder(tmp_path / "previews"))
     async with Client(pooled) as client:
         result = await open_roll(client, roll * 2)
 
     assert not result.is_error, result.content
     assert result.structured_content["failed"] == 0
-    assert peak_overlap(log) == (6, 2)  # six loads, two at a time: the cap, and in parallel
+    assert len(backend.calls_for("open")) == 6
+    assert peak_overlap(backend.intervals) == 2  # six loads, two at a time: the cap, and in parallel
 
 
 async def test_the_tool_describes_paths_and_its_two_result_shapes(server):

@@ -22,7 +22,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict
 
 from art_mcp.compactschema import compact_model_schema
-from art_mcp.render.artcli import Rect
+from art_mcp.frame import Rect
 from art_mcp.sampling import DEFAULT_SIZE, MAX_SIZE, MIN_SIZE
 
 MAX_MARKS = 64

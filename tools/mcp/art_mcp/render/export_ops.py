@@ -13,12 +13,16 @@ from pydantic import BaseModel
 from art_mcp import artdir, keyfile
 from art_mcp.concurrency import image_key
 from art_mcp.layering import overlay
-from art_mcp.render.artcli import export_args
-from art_mcp.render.defaults import resolve_default_profile
-from art_mcp.render.errors import RenderError, no_profile_written, render_error
+from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.session import RenderSession, read_preset
 
 EXPORT_SUFFIXES = {"jpeg": ".jpg", "tiff": ".tif", "png": ".png"}
+EXPORT_FORMATS = {"jpeg": "jpg", "tiff": "tif", "png": "png"}
+EXPORT_BIT_DEPTHS = {
+    "jpeg": ("8",),
+    "png": ("8", "16"),
+    "tiff": ("8", "16", "16f", "32"),
+}
 PROFILE_NAMES = ("output", "source")
 
 
@@ -77,6 +81,23 @@ def move_over(source: Path, target: Path) -> None:
         source.unlink()
 
 
+def export_verb_args(output: Path, out: OutputFormat) -> list[str]:
+    """ServerCore ``export`` arguments for ``out`` writing to ``output``."""
+    args = [str(output), "--format", EXPORT_FORMATS[out.format], "--overwrite"]
+    if out.format == "jpeg":
+        if out.quality is not None:
+            args += ["--quality", str(out.quality)]
+    elif out.format == "png":
+        if out.bit_depth is not None:
+            args += ["--bits", out.bit_depth]
+    elif out.format == "tiff":
+        if out.bit_depth == "16f":
+            args += ["--bits", "16", "--float"]
+        elif out.bit_depth is not None:
+            args += ["--bits", out.bit_depth]
+    return args
+
+
 def output_format(
     format: str,
     quality: int | None,
@@ -84,13 +105,18 @@ def output_format(
     write_profile: bool,
     profile_name: str = "output",
 ) -> OutputFormat:
-    """The export settings, checked against what art-cli takes
+    """The export settings, checked against what ART's ``export`` verb takes
     (``out_of_range`` otherwise)."""
     depth = None if bit_depth is None else str(bit_depth)  # 8 and "8" alike
-    try:
-        export_args(Path("x"), Path("y"), [], format, quality, depth, write_profile)
-    except ValueError as e:
-        raise render_error("out_of_range", str(e)) from e
+    if format not in EXPORT_BIT_DEPTHS:
+        raise render_error("out_of_range", f"format must be one of {', '.join(EXPORT_BIT_DEPTHS)}, not {format!r}")
+    if quality is not None and format != "jpeg":
+        raise render_error("out_of_range", f"quality applies to jpeg only, not {format}")
+    if quality is not None and not 1 <= quality <= 100:
+        raise render_error("out_of_range", f"quality must be 1..100, not {quality}")
+    allowed = EXPORT_BIT_DEPTHS[format]
+    if depth is not None and depth not in allowed:
+        raise render_error("out_of_range", f"bit_depth for {format} must be one of {', '.join(allowed)}, not {depth!r}")
     if profile_name not in PROFILE_NAMES:
         raise render_error(
             "out_of_range", f"profile_name must be one of {', '.join(PROFILE_NAMES)}, not {profile_name!r}"
@@ -146,21 +172,32 @@ def render_to(
     ``dest`` (and its `.arp` to ``profile_dest``). The profile is
     ``profile_text`` (complete), or ``layers`` laid over ART's default profile
     (``layering.overlay``: keys a layer doesn't name keep the default's
-    values; one more art-cli run to resolve the default). Returns art-cli's
-    warnings."""
+    values). Returns any backend warnings."""
     previews = session.previews
     profile = previews.new_file("profile", ".arp")
     temp = previews.new_file("export", EXPORT_SUFFIXES.get(out.format, ".out"))
     temp_arp = Path(str(temp) + ".arp")
     try:
-        if profile_text is None:
-            default = resolve_default_profile(session.cli, previews, image)
-            profile_text = keyfile.dumps(overlay(default, *(read_preset(layer) for layer in layers or [])))
-        profile.write_text(profile_text, encoding="utf-8")
-        args = export_args(image, temp, [profile], out.format, out.quality, out.bit_depth, out.write_profile)
-        warnings = session.run(args, temp, timeout=session.cli.export_timeout)
-        if out.write_profile and not temp_arp.is_file():
-            raise no_profile_written()
+        with session.backend.session(image) as eng:
+            session.run_on(eng, "open", str(image))
+            if profile_text is None:
+                session.run_on(eng, "apply", ":default")
+                default = session.parse_params(session.run_on(eng, "get-params"))
+                profile_text = keyfile.dumps(overlay(default, *(read_preset(layer) for layer in layers or [])))
+            profile.write_text(profile_text, encoding="utf-8")
+            session.run_on(eng, "apply", str(profile))
+            reply = session.run_on(eng, "export", *export_verb_args(temp, out))
+            if not temp.is_file():
+                raise render_error("render_failed", f"ART wrote no output to {temp}")
+            if out.write_profile:
+                params_reply = session.run_on(eng, "get-params")
+                written_text = params_reply.get("params")
+                temp_arp.write_text(
+                    written_text if isinstance(written_text, str) else profile_text,
+                    encoding="utf-8",
+                )
+        raw_warnings = reply.get("warnings")
+        warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
         replaced = dest.exists()
         move_over(temp, dest)
         if profile_dest is not None:
@@ -327,7 +364,7 @@ def export_batch(
         )
 
     done = 0
-    with ThreadPoolExecutor(max_workers=max(1, session.cli.max_processes)) as pool:
+    with ThreadPoolExecutor(max_workers=session.max_workers) as pool:
         futures = {pool.submit(run, job): job for job in jobs}
         for future in as_completed(futures):
             job = futures[future]

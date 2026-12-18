@@ -3,28 +3,21 @@ sheet image comes back in the result too, for clients that cannot open the file.
 
 import base64
 import json
-import sys
 from pathlib import Path
 
 import pytest
+from fake_backend import FakeArtBackend
 from mcp.client.client import Client
 
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
-FAKE = Path(__file__).with_name("fake_artcli.py")
 pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
-
-
-@pytest.fixture(autouse=True)
-def real_jpegs(monkeypatch):
-    monkeypatch.setenv("FAKE_REAL_JPEG", "1")
 
 
 @pytest.fixture
@@ -49,7 +42,7 @@ def server_with(tmp_path, inline):
     config = tmp_path / "config"
     config.mkdir(exist_ok=True)
     return build_server(
-        ArtCli((sys.executable, str(FAKE))), config, PreviewFolder(tmp_path / "previews"), inline_previews=inline
+        FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"), inline_previews=inline
     )
 
 

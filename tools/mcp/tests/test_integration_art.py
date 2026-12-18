@@ -10,20 +10,20 @@ from mcp.client.client import Client
 from PIL import Image
 
 from art_mcp import artdir
+from art_mcp.backend import LibArtBackend
 from art_mcp.metadata import Exiftool
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import ArtCli
 from art_mcp.render.server import build_server
 
 PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ART"
 ART_DIR = artdir.find_art_dir(None, os.environ, PROGRAM_FILES)
-CLI = artdir.find_cli(ART_DIR) if ART_DIR else None
+LIBART = artdir.find_libart(ART_DIR) if ART_DIR else None
 RAW = os.environ.get("ART_MCP_TEST_RAW")
 EXIFTOOL = os.environ.get("ART_MCP_EXIFTOOL") or (artdir.find_exiftool(ART_DIR) if ART_DIR else None)
 
 pytestmark = [
     pytest.mark.anyio,
-    pytest.mark.skipif(CLI is None, reason="ART not installed"),
+    pytest.mark.skipif(LIBART is None, reason="libART not installed"),
     pytest.mark.skipif(not RAW or not Path(RAW).is_file(), reason="ART_MCP_TEST_RAW not set"),
 ]
 
@@ -37,7 +37,7 @@ async def test_real_raw_opens_and_previews_at_1024(tmp_path):
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     server = build_server(
-        ArtCli((str(CLI),), timeout=120),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
@@ -72,7 +72,7 @@ async def test_working_profile_from_sidecar_is_what_renders(tmp_path):
         sidecar = artdir.sidecar_path(copy, artdir.user_config_dir(os.environ))
         sidecar.write_text(f"[Exposure]\nEnabled=true\nCompensation={ev}\n")
     server = build_server(
-        ArtCli((str(CLI),), timeout=120),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
@@ -91,7 +91,7 @@ async def test_raw_edit_and_reset_change_the_real_render(tmp_path):
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     server = build_server(
-        ArtCli((str(CLI),), timeout=120),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
@@ -123,7 +123,7 @@ async def test_real_export_in_all_formats_is_full_size_and_leaves_no_arp(tmp_pat
     out = tmp_path / "out"
     out.mkdir()
     server = build_server(
-        ArtCli((str(CLI),), timeout=300),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
@@ -160,7 +160,7 @@ async def test_adjustments_change_the_real_render_and_read_back_typed(tmp_path):
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     server = build_server(
-        ArtCli((str(CLI),), timeout=120),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
@@ -197,7 +197,7 @@ async def test_real_region_preview_is_1_to_1_and_capped_at_max_size(tmp_path):
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     server = build_server(
-        ArtCli((str(CLI),), timeout=120),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
@@ -234,7 +234,7 @@ async def test_all_curated_tools_round_trip_through_real_art(tmp_path):
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     server = build_server(
-        ArtCli((str(CLI),), timeout=120),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
@@ -282,7 +282,7 @@ async def test_a_mask_shape_is_placed_in_percent_of_half_the_width(tmp_path):
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     server = build_server(
-        ArtCli((str(CLI),), timeout=120),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
     )
@@ -321,7 +321,7 @@ async def test_a_crop_of_the_reported_frame_size_covers_the_whole_frame(tmp_path
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     server = build_server(
-        ArtCli((str(CLI),), timeout=120),
+        LibArtBackend.from_art_dir(ART_DIR),
         artdir.user_config_dir(os.environ),
         PreviewFolder(tmp_path / "previews"),
         exiftool=Exiftool((str(EXIFTOOL),), timeout=60),

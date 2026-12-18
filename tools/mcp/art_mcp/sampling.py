@@ -17,7 +17,7 @@ from typing import Annotated, Any, Protocol
 from mcp.types import CallToolResult, ImageContent, TextContent
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, ValidationError, model_serializer
 
-from art_mcp.render.artcli import Rect, region_rect
+from art_mcp.frame import Rect, region_rect
 
 SPACES = ("working", "input")
 STAGES = ("source", "converted")
