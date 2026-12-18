@@ -1,5 +1,5 @@
 """The opt-in call log (ART_MCP_CALL_LOG): one JSON line per tool call, written
-by one hook for every tool of both servers."""
+by one hook for every tool of the server."""
 
 import json
 import re
@@ -12,12 +12,10 @@ from types import SimpleNamespace
 import anyio
 import pytest
 from fake_backend import FakeArtBackend
-from fake_live_art import FakeGuiBackend, answer
 from mcp.client.client import Client
 from mcp.server.mcpserver import MCPServer
 
 from art_mcp.calllog import ENV_VAR, CallLog, error_code, shrink_args
-from art_mcp.live.server import build_server as build_live
 from art_mcp.preview import PreviewFolder
 from art_mcp.render.server import build_server as build_render
 
@@ -202,29 +200,6 @@ async def test_long_arguments_are_cut_down(server, log_file):
         "raw_edits": [["group", "key", "value"], ["group", "key", "value"], "...+10"],
         "adjustments": ["exposure"],
     }
-
-
-# --- the live server -----------------------------------------------------------------------------
-
-
-async def test_the_live_server_logs_under_its_own_name(tmp_path, log_file):
-    art = FakeGuiBackend()
-    art.verbs["get-version"] = answer({"version": "1.26.test"})
-    art.verbs["get-files"] = answer([])
-    async with Client(build_live(art)) as client:
-        status = await client.call_tool("status", {})
-
-    (line,) = read_log(log_file)
-    assert (line["server"], line["tool"], line["ok"], line["error"]) == ("art-live", "status", True, None)
-    assert line["result_chars"] == len(compact(status.structured_content))
-
-
-async def test_the_live_server_records_a_tool_error_code(tmp_path, log_file):
-    async with Client(build_live(FakeGuiBackend(running=False))) as client:
-        await client.call_tool("status", {})
-
-    (line,) = read_log(log_file)
-    assert (line["server"], line["ok"], line["error"]) == ("art-live", False, "art_not_running")
 
 
 # --- off, and failing safely ---------------------------------------------------------------------

@@ -64,7 +64,7 @@ GUARD_TIMEOUT = 5.0
 
 def _query_gui_open_files() -> list[str]:
     """Ask a running ART GUI which files it has open via official ``ART --cmd get-files``.
-    Returns ``[]`` when no GUI is running or the live backend is unavailable."""
+    Returns ``[]`` when no GUI is running or the GUI backend is unavailable."""
     from art_mcp.backend import GuiCmdBackend
 
     try:
@@ -112,8 +112,8 @@ def check_not_in_editor(session: RenderSession, path: str) -> None:
         raise render_error(
             "open_in_editor",
             f"{image} is open in ART's editor, which doesn't reload sidecars and "
-            "would overwrite this one when it saves; edit and save it with the "
-            "Live server (art-live: edit_profile, save_sidecar), or close it in "
+            "would overwrite this one when it saves; edit it with the "
+            "Live server (official tools/mcp/art_mcp_server.py), or close it in "
             "ART first",
         )
 

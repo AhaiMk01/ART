@@ -1,4 +1,4 @@
-"""The size of the tool input schemas clients load, on both servers.
+"""The size of the tool input schemas clients load on the Render server.
 
 `edit_profile`'s typed `adjustments` once cost 30,000 characters of every
 session's tool listing; the emitted JSON schema is compacted (no `title`s,
@@ -11,11 +11,9 @@ import json
 
 import pytest
 from fake_backend import FakeArtBackend
-from fake_live_art import FakeGuiBackend
 from mcp.client.client import Client
 
 from art_mcp.compactschema import compact_tool_schema
-from art_mcp.live.server import build_server as build_live
 from art_mcp.preview import PreviewFolder
 from art_mcp.render.server import build_server as build_render
 
@@ -27,15 +25,17 @@ was compacted. The ~40 typed film_negative fields (density, NamiColor,
 preserve_range) pushed it past 23,000; their descriptions were trimmed, with the
 detail moved to the film-negative skill, to fit back under the bound. Shrink the
 schema rather than raise the bound."""
-TOTAL_CEILING = {"render": 25_000, "live": 22_000}
-"""All of a server's input schemas together, as a client is told them (26,300 and 22,200
-before the titles and null defaults were dropped from every tool's schema; the typed
-film_negative fields were trimmed to fit again). Raise it deliberately for an option worth
-its characters; the bound is there to stop silent growth."""
-OUTPUT_CEILING = {"render": 20_500, "live": 15_000}
-"""All of a server's output schemas together: a client loads these as often as the input schemas
-(about 19,600 and 14,500, from 25,100 and 18,700; render raised to 20,500 for the `warnings`
-of exports and batch previews, which pass on art-cli's warnings, ~20,150)."""
+TOTAL_CEILING = 25_000
+"""All of the Render server's input schemas together, as a client is told them
+(26,300 before the titles and null defaults were dropped from every tool's
+schema; the typed film_negative fields were trimmed to fit again). Raise it
+deliberately for an option worth its characters; the bound is there to stop
+silent growth."""
+OUTPUT_CEILING = 20_500
+"""All of the Render server's output schemas together: a client loads these as
+often as the input schemas (about 19,600, from 25,100; raised to 20,500 for the
+`warnings` of exports and batch previews, which pass on art-cli's warnings,
+~20,150)."""
 
 
 @pytest.fixture
@@ -48,13 +48,10 @@ def compact_size(node) -> int:
 
 
 @pytest.fixture
-def servers(tmp_path):
+def server(tmp_path):
     config = tmp_path / "config"
     config.mkdir()
-    yield {
-        "render": build_render(FakeArtBackend(), config, PreviewFolder(tmp_path / "previews")),
-        "live": build_live(FakeGuiBackend()),
-    }
+    yield build_render(FakeArtBackend(), config, PreviewFolder(tmp_path / "previews"))
 
 
 async def tools_of(server):
@@ -62,14 +59,9 @@ async def tools_of(server):
         return {t.name: t for t in (await client.list_tools()).tools}
 
 
-@pytest.fixture(params=["render", "live"])
-def server_name(request):
-    return request.param
-
-
 @pytest.fixture
-async def tools(server_name, servers):
-    return await tools_of(servers[server_name])
+async def tools(server):
+    return await tools_of(server)
 
 
 def resolve(schema, node):
@@ -91,10 +83,10 @@ async def test_edit_profile_input_schema_stays_small(tools):
     assert size <= EDIT_PROFILE_CEILING, f"{size} characters"
 
 
-async def test_the_input_schemas_of_a_server_together_stay_small(tools, server_name):
+async def test_the_input_schemas_of_a_server_together_stay_small(tools):
     total = sum(compact_size(t.input_schema) for t in tools.values())
 
-    assert total <= TOTAL_CEILING[server_name], f"{total} characters"
+    assert total <= TOTAL_CEILING, f"{total} characters"
 
 
 async def test_the_adjustments_schema_has_no_pydantic_or_ART_bookkeeping_noise(tools):
@@ -184,10 +176,10 @@ async def test_the_compact_schema_is_a_valid_schema_that_agrees_with_the_server_
         assert list(validator.iter_errors({"path": "a.ARW", "adjustments": adjustments})), adjustments
 
 
-async def test_edit_profile_names_the_fields_of_its_result_including_created(tools, server_name):
+async def test_edit_profile_names_the_fields_of_its_result_including_created(tools):
     edit_profile = tools["edit_profile"]
     # The result is one image's change set or, with `paths`, a list of one entry per image.
-    single = edit_profile.output_schema["$defs"]["LiveEditResult" if server_name == "live" else "EditResult"]
+    single = edit_profile.output_schema["$defs"]["EditResult"]
 
     for field in ("changed", "implied", "created", "drawn", "warnings"):
         assert f"`{field}`" in edit_profile.description
@@ -195,8 +187,8 @@ async def test_edit_profile_names_the_fields_of_its_result_including_created(too
     assert "counted, not listed" in edit_profile.description
 
 
-async def test_describe_adjustments_keeps_the_full_documentation(servers):
-    async with Client(servers["render"]) as client:
+async def test_describe_adjustments_keeps_the_full_documentation(server):
+    async with Client(server) as client:
         described = (await client.call_tool("describe_adjustments", {})).structured_content
 
     compensation = described["tools"]["exposure"]["fields"]["compensation"]
@@ -279,16 +271,14 @@ def test_compact_tool_schema_drops_titles_and_null_defaults_only():
     assert compact_tool_schema(compact) == compact  # and compacting again changes nothing
 
 
-async def test_the_schemas_a_client_loads_are_smaller_than_ever(tools, server_name):
+async def test_the_schemas_a_client_loads_are_smaller_than_ever(tools):
     inputs = sum(compact_size(t.input_schema) for t in tools.values())
     outputs = sum(compact_size(t.output_schema) for t in tools.values() if t.output_schema)
 
-    assert inputs <= TOTAL_CEILING[server_name] and outputs <= OUTPUT_CEILING[server_name], (inputs, outputs)
+    assert inputs <= TOTAL_CEILING and outputs <= OUTPUT_CEILING, (inputs, outputs)
 
 
-async def test_a_call_with_nulls_for_unset_arguments_still_works(servers, tmp_path):
-    from mcp.client.client import Client
-
-    async with Client(servers["render"]) as client:
+async def test_a_call_with_nulls_for_unset_arguments_still_works(server):
+    async with Client(server) as client:
         result = await client.call_tool("image_stats", {"path": None, "paths": None, "region": None})
     assert result.is_error and "out_of_range" in result.content[0].text  # refused for what it is, not as bad input

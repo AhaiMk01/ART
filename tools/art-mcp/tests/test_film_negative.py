@@ -1,5 +1,5 @@
 """The typed film_negative adjustment: the profile seam (keys, read-back,
-picker rule, estimate of ART's medians) and both servers with fakes.
+picker rule, estimate of ART's medians) and the Render server with fakes.
 
 Expected numbers are worked out by hand from ART's formula
 (``src/engine/filmnegativeproc.cc``): out_c = mult_c * in_c^exp_c with
@@ -12,7 +12,6 @@ engine. Engine coverage lives in test_integration_film_negative.py.
 
 import pytest
 from fake_backend import FakeArtBackend
-from fake_live_art import FakeEditor, FakeGuiBackend
 from mcp.client.client import Client
 
 from art_mcp import keyfile
@@ -22,7 +21,6 @@ from art_mcp.filmnegative import (
     current_estimate,
     grid_spots,
 )
-from art_mcp.live.server import build_server as build_live
 from art_mcp.preview import PreviewFolder
 from art_mcp.profile import RawEdit, WorkingChanges, read_format
 from art_mcp.render.server import build_server as build_render
@@ -694,88 +692,9 @@ async def test_render_with_an_explicit_ref_output_does_not_sample(tmp_path, imag
     assert result.structured_content["implied"] == {} and sampling_calls(backend) == []
 
 
-# -- Live server (fake ART) ------------------------------------------------------------
-
-
-def sample_spots_reply(args, _timeout):
-    size = int(args[0])
-    pos = [int(v) for v in args[2:] if not v.startswith("--")]
-    spots = [
-        {"x": x, "y": y, "avg": [x, y, size], "max": [x, y, size]}
-        for x, y in zip(pos[::2], pos[1::2], strict=True)
-    ]
-    return {"width": 6000, "height": 4000, "stage": "source", "unit": "linear_65535", "spots": spots}
-
-
-@pytest.fixture
-def art():
-    return FakeGuiBackend()
-
-
-def live_editor(art, tmp_path, ref_in, ref_out):
-    editor = FakeEditor(art)
-    editor.add(str(tmp_path / "a.ARW"), BASE.format(ref_in=ref_in, ref_out=ref_out))
-    return editor, str(tmp_path / "a.ARW")
-
-
-async def live_edit(art, path, ref_input, **more):
-    async with Client(build_live(art)) as client:
-        return await client.call_tool(
-            "edit_profile",
-            {"path": path, "adjustments": {"film_negative": {"ref_input": ref_input, **more}}},
-        )
-
-
-async def test_live_estimates_the_medians_through_the_channels_sample_spots(art, tmp_path):
-    editor, path = live_editor(art, tmp_path, "0;0;0", "0;0;0")
-    art.verbs["sample-spots"] = sample_spots_reply
-
-    result = await live_edit(art, path, [3000, 4000, 64])
-
-    assert not result.is_error, result.content
-    out = result.structured_content
-    assert "estimat" in out["warnings"][0]
-    [applied] = editor.applied
-    assert triple(keyfile.loads(applied["profile"])["Film Negative"]["RefOutput"]) == pytest.approx([SERVER_L] * 3)
-    asked = art.calls_for("sample-spots")
-    assert len(asked) == 4 and {a[1] for a in asked} == {"working"}
-    assert all(a[0] == "64" and len(a[2:]) == 32 for a in asked)
-
-
-async def test_live_uses_the_editors_current_reference_without_sampling(art, tmp_path):
-    editor, path = live_editor(art, tmp_path, "100;100;100", "1000;1000;1000")
-    art.verbs["sample-spots"] = sample_spots_reply
-
-    result = await live_edit(art, path, [200, 50, 400])
-
-    assert result.structured_content["warnings"] == []
-    [applied] = editor.applied
-    assert triple(keyfile.loads(applied["profile"])["Film Negative"]["RefOutput"]) == pytest.approx([SET_L] * 3)
-    assert not art.calls_for("sample-spots")
-
-
-async def test_live_falls_back_when_the_editor_cannot_sample(art, tmp_path):
-    editor, path = live_editor(art, tmp_path, "0;0;0", "0;0;0")  # no sample-spots verb: unsupported
-
-    result = await live_edit(art, path, [3000, 4000, 64])
-
-    assert not result.is_error, result.content
-    assert "brightness may change" in result.structured_content["warnings"][0]
-    [applied] = editor.applied
-    assert keyfile.loads(applied["profile"])["Film Negative"]["RefOutput"] == "2730.625;2730.625;2730.625"
-
-
-@pytest.mark.parametrize("backend_kind", ["render", "live"])
-async def test_namicolor_consumer_edit_get_describe_and_atomic_rejection(
-    backend_kind, tmp_path, image, request
-):
-    if backend_kind == "render":
-        server, render_backend = render_server(tmp_path, image)
-        path = str(image)
-    else:
-        art = request.getfixturevalue("art")
-        editor, path = live_editor(art, tmp_path, "0;0;0", "0;0;0")
-        server = build_live(art)
+async def test_namicolor_consumer_edit_get_describe_and_atomic_rejection(tmp_path, image):
+    server, render_backend = render_server(tmp_path, image)
+    path = str(image)
     fields = {
         "method": "namicolor",
         "film_type": "reversal",
@@ -790,8 +709,7 @@ async def test_namicolor_consumer_edit_get_describe_and_atomic_rejection(
         "ref_input": [3000, 4000, 64],
     }
     async with Client(server) as client:
-        if backend_kind == "render":
-            await client.call_tool("open_image", {"path": path})
+        await client.call_tool("open_image", {"path": path})
         described = await client.call_tool("describe_adjustments", {})
         edited = await client.call_tool("edit_profile", {"path": path, "adjustments": {"film_negative": fields}})
         got = await client.call_tool("get_profile", {"path": path})
@@ -810,11 +728,7 @@ async def test_namicolor_consumer_edit_get_describe_and_atomic_rejection(
     assert edited.structured_content["implied"] == {}
     assert rejected.is_error and "denominator" in str(rejected.content)
     assert after.structured_content["adjustments"]["film_negative"] == typed
-    if backend_kind == "render":
-        assert sampling_calls(render_backend) == []
-    else:
-        assert len(editor.applied) == 1
-        assert not art.calls_for("sample-spots")
+    assert sampling_calls(render_backend) == []
 
 
 @pytest.mark.parametrize("method", ["namicolor", "2"])

@@ -1,6 +1,6 @@
-"""Unified ART backends and minimal ``ArtBackend`` / ``LiveBackend`` protocols.
+"""Unified ART backends and minimal ``ArtBackend`` protocol.
 
-All Render, Live, and AXI operations talk to ART through ``ArtBackend``:
+All Render and AXI operations talk to ART through ``ArtBackend``:
 
 - ``LibArtBackend`` wraps upstream's ``artlib.Engine(inprocess=True, ...)``,
   handles Windows DLL search directories cleanly, discovers ``libART`` and
@@ -14,7 +14,8 @@ All Render, Live, and AXI operations talk to ART through ``ArtBackend``:
   ``art-axi`` with zero subprocess overhead per command.
 - ``GuiCmdBackend`` talks to a running ART GUI via official ``ART --cmd``
   (libART's D-Bus GUI backend on POSIX, or ``ART.exe --cmd`` on Windows) and
-  never launches ART.
+  never launches ART. Used by ``render/save_ops.py``'s ``open_in_editor``
+  safety guard.
 """
 
 from __future__ import annotations
@@ -105,18 +106,6 @@ class ArtBackend(Protocol):
 
     def close(self) -> None:
         """Release any underlying engine resources."""
-        ...
-
-
-@runtime_checkable
-class LiveBackend(Protocol):
-    """Minimal GUI-command contract shared by ``GuiCmdBackend`` and Live test fakes."""
-
-    timeout: float
-
-    def run(self, *args: Any, timeout: float | None = None) -> Any:
-        """Run one ``ART --cmd`` verb and return its JSON ``result`` (or None
-        when the reply has no ``result``)."""
         ...
 
 
@@ -944,7 +933,7 @@ def connect_or_inprocess(
     return LibArtBackend.from_art_dir(art_dir, env=env, max_workers=max_workers)
 
 
-# -- Live GUI backend (ART --cmd / POSIX libART D-Bus) ----------------------
+# -- GUI command backend (ART --cmd / POSIX libART D-Bus) -------------------
 
 START_HINT = "start ART first"
 GUI_NAMES: dict[str, tuple[str, ...]] = {
@@ -1075,19 +1064,9 @@ def _try_load_artlib(library: Path | None = None) -> Any | None:
     return mod
 
 
-def _resolve_live_hook(name: str, default: Any) -> Any:
-    """Honor monkeypatches applied to ``art_mcp.live.backend.<name>``."""
-    live_mod = sys.modules.get("art_mcp.live.backend")
-    if live_mod is not None:
-        hook = getattr(live_mod, name, default)
-        if hook is not default:
-            return hook
-    return default
-
-
 class GuiCmdBackend:
     """Speaks official ``ART --cmd`` to a running ART GUI instance, implementing
-    both ``ArtBackend`` and ``LiveBackend``."""
+    ``ArtBackend``."""
 
     max_workers: int = 1
 
@@ -1127,8 +1106,7 @@ class GuiCmdBackend:
         limit = self.timeout if timeout is None else timeout
 
         if self.command is None and self._prefer_libart:
-            loader = _resolve_live_hook("_try_load_artlib", _try_load_artlib)
-            mod = loader(self.library)
+            mod = _try_load_artlib(self.library)
             if mod is not None:
                 return self._run_libart(mod, argv, limit)
         return self._run_subprocess(argv, limit)
@@ -1149,8 +1127,7 @@ class GuiCmdBackend:
         if self.command is not None:
             cmd = [*self.command, "--cmd", *argv]
         else:
-            finder = _resolve_live_hook("find_gui_exe", find_gui_exe)
-            exe = self.art_exe or finder(self.art_dir)
+            exe = self.art_exe or find_gui_exe(self.art_dir)
             if exe is None:
                 raise ArtNotRunning(
                     f"ART executable not found; pass --art-dir or set ART_DIR, and {START_HINT}"

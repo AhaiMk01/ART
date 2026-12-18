@@ -1,6 +1,6 @@
 """Staged observation of the film pipeline: sample_spots `stage` and image_stats
-`stage` (ServerCore `sample-spots` and `stage-stats`), on both servers, against
-the fake libART backend and the fake GUI editor. The real-engine checks are in
+`stage` (ServerCore `sample-spots` and `stage-stats`), on the Render server,
+against the fake libART backend. The real-engine checks are in
 test_integration_stage_observation.py."""
 
 import base64
@@ -8,12 +8,10 @@ import io
 import json
 
 import pytest
-from fake_live_art import FakeEditor, answer
 from mcp.client.client import Client
 from PIL import Image
-from test_sampling import EDITOR_PROFILE, art, image, render, requests  # noqa: F401
+from test_sampling import image, render  # noqa: F401
 
-from art_mcp.live.server import build_server as build_live
 from art_mcp.sampling import (
     STAGE_UNITS,
     check_stage_stats,
@@ -115,49 +113,6 @@ def test_parse_spots_output_labels_the_stage_and_unit():
     assert "film" not in parse_spots_output('ART-SPOTS {"width":4,"height":3,"spots":[]}', 8, "working").model_dump()
     with pytest.raises(ValueError, match="staged sampling"):
         parse_spots_output('ART-SPOTS {"width":4,"height":3,"spots":[]}', 8, "working", "converted")
-
-
-async def test_live_sample_spots_sends_stage_only_when_not_source(art, tmp_path):  # noqa: F811
-    photo = str(tmp_path / "a.ARW")
-    FakeEditor(art).add(photo, EDITOR_PROFILE)
-    values = {"x": 7, "y": 9, "avg": [1.5, 2, 3], "max": [4, 5, 6]}
-    art.verbs["sample-spots"] = answer(
-        {"width": 6000, "height": 4000, "stage": "converted", "unit": "linear_65535", "spots": [values]}
-    )
-    async with Client(build_live(art)) as client:
-        staged = await client.call_tool(
-            "sample_spots", {"path": photo, "spots": [{"x": 7, "y": 9}], "size": 16, "stage": "converted"}
-        )
-        await client.call_tool("sample_spots", {"path": photo, "spots": [{"x": 7, "y": 9}], "size": 16})
-    assert not staged.is_error, staged.content
-    assert staged.structured_content["stage"] == "converted"
-    assert staged.structured_content["unit"] == "linear_65535"
-    first, second = requests(art, "sample-spots")
-    assert first == ["16", "working", "7", "9", "--stage", "converted"]
-    assert second == ["16", "working", "7", "9"]
-
-
-async def test_live_sample_spots_an_art_that_ignores_stage_is_unsupported(art, tmp_path):  # noqa: F811
-    photo = str(tmp_path / "a.ARW")
-    FakeEditor(art).add(photo, EDITOR_PROFILE)
-    values = {"x": 7, "y": 9, "avg": [1, 2, 3], "max": [4, 5, 6]}
-    art.verbs["sample-spots"] = answer({"width": 6000, "height": 4000, "spots": [values]})
-    async with Client(build_live(art)) as client:
-        result = await client.call_tool(
-            "sample_spots", {"path": photo, "spots": [{"x": 7, "y": 9}], "stage": "converted"}
-        )
-    assert "unsupported:" in error_text(result)
-
-
-async def test_live_sample_spots_refuses_space_input_with_a_stage(art, tmp_path):  # noqa: F811
-    photo = str(tmp_path / "a.ARW")
-    FakeEditor(art).add(photo, EDITOR_PROFILE)
-    async with Client(build_live(art)) as client:
-        result = await client.call_tool(
-            "sample_spots", {"path": photo, "spots": [{"x": 7, "y": 9}], "stage": "converted", "space": "input"}
-        )
-    assert "out_of_range:" in error_text(result)
-    assert not requests(art, "sample-spots")
 
 
 # -- image_stats -----------------------------------------------------------------
@@ -297,25 +252,6 @@ async def test_render_image_stats_stage_on_an_older_build_is_unsupported(render,
     backend.spots_mode = "unsupported"
     result, _ = await stats(render, image, stage="converted")
     assert "unsupported:" in error_text(result) and "staged sampling" in error_text(result)
-
-
-@pytest.mark.parametrize("stage", ["converted"])
-async def test_live_image_stats_refuses_a_pipeline_stage_and_points_to_render(art, tmp_path, stage):  # noqa: F811
-    photo = str(tmp_path / "a.ARW")
-    FakeEditor(art).add(photo, EDITOR_PROFILE)
-    async with Client(build_live(art)) as client:
-        result = await client.call_tool("image_stats", {"path": photo, "stage": stage})
-    text = error_text(result)
-    assert "unsupported:" in text and "Render server" in text and "stage display" in text
-    assert not requests(art, "preview")
-
-
-async def test_live_image_stats_bad_stage_is_out_of_range(art, tmp_path):  # noqa: F811
-    photo = str(tmp_path / "a.ARW")
-    FakeEditor(art).add(photo, EDITOR_PROFILE)
-    async with Client(build_live(art)) as client:
-        result = await client.call_tool("image_stats", {"path": photo, "stage": "nope"})
-    assert "out_of_range:" in error_text(result)
 
 
 def test_check_stage_stats_lets_display_keep_its_arguments():

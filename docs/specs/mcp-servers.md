@@ -1,8 +1,10 @@
 # ART MCP servers
 
 Status: implemented (migrated onto upstream `libART` / `ServerCore` and official
-`ART --cmd` in 2026-12; historical per-ticket design notes below retain their
-original section numbering). Decided on the map
+`ART --cmd` in 2026-12; custom `art-mcp-live` subsequently retired in favour of
+official `tools/mcp/art_mcp_server.py` extended with fork verbs; historical
+per-ticket design notes below retain their original section numbering). Decided
+on the map
 [ART MCP servers](https://github.com/AhaiMk01/ART/issues/1); every section
 links the ticket that holds its reasoning. Vocabulary follows
 [`GLOSSARY.md`](../../GLOSSARY.md): *processing profile*, *partial profile*,
@@ -14,20 +16,21 @@ links the ticket that holds its reasoning. Vocabulary follows
 Two local stdio MCP servers (plus the `art-axi` agent CLI) let an AI agent
 (Claude Code, Claude Desktop) work with ART:
 
-- **Render server** (`art-mcp-render`, built first): opens images headlessly
-  in-process through official `libART` (`ServerCore` / `EditSession`, extended
-  with `sample-spots` and `stage-stats`), edits working profiles, renders
-  previews and exports while reusing RAW decodes and pipeline caches, inspects
-  metadata, and saves sidecars on request. No ART window needed.
-- **Live server** (`art-mcp-live`): reads and changes images open in a running
-  ART editor through official `ART --cmd` (`libART` GUI D-Bus backend on POSIX,
-  `ART --cmd` subprocess on Windows; `src/gui/remotecmd.cc` adds `sample-spots`,
-  `save`, `get-default-params`, `queue-start`, `queue-status`). No special
+- **Render server** (`art-mcp-render`, in `tools/art-mcp/`): opens images
+  headlessly in-process through official `libART` (`ServerCore` / `EditSession`,
+  extended with `sample-spots` and `stage-stats`), edits working profiles,
+  renders previews and exports while reusing RAW decodes and pipeline caches,
+  inspects metadata, and saves sidecars on request. No ART window needed.
+- **Live server** (official `tools/mcp/art_mcp_server.py`; custom `art-mcp-live`
+  retired): reads and changes images open in a running ART editor through
+  official `ART --cmd`, extended with fork verbs `art_sample_spots`,
+  `art_stage_stats`, `art_queue_start`, and `art_queue_status`. No special
   startup flag, Preferences toggle, or discovery file is needed. Every change
   is one undoable History entry the user can see.
 
-Both share one Python package, one adjustment schema, one profile read format
-and one preview delivery scheme.
+`tools/art-mcp/` now houses `art-mcp-render`, `art-axi`, the agent skills
+(`skills/`), and `GuiCmdBackend` in `art_mcp/backend.py` (used by
+`render/save_ops.py`'s `open_in_editor` safety guard).
 
 ## 2. Implementation shape
 
@@ -39,7 +42,8 @@ From [Implementation language and SDK](https://github.com/AhaiMk01/ART/issues/7)
 - **Location:** `tools/art-mcp/` in the fork, outside `src/` and CMake.
 - **Package:** `art_mcp`, managed with `uv` (`pyproject.toml` + `uv.lock`).
   Shared modules (schema, profile I/O, preview files, metadata) plus two entry
-  points: `art-mcp-render`, `art-mcp-live`. Clients see two separate servers.
+  points: `art-mcp-render` and `art-axi` (`art-mcp-live` has been retired in
+  favour of official `tools/mcp/art_mcp_server.py`).
 - **.arp I/O:** a small custom GLib KeyFile reader/writer (`;`-separated lists,
   escapes); not `configparser`. A typed free-text field (a path, a note) is
   escaped as GLib writes it and unescaped when read, so a Windows path
@@ -79,7 +83,8 @@ tools/art-mcp/
     neutrals.py     # neutral-candidate scoring and selection (pure, Pillow)
     marks.py        # numbered boxes drawn on a preview (6.1; pure, Pillow)
     frame.py        # Rect and region_rect frame geometry helpers
-    backend.py      # ArtBackend protocol, in-process LibArtBackend pool, ServerBackend
+    backend.py      # ArtBackend protocol, LibArtBackend pool, ServerBackend,
+                    #   GuiCmdBackend (used by render/save_ops.py open_in_editor guard)
     artdir.py       # locating libART / data_dir / ART GUI / ART-cli / config dir
     calllog.py      # opt-in call log (2.1) and its summariser
     render/         # Render server
@@ -90,7 +95,6 @@ tools/art-mcp/
                         #   export, sheet, save, metadata, sampling)
       *_tools.py        # thin MCP tool adapters over *_ops.py
       sheet_changes.py  # what a pass changed (pure): short numbers, grouping
-    live/           # Live server: GuiCmdBackend (ART --cmd), tools
     axi/            # art-axi agent CLI (ART-cli --server auto-connect + libART fallback)
   tests/
 ```
@@ -665,10 +669,12 @@ else `PATH`, else the system's usual install locations below.
   `libART` when no server is running. `art-axi server start` launches `ART-cli`
   (`ART-cli.exe` on Windows, `ART-cli` / `art-cli` elsewhere) located through
   the same `--art-dir` / `ART_DIR` / `PATH` / standard install lookup.
-- **Live server (`art-mcp-live`):** talks to a running ART GUI via
-  `artlib.Engine(gui=True)` over D-Bus on POSIX (falling back to `ART --cmd`),
-  or `ART.exe --cmd` on Windows (located via `--art-dir`, `ART_DIR`, `PATH`, or
-  standard install folders).
+- **Live server (official `tools/mcp/art_mcp_server.py`, replacing retired
+  `art-mcp-live`):** locates and talks to a running ART GUI via `ART --cmd`
+  (`ART_BIN` / auto-detected running instance). Inside `tools/art-mcp/`,
+  `GuiCmdBackend` in `art_mcp/backend.py` (`artlib.Engine(gui=True)` over D-Bus
+  on POSIX, or `ART.exe --cmd` on Windows) is retained solely for
+  `render/save_ops.py`'s `open_in_editor` safety guard.
 
 Lookup order after `PATH`, per OS:
 
@@ -1126,84 +1132,24 @@ working profiles live there.
 
 ## 7. Live server
 
-Originally designed in [issue #10](https://github.com/AhaiMk01/ART/issues/10),
-[issue #4](https://github.com/AhaiMk01/ART/issues/4) and
-[issue #5](https://github.com/AhaiMk01/ART/issues/5), and migrated onto
-official `ART --cmd` (`src/gui/remotecmd.cc` + `GuiCmdBackend`).
+> **Retired (`art-mcp-live`):** Our custom `art-mcp-live` server in
+> `tools/art-mcp/art_mcp/live/` has been retired in favour of the official
+> zero-dependency Live server at [`tools/mcp/art_mcp_server.py`](../../tools/mcp/art_mcp_server.py),
+> lightly patched with four fork verbs:
+> - `art_sample_spots` (`ART --cmd sample-spots`)
+> - `art_stage_stats` (`ART --cmd stage-stats`, server backend)
+> - `art_queue_start` (`ART --cmd queue-start`)
+> - `art_queue_status` (`ART --cmd queue-status`)
+>
+> All official `ART --cmd` GUI tools (`art_status`, `art_open_image`,
+> `art_get_info`, `art_get_edit`, `art_apply_edit`, `art_preview`,
+> `art_undo`/`art_redo`/`art_history_goto`, `art_snapshot`, `art_export`,
+> `art_save`, etc.) are served directly by `tools/mcp/art_mcp_server.py`.
+>
+> Inside `tools/art-mcp/`, `GuiCmdBackend` (`art_mcp/backend.py`) is retained
+> for `render/save_ops.py`'s `open_in_editor` safety guard (`ART --cmd get-files`).
 
-### 7.1 Tools
-
-Every image tool takes an absolute path that must be open in ART (else
-`not_open`). If no ART GUI instance is running (or cannot be reached via
-`ART --cmd`): `art_not_running`, with a hint to start ART first. No special
-startup flag, Preferences toggle, or discovery file is needed. The Live server
-never launches ART.
-
-| Tool | Args | Returns |
-|---|---|---|
-| `status` | none | ART version, open images: path, `active`, width/height (the active tab's full image size before crop; null for background tabs or until known) |
-| `get_profile` | `path`, `groups?`, `changed_only=false` | Read format (3.4), whole, of the `groups`, and/or only what differs from ART's default profile, + `history_position` (selected History row, 0 = oldest; null if none) |
-| `edit_profile` | `path?`, `adjustments?`, `raw_edits?`, `full=false`, `paths?`, `items?` | The change set (3.5) + `history_position`; returns once the undo entry exists. With `paths` (1 to 50 images, instead of `path`) the per-image entries of 3.5, each with its `history_position`: one undo entry per image, none for an image that already had the values. With `items` (1 to 50 `{path, adjustments?, raw_edits?}`, instead of `path` and `paths`; each image its own edit) the same entries, one per item, applied one after the other in request order: one undo entry per item that changed something, two items for one image two entries |
-| `undo` / `redo` | `path` | New History position |
-| `render_preview` | `path`, `max_size=1024`, `inline?`, `output?`, `overwrite=false`, `marks?` | JPEG path + width/height; waits until ART's processing queue drains (30 s, else `timeout`). The editor's preview (~600 px wide, whole frame, uncropped) shrunk to fit `max_size`, never enlarged. `marks`: as 6.1, on the whole frame (its size from `status`); `warnings` only when there are any |
-| `open_image` | `path?` or `paths?` (1 to 50), `profile?` | ART's name for it, `already_open`, `profile_applied`; returns once ART has loaded it (60 s, else `timeout`) and, with `profile`, applied it. With `paths` each image in turn, waiting for each to load, with the same `profile` (checked once before any image is opened): `items`, one `{path, already_open, profile_applied}` or `{path, error}` per path in request order (`path` as given; no null fields) and `failed`; an image that fails (`not_found`, `timeout`, ART's refusal of the profile) doesn't stop the others. Both or neither of `path` and `paths`, an empty list or more than 50 is `out_of_range` |
-| `save_sidecar` | `path` | The sidecar written (editor's own save via `ART --cmd save`), null when ART keeps profiles in its cache only; `write_failed` when nothing was written |
-| `queue_export` | `path`, `folder`, `format`, `name?`, `quality?`, `bit_depth?`, `profile?` | `queued` (entries in ART's export queue), `running`. Queues the open image through the GUI's own batch queue via `ART --cmd export` with its current profile (no sidecar written); `folder` and `format` are required (named `-1`, `-2` when taken: ART's rule), `profile` an `.arp` over the working profile |
-| `queue_start` | none | `running`, `already_running`; `empty_queue` when nothing is queued |
-| `queue_status` | none | `running`, `auto_start`, `entries`: path, `output`, `state` (`queued`/`processing`/`failed`), `progress`, `error` |
-| `describe_adjustments` | none | As Render server |
-| `inspect_image` | `path`, `tags?` | As Render server, via `ART --cmd get-metadata` + `get-info` (shared `parse_art_metadata`; no external `exiftool`); `frame_width`/`frame_height` come from the editor, null until loaded |
-| `inspect_images` | `paths`, `tags?` | As Render server's (1 to 100 images in one call, one `{path, metadata, error}` each); each open image is queried via `ART --cmd get-metadata` + `get-info` (`not_open` per image not in `get-files`; no `frame` option) |
-| `sample_spots` | `path`, `spots` (1 to 64), `size=32`, `space="working"`, `stage="source"` | As Render server, from the open editor via `ART --cmd sample-spots` (4.1); more than 16 spots are split into sequential requests |
-| `image_stats` | `path?` or `paths?` (1 to 50), `max_size=1024`, `histogram=false`, `detail?`, `region?`, `bins?`, `lum_min?`, `lum_max?` | As Render server, from the editor's preview (`ART --cmd preview`); with `paths` one preview per image in turn, a failing image is its item's `error` (4.2) |
-
-- `get_profile` returns the profile as the editor holds it (`ART --cmd
-  get-params` / `ipc->getParams`, as ART's own sidecar save does), so it
-  includes what the engine resolved: the camera white balance's
-  temperature/green, the automatic deconvolution radius, the disabled crop
-  filled with the full frame. These can differ from the Render server's values
-  for the same file, which come from the saved profile. `changed_only` compares
-  this profile with ART's default profile (3.4), resolved directly from the
-  running editor via `ART --cmd get-default-params` (cached per image for the
-  life of the server), so those resolved values are listed as changed even when
-  the user changed nothing. Paths go to ART absolute but unresolved (links and
-  `subst` drives as given), because ART matches the name it opened the file
-  under.
-- History: one entry per `edit_profile` (per image with `paths`, per item with
-  `items`); ART labels it from the applied temp `.arp` basename
-  (`Agent - <tools>.arp`, e.g. `Agent - Exposure, White Balance.arp`).
-  `[Version]` can't be edited on either server.
-- Previews come from the editor's preview image: **monitor** colour space, not
-  sRGB output.
-- No guard against the user editing at the same time: undo is the safety net.
-
-### 7.2 Transport: official `ART --cmd`
-
-- **Backend (`GuiCmdBackend`, `art_mcp/live/backend.py`):** speaks official
-  `ART --cmd` to the running ART GUI instance without ever launching ART.
-  - **POSIX (Linux, macOS):** connects directly through upstream
-    `artlib.Engine(gui=True)` over D-Bus, falling back to spawning `ART --cmd`
-    if `libART` is unavailable.
-  - **Windows:** runs `ART.exe --cmd ...` as a subprocess (`CREATE_NO_WINDOW`,
-    stdin closed), which forwards the command to the running single-instance
-    ART GUI and fails with `no running instance` if ART is not open.
-- **No opt-in required:** replaces the earlier custom loopback TCP channel,
-  Preferences toggle, and JSON discovery file; any running fork ART GUI answers
-  `ART --cmd` automatically.
-- **Protocol:** each command prints one JSON line `{"ok": true, "result": ...}`
-  or `{"ok": false, "error": "..."}`. Client timeout defaults to `--timeout 30`
-  seconds (`GuiCmdTimeout` -> `timeout`).
-- **Active-tab targeting:** `ART --cmd` acts on the active editor tab. Per-image
-  tools verify the target is open via `get-files` (failing with `not_open`
-  otherwise) and switch tabs via `open` when needed; `status` queries
-  `get-files` and `get-info` for the active tab without stealing focus.
-- **Verbs used:** upstream `get-version`, `get-files`, `open`, `get-info`,
-  `get-metadata`, `get-params`, `apply`, `undo`, `redo`, `preview`, `export`,
-  plus fork verbs in `src/gui/remotecmd.cc`: `sample-spots`, `save`,
-  `get-default-params`, `queue-start`, `queue-status`. All schema work stays in
-  Python; ART only parses and emits KeyFile text.
-
-### 7.3 C++ changes (fork only)
+### 7.1 C++ remote commands (fork additions)
 
 - **Headless / shared engine (`src/engine/remote/*`):**
   - `command_dispatch.{h,cc}`, `editsession.{h,cc}`, `json.h`, and
@@ -1220,18 +1166,10 @@ never launches ART.
     (`EditorTarget::getDefaultProfile`), `queue-start`, and `queue-status`
     (reading `BatchQueue::entryStatuses` and `BatchQueue::failProcessing` error
     tracking), plus fast tab switching via `selectEditorPanel` in `cmd_open`.
-- **Python side (`art-mcp-live`):**
-  - `edit_profile` snapshots `get-params`, computes the changes, writes the
-    complete merged profile to a temp `.arp` named `Agent - <tools>.arp` (so
-    `FilePartialProfile` preserves untouched keys in modified groups), and
-    applies it via `ART --cmd apply` (no History entry when nothing changed).
-  - `open_image(profile=...)` opens the file and applies `Agent - <file
-    name>.arp` similarly (stripping `[Version]`).
-  - `queue_export` routes through official `ART --cmd export` followed by
-    `queue-status`.
-- **Render `open_in_editor` check:** `save_ops.py` queries
-  `GuiCmdBackend(timeout=5.0).run("get-files")`; no running ART, an error, or a
-  timeout means it can't tell, and the save proceeds.
+- **Render `open_in_editor` check (`art_mcp/render/save_ops.py`):** queries
+  `GuiCmdBackend(timeout=5.0).run("get-files")` (`artlib.Engine(gui=True)` on
+  POSIX or `ART.exe --cmd` on Windows); no running ART, an error, or a timeout
+  means it can't tell, and the save proceeds.
 
 ## 8. Installation
 
@@ -1239,35 +1177,38 @@ never launches ART.
 
   ```sh
   claude mcp add art-render -- uv run --directory <repo>/tools/art-mcp art-mcp-render
-  claude mcp add art-live -- uv run --directory <repo>/tools/art-mcp art-mcp-live
+  claude mcp add art-live -- python3 <repo>/tools/mcp/art_mcp_server.py
   ```
 
 - Repo-root `.mcp.json` registers both (project scope, the user approves on
-  first use), with relative `--directory tools/art-mcp`.
-- Claude Desktop: same command in `claude_desktop_config.json` under
-  `mcpServers`, with an absolute path.
+  first use).
+- Claude Desktop: same commands in `claude_desktop_config.json` under
+  `mcpServers`, with absolute paths.
 - Agent CLI: `uv run --directory <repo>/tools/art-mcp art-axi` (optionally with
   `art-axi server start|stop|status` for a persistent `ART-cli --server`).
-- Optional args: `--art-dir`, `--inline-previews`, plus `--library`,
-  `--data-dir`, `--workers` (Render) and `--timeout` (Live). Optional
-  environment: `ART_DIR`, `ART_LIBRARY`, `ART_DATA_DIR`, `ART_SERVER_SOCKET`,
-  `ART_MCP_CALL_LOG` (2.1).
+- Optional args (`art-mcp-render`): `--art-dir`, `--inline-previews`,
+  `--library`, `--data-dir`, `--workers`. Optional environment: `ART_DIR`,
+  `ART_LIBRARY`, `ART_DATA_DIR`, `ART_SERVER_SOCKET`, `ART_MCP_CALL_LOG` (2.1),
+  and for `tools/mcp/art_mcp_server.py`: `ART_BIN`, `ART_CLI_BIN`,
+  `ART_MCP_BACKEND`, `ART_MCP_TIMEOUT`.
 
 ## 9. Testing
 
-There is no C++ test suite. For the Python package:
+There is no C++ test suite. For the Python package (`tools/art-mcp/`):
 
 - Unit tests (pytest) at these seams: KeyFile reader/writer round-trips,
   adjustments + raw edits -> partial profile (range, unknown key, conflict
   rules), read format, sidecar conflict/backup logic, `LibArtBackend` engine
   pooling, `ServerBackend` (`AF_UNIX` wire framing), `GuiCmdBackend`
-  (`ART --cmd` reply parsing), metadata parsing (`parse_art_metadata`), and
-  Render/Live/AXI tool behavior against `FakeBackend` and `FakeGuiBackend`.
+  (`ART --cmd` reply parsing and POSIX `artlib.Engine(gui=True)` dispatch),
+  metadata parsing (`parse_art_metadata`), and Render/AXI tool behavior against
+  `FakeArtBackend`.
 - Integration tests, skipped when `libART` or `ART_MCP_TEST_RAW` isn't found:
   render previews, stage observations, spot sampling, metadata inspection, and
   exports from a sample raw with real in-process `libART` and `ART-cli --server`.
-- Live server C++ side: verified by building ART and driving it with
-  `ART --cmd` / `art-mcp-live`.
+- Official Live server (`tools/mcp/art_mcp_server.py`): verified against a
+  running ART GUI / `ART --cmd` (including fork verbs `art_sample_spots`,
+  `art_stage_stats`, `art_queue_start`, `art_queue_status`).
 
 ## 10. Later (not in this spec)
 

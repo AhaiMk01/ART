@@ -1,14 +1,12 @@
-"""inspect_images on both servers: many images in one call via ART get-metadata."""
+"""inspect_images on the Render server: many images in one call via ART get-metadata."""
 
 import json
 
 import pytest
 from fake_backend import FakeArtBackend
-from fake_live_art import FakeEditor, FakeGuiBackend, fail
 from mcp.client.client import Client
 
 from art_mcp.backend import BackendCommandError
-from art_mcp.live.server import build_server as build_live_server
 from art_mcp.preview import PreviewFolder
 from art_mcp.render.server import build_server as build_render_server
 
@@ -219,143 +217,14 @@ async def test_render_without_get_metadata_is_metadata_unavailable(tmp_path, rol
     assert result.is_error and "metadata_unavailable" in result.content[0].text
 
 
-# -- Live --------------------------------------------------------------------
-
-
-@pytest.fixture
-def art():
-    return FakeGuiBackend()
-
-
-def open_in_art(art, frames, sizes=(6016, 4016)):
-    editor = FakeEditor(art)
-    for f in frames:
-        editor.add(str(f), "[Exposure]\nCompensation=0\n", width=sizes[0], height=sizes[1])
-    return editor
-
-
-def live_server(art):
-    return build_live_server(art)
-
-
-async def test_live_reads_every_open_frame_via_get_metadata(art, roll):
-    open_in_art(art, roll)
-
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll), "tags": ["Software"]})
-
-    assert not result.is_error, result.content
-    data = result.structured_content
-    assert [i["path"] for i in data["items"]] == paths(roll)
-    assert [i["metadata"]["shutter_seconds"] for i in data["items"]] == list(SHUTTERS)
-    assert [i["metadata"]["tags"] for i in data["items"]] == [{"Software": "v1"}] * 3
-    assert data["failed"] == 0
-    assert len(art.calls_for("get-metadata")) == 3
-
-
-async def test_live_frame_size_comes_from_the_editors_get_info(art, roll):
-    editor = FakeEditor(art)
-    editor.add(str(roll[0]), "[Exposure]\nCompensation=0\n", width=6016, height=4016)
-    editor.add(str(roll[1]), "[Exposure]\nCompensation=0\n", width=None, height=None)
-
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll[:2])})
-
-    first, second = (i["metadata"] for i in result.structured_content["items"])
-    assert (first["frame_width"], first["frame_height"]) == (6016, 4016)
-    assert (first["width"], first["height"]) == (6048, 4024)
-    assert second["frame_width"] is None and second["frame_height"] is None  # unknown size
-
-
-async def test_live_a_frame_that_is_not_open_is_its_own_error(art, roll):
-    open_in_art(art, roll[:1] + roll[2:])
-
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll)})
-
-    assert not result.is_error, result.content
-    data = result.structured_content
-    assert data["failed"] == 1
-    assert data["items"][1]["metadata"] is None and data["items"][1]["error"].startswith("not_open:")
-    assert [i["metadata"]["shutter_seconds"] for i in (data["items"][0], data["items"][2])] == [0.625, 0.8]
-    assert len(art.calls_for("get-metadata")) == 2
-
-
-async def test_live_a_frame_that_cannot_read_metadata_is_its_own_error(art, roll):
-    roll[1].with_name(roll[1].name + ".exif.json").unlink()
-    open_in_art(art, roll)
-
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll)})
-
-    items = result.structured_content["items"]
-    assert items[1]["metadata"] is None and items[1]["error"].startswith("metadata_failed:")
-    assert items[0]["metadata"]["shutter_seconds"] == 0.625 and items[2]["metadata"]["shutter_seconds"] == 0.8
-
-
-async def test_live_a_path_given_twice_is_answered_twice_with_one_read(art, roll):
-    open_in_art(art, roll[:1])
-
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll[:1] * 2)})
-
-    items = result.structured_content["items"]
-    assert [i["metadata"]["shutter_seconds"] for i in items] == [0.625, 0.625]
-    assert len(art.calls_for("get-metadata")) == 1
-
-
-@pytest.mark.parametrize("many", [0, 101])
-async def test_live_the_list_must_hold_1_to_100_paths(art, roll, many):
-    open_in_art(art, roll[:1])
-
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll[:1]) * many})
-
-    assert result.is_error and "out_of_range" in result.content[0].text
-
-
-async def test_live_a_bad_tag_name_fails_the_call_even_when_no_frame_is_open(art, roll):
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll), "tags": ["-overwrite_original"]})
-
-    assert result.is_error and "invalid_tag" in result.content[0].text
-
-
-async def test_live_without_get_metadata_the_call_is_metadata_unavailable(art, roll):
-    open_in_art(art, roll)
-    art.verbs.pop("get-metadata", None)
-
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll)})
-
-    assert result.is_error and "metadata_unavailable" in result.content[0].text
-
-
-async def test_live_without_art_the_call_is_art_not_running(roll):
-    async with Client(build_live_server(FakeGuiBackend(running=False))) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll)})
-
-    assert result.is_error and "art_not_running" in result.content[0].text
-
-
-async def test_live_a_bad_status_reply_is_bad_reply(art, roll):
-    art.verbs["get-files"] = fail("boom", "no")
-
-    async with Client(live_server(art)) as client:
-        result = await client.call_tool("inspect_images", {"paths": paths(roll)})
-
-    assert result.is_error and "boom" in result.content[0].text
-
-
-# -- both: whose exposure these are ------------------------------------------
+# -- whose exposure these are ------------------------------------------------
 
 
 @pytest.mark.parametrize("tool", ["inspect_image", "inspect_images"])
-async def test_both_servers_say_the_values_are_the_digitising_cameras(tmp_path, art, tool):
-    for server in (render_server(tmp_path), live_server(art)):
-        async with Client(server) as client:
-            listed = {t.name: t for t in (await client.list_tools()).tools}
+async def test_render_server_says_the_values_are_the_digitising_cameras(tmp_path, tool):
+    async with Client(render_server(tmp_path)) as client:
+        listed = {t.name: t for t in (await client.list_tools()).tools}
 
-        description = " ".join(listed[tool].description.split())
-        assert "digitising camera" in description and "not the original's own exposure" in description
-        assert "manual lens" in description
+    description = " ".join(listed[tool].description.split())
+    assert "digitising camera" in description and "not the original's own exposure" in description
+    assert "manual lens" in description

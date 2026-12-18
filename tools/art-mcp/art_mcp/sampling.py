@@ -322,11 +322,6 @@ light; `region` is a fraction
 of the cropped frame; `detail`, `lum_min` and `lum_max` are display only.
 `histogram_image` draws R/G/B over the range;
 `histogram` returns the counts."""
-STAGE_ONLY_RENDER = (
-    "stage {stage!r} (the film pipeline's linear data) needs the Render server's "
-    "image_stats: the editor has no full-resolution stage tap. Live image_stats measures "
-    "the 8-bit preview only (stage display)."
-)
 
 PERCENTILES = ("0.1", "1", "5", "50", "95", "99", "99.9")
 COMPACT_PERCENTILES = ("0.1", "50", "99.9")

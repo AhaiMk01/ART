@@ -1,11 +1,9 @@
-"""Shared backend-agnostic core operations used by both Render and Live servers.
+"""Backend-agnostic core operations used by Render and AXI.
 
 Every helper here is free of MCP transport types and takes an ``error``
-factory ``(code, message) -> Exception`` (``render_error`` in Render,
-``live_error`` in Live) so both servers share one implementation of profile
+factory ``(code, message) -> Exception`` (e.g. ``render_error``) so profile
 reading/editing, Film Negative estimation, spot sampling, preview statistics,
-mark overlays, and metadata inspection while preserving their exact error
-codes and contracts.
+mark overlays, and metadata inspection stay decoupled from transport adapters.
 """
 
 from __future__ import annotations
@@ -279,19 +277,12 @@ def build_metadata(
     info: Any,
     tags: Sequence[str],
     error: ErrorFactory,
-    *,
-    apply_frame_size: bool = False,
 ) -> Metadata:
     """Parse ``get-metadata`` + ``get-info`` replies into ``Metadata``."""
     if not isinstance(meta, dict):
         raise error("bad_reply", f"unexpected get-metadata reply from ART: {meta!r:.300}")
     info_dict = info if isinstance(info, dict) else {}
-    metadata = parse_art_metadata(meta, info_dict, tags)
-    if apply_frame_size:
-        size = extract_frame_size(info_dict)
-        if size is not None:
-            metadata.frame_width, metadata.frame_height = size
-    return metadata
+    return parse_art_metadata(meta, info_dict, tags)
 
 
 def collect_images_metadata(
@@ -303,14 +294,11 @@ def collect_images_metadata(
     is_fatal: Callable[[Exception], bool],
     error: ErrorFactory,
     error_types: tuple[type[Exception], ...],
-    before_resolve: Callable[[], None] | None = None,
 ) -> ImagesMetadata:
     """Shared ``inspect_images`` batch loop with validation, deduplication,
     and per-image error capture."""
     check_paths(list(paths), error)
     tag_list = validate_metadata_tags(tags, error)
-    if before_resolve is not None:
-        before_resolve()
     cached: dict[str, Metadata | str] = {}
     items: list[ImageMetadata] = []
     for path in paths:
@@ -334,15 +322,7 @@ def collect_images_metadata(
     return ImagesMetadata(items=items, failed=sum(i.error is not None for i in items))
 
 
-# -- Preview scaling, mark overlay & image statistics -----------------------
-
-
-def preview_scale_args(whole: tuple[int, int] | None, max_size: int) -> list[str]:
-    """Optional ``--scale <factor>`` arguments so a preview fits ``max_size``
-    without enlarging smaller images."""
-    if whole is not None and max(whole) > max_size:
-        return ["--scale", f"{max_size / max(whole):.6g}"]
-    return []
+# -- Mark overlay & image statistics ----------------------------------------
 
 
 def compute_preview_stats(

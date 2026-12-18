@@ -9,16 +9,19 @@ import socket
 import struct
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fake_backend import FakeArtBackend
 
 from art_mcp import artdir
+from art_mcp import backend as art_backend
 from art_mcp.backend import (
     ART_ERR_TIMEOUT,
     ART_ERR_UNSUPPORTED,
@@ -32,16 +35,15 @@ from art_mcp.backend import (
     GuiCmdError,
     GuiCmdTimeout,
     LibArtBackend,
-    LiveBackend,
     ServerBackend,
     connect_or_inprocess,
     default_server_socket,
     encode_wire_request,
     find_art_cli,
+    parse_cmd_reply,
     read_wire_response,
 )
 from art_mcp.frame import Rect, region_rect
-from art_mcp.live import backend as live_backend
 from art_mcp.render.errors import RenderError
 from art_mcp.render.export_ops import export_verb_args, output_format
 
@@ -96,21 +98,15 @@ def test_protocol_conformance():
     assert isinstance(LibArtBackend(engine_factory=_StubEngine), ArtBackend)
     gui = GuiCmdBackend(prefer_libart=False)
     assert isinstance(gui, ArtBackend)
-    assert isinstance(gui, LiveBackend)
     assert gui.max_workers == 1
     with gui.session() as eng:
         assert eng is gui
     gui.close()
 
-    # Unified error hierarchy & backwards-compatible live.backend re-exports.
+    # Unified error hierarchy.
     assert issubclass(ArtNotRunning, BackendError)
     assert issubclass(GuiCmdTimeout, BackendTimeout)
     assert issubclass(GuiCmdError, BackendError)
-    assert live_backend.GuiCmdBackend is GuiCmdBackend
-    assert live_backend.ArtNotRunning is ArtNotRunning
-    assert live_backend.GuiCmdTimeout is GuiCmdTimeout
-    assert live_backend.GuiCmdError is GuiCmdError
-    assert live_backend.LiveBackend is LiveBackend
 
 
 def test_libart_backend_reuses_engine_and_skips_redundant_open_and_apply(tmp_path):
@@ -669,3 +665,170 @@ def test_find_art_cli_discovers_cmake_build_and_install_layouts(tmp_path):
     linux_cli = linux_bin / "ART-cli"
     linux_cli.write_bytes(b"")
     assert find_art_cli(tmp_path / "prefix", env={}, system="linux") == linux_cli
+
+
+# -- GuiCmdBackend (ART --cmd subprocess and POSIX artlib.Engine(gui=True)) --
+
+
+@pytest.fixture
+def fake_art_script(tmp_path):
+    """A tiny Python script mimicking ``ART --cmd <verb> <args...>``."""
+    script = tmp_path / "fake_art.py"
+    script.write_text(
+        textwrap.dedent("""
+        import json, sys, time
+        assert sys.argv[1] == "--cmd", sys.argv
+        verb, rest = sys.argv[2], sys.argv[3:]
+        if verb == "get-version":
+            print(json.dumps({"ok": True, "result": {"version": "1.26.test"}}))
+        elif verb == "echo":
+            print(json.dumps({"ok": True, "result": rest}, ensure_ascii=False))
+        elif verb == "void":
+            print(json.dumps({"ok": True}))
+        elif verb == "noisy":
+            print("Gtk-WARNING: harmless diagnostic")
+            print(json.dumps({"ok": True, "result": ["a.ARW"]}))
+        elif verb == "not-running":
+            print(json.dumps({"ok": False, "error": "no running instance"}))
+            sys.exit(1)
+        elif verb == "structured":
+            print(json.dumps({"ok": False, "error": "empty_queue: the export queue has no entries"}))
+            sys.exit(1)
+        elif verb == "no-file":
+            print(json.dumps({"ok": False, "error": "no such file: /missing.ARW"}))
+            sys.exit(1)
+        elif verb == "bad-json":
+            print("not json at all")
+            sys.exit(1)
+        elif verb == "slow":
+            time.sleep(5)
+        """),
+        encoding="utf-8",
+    )
+    return script
+
+
+def _make_gui_backend(script: Path, **kw: Any) -> GuiCmdBackend:
+    return GuiCmdBackend(command=(sys.executable, str(script)), **kw)
+
+
+def test_gui_cmd_subprocess_runs_and_parses_replies(fake_art_script):
+    backend = _make_gui_backend(fake_art_script)
+    assert backend.run("get-version") == {"version": "1.26.test"}
+    with backend.session() as eng:
+        assert eng.run("get-version") == {"version": "1.26.test"}
+    assert backend.run("echo", "C:/Fotos/Größe.ARW") == ["C:/Fotos/Größe.ARW"]
+    assert backend.run("void") is None
+    assert backend.run("noisy") == ["a.ARW"]
+    backend.close()
+
+
+def test_gui_cmd_subprocess_error_mapping(fake_art_script):
+    backend = _make_gui_backend(fake_art_script)
+    with pytest.raises(ArtNotRunning, match="start ART first"):
+        backend.run("not-running")
+
+    with pytest.raises(GuiCmdError) as exc:
+        backend.run("structured")
+    assert (exc.value.code, exc.value.message) == ("empty_queue", "the export queue has no entries")
+
+    with pytest.raises(GuiCmdError) as exc:
+        backend.run("no-file")
+    assert exc.value.code == "not_found" and "/missing.ARW" in exc.value.message
+
+    with pytest.raises(GuiCmdError) as exc:
+        backend.run("bad-json")
+    assert exc.value.code == "bad_reply"
+
+    with pytest.raises(GuiCmdTimeout, match="slow"):
+        _make_gui_backend(fake_art_script, timeout=0.3).run("slow")
+
+
+def test_gui_cmd_missing_executable_raises_art_not_running(monkeypatch):
+    monkeypatch.delenv("ART_DIR", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(art_backend, "find_gui_exe", lambda *a, **kw: None)
+    with pytest.raises(ArtNotRunning, match="ART executable not found"):
+        GuiCmdBackend(prefer_libart=False).run("get-version")
+
+
+def test_gui_cmd_posix_prefers_artlib_engine_gui_mode(monkeypatch):
+    seen: list[tuple[dict[str, Any], tuple[Any, ...]]] = []
+
+    class FakeArtError(Exception):
+        def __init__(self, message: str) -> None:
+            super().__init__(message)
+            self.message = message
+
+    class FakeEngine:
+        def __init__(self, **kw: Any) -> None:
+            self.kw = kw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def run(self, *args: Any):
+            seen.append((self.kw, args))
+            return SimpleNamespace(out=json.dumps({"ok": True, "result": ["photo.ARW"]}), err="")
+
+    fake_mod = SimpleNamespace(Engine=FakeEngine, ArtError=FakeArtError, has_gui_backend=lambda: True)
+    monkeypatch.setattr(art_backend, "_try_load_artlib", lambda _lib=None: fake_mod)
+
+    backend = GuiCmdBackend(prefer_libart=True, timeout=12.0)
+    assert backend.run("get-files") == ["photo.ARW"]
+    assert seen == [({"gui": True, "bus": None, "timeout": 12.0, "library": None}, ("get-files",))]
+
+
+def test_gui_cmd_artlib_error_maps_timeout_and_not_running(monkeypatch):
+    class FakeArtError(Exception):
+        def __init__(self, message: str) -> None:
+            super().__init__(message)
+            self.message = message
+
+    class FailingEngine:
+        def __init__(self, msg: str) -> None:
+            self.msg = msg
+
+        def __enter__(self):
+            raise FakeArtError(self.msg)
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(
+        art_backend,
+        "_try_load_artlib",
+        lambda _lib=None: SimpleNamespace(
+            Engine=lambda **kw: FailingEngine("no ART instance on D-Bus"), ArtError=FakeArtError
+        ),
+    )
+    with pytest.raises(ArtNotRunning, match="D-Bus"):
+        GuiCmdBackend(prefer_libart=True).run("get-files")
+
+    monkeypatch.setattr(
+        art_backend,
+        "_try_load_artlib",
+        lambda _lib=None: SimpleNamespace(
+            Engine=lambda **kw: FailingEngine("request timeout"), ArtError=FakeArtError
+        ),
+    )
+    with pytest.raises(GuiCmdTimeout, match="timeout"):
+        GuiCmdBackend(prefer_libart=True).run("get-files")
+
+
+@pytest.mark.parametrize(
+    ("msg", "expected_code"),
+    [
+        ("no image is open in the editor", "not_open"),
+        ("unknown command: foo", "unsupported"),
+        ("a spot is outside the 6000x4000 frame", "out_of_range"),
+        ("timeout waiting for the editor", "timeout"),
+    ],
+)
+def test_parse_cmd_reply_error_classification(msg, expected_code):
+    with pytest.raises(GuiCmdError) as exc:
+        parse_cmd_reply(json.dumps({"ok": False, "error": msg}))
+    assert exc.value.code == expected_code
