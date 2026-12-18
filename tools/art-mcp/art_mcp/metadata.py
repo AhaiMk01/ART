@@ -7,8 +7,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 # A requested tag name: short ("Software"), group-qualified ("EXIF:Software"),
-# or full Exiv2 key ("Exif.Image.Software"); rejects option-like or shell-like strings.
-TAG_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:*-]*")
+# or full Exiv2 key ("Exif.Image.Software"); rejects wildcards and option-like strings.
+TAG_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*")
 
 
 class InvalidTag(ValueError):
@@ -100,14 +100,54 @@ def _positive_int(value: Any) -> int | None:
     return int(number) if number is not None and number > 0 and number == int(number) else None
 
 
+def _namespace_prefix(group: str) -> str | None:
+    """Map a requested ``Group:`` prefix to the lowercased Exiv2/ExifTool key prefix."""
+    raw_parts = re.split(r"[:.]", group)
+    if not raw_parts or any(not p for p in raw_parts):
+        return None
+    parts = [p.casefold() for p in raw_parts]
+    if parts == ["exif"]:
+        return "exif."
+    if parts in (["makernotes"], ["makernote"], ["exiftool", "makernotes"], ["exiftool", "makernote"]):
+        return "exiftool.makernotes."
+    return ".".join(parts) + "."
+
+
 def _match_tag(meta: dict[str, Any], tag: str) -> tuple[bool, Any]:
     """Match a requested tag name (e.g. ``Software``, ``EXIF:Software``,
-    or full Exiv2 key ``Exif.Image.Software``) against ``get-metadata`` keys."""
+    ``MakerNotes:LensID``, or full Exiv2 key ``Exif.Image.Software``) against
+    ``get-metadata`` keys."""
     if tag in meta:
         return True, meta[tag]
-    short = tag.rsplit(":", 1)[-1].casefold()
+
+    if ":" in tag:
+        group, leaf = tag.rsplit(":", 1)
+        prefix = _namespace_prefix(group)
+        if not prefix or not leaf:
+            return False, None
+        leaf_cf = leaf.casefold()
+        if "." in leaf_cf:
+            target = prefix + leaf_cf
+            for key, value in meta.items():
+                if key.casefold() == target:
+                    return True, value
+            return False, None
+        for key, value in meta.items():
+            key_cf = key.casefold()
+            if key_cf.startswith(prefix) and key_cf.rsplit(".", 1)[-1] == leaf_cf:
+                return True, value
+        return False, None
+
+    tag_cf = tag.casefold()
+    if "." in tag_cf:
+        for key, value in meta.items():
+            if key.casefold() == tag_cf:
+                return True, value
+        return False, None
+
     for key, value in meta.items():
-        if key.casefold() == short or key.rsplit(".", 1)[-1].casefold() == short:
+        key_cf = key.casefold()
+        if key_cf == tag_cf or key_cf.rsplit(".", 1)[-1] == tag_cf:
             return True, value
     return False, None
 
@@ -167,7 +207,7 @@ def parse_art_metadata(
 
 def check_tags(tags: Sequence[str]) -> None:
     for tag in tags:
-        if not TAG_NAME.fullmatch(tag):
+        if "*" in tag or "?" in tag or not TAG_NAME.fullmatch(tag):
             raise InvalidTag(f"not a metadata tag name: {tag!r}")
 
 

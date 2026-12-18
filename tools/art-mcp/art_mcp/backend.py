@@ -25,17 +25,19 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import os
 import socket
 import struct
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn, Protocol, runtime_checkable
+from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
 from art_mcp import artdir
 from art_mcp.concurrency import image_key
@@ -45,8 +47,19 @@ ART_ERR_UNSUPPORTED = 8
 
 WIRE_MAX_REQUEST = 1 << 20
 WIRE_MAX_FRAME = 64 << 20
+WIRE_MAX_RESPONSE = 64 << 20
 _WIRE_MAX_HEADER = 40
 _AF_UNIX_PATH_MAX = 108
+
+_EXACT_PROFILE_BASES = frozenset({":open", ":default", ":neutral"})
+_MUTATING_PROFILE_VERBS = frozenset({
+    "undo",
+    "redo",
+    "history-goto",
+    "snapshot-activate",
+    "snapshot-overwrite",
+    "snapshot-remove",
+})
 
 
 class BackendError(Exception):
@@ -131,40 +144,47 @@ def register_windows_dll_dirs(lib_path: Path | None, env: Mapping[str, str] = os
                 continue
 
 
+_artlib_lock = threading.Lock()
+
+
 def load_artlib_module(lib_path: Path | None = None, data_dir: Path | None = None) -> Any:
     """Import upstream's ``artlib`` Python binding, searching ``sys.path``,
     ``ART_LIBART_PYTHON``, beside ``lib_path`` / ``data_dir``, and the ART
     source tree."""
-    try:
-        return importlib.import_module("artlib")
-    except ImportError:
-        pass
+    with _artlib_lock:
+        existing = sys.modules.get("artlib")
+        if existing is not None:
+            return existing
+        try:
+            return importlib.import_module("artlib")
+        except ImportError:
+            pass
 
-    candidates: list[Path] = []
-    if os.environ.get("ART_LIBART_PYTHON"):
-        p = Path(os.environ["ART_LIBART_PYTHON"])
-        candidates.append(p if p.is_file() else p / "artlib.py")
-    if lib_path is not None:
-        candidates.append(lib_path.parent / "artlib.py")
-    if data_dir is not None:
-        candidates.append(data_dir / "python" / "artlib.py")
-        candidates.append(data_dir.parent / "src" / "libart" / "bindings" / "python" / "artlib.py")
-    # Repo layout: tools/art-mcp/art_mcp/backend.py -> src/libart/bindings/python/artlib.py
-    repo_root = Path(__file__).resolve().parents[3]
-    candidates.append(repo_root / "src" / "libart" / "bindings" / "python" / "artlib.py")
+        candidates: list[Path] = []
+        if os.environ.get("ART_LIBART_PYTHON"):
+            p = Path(os.environ["ART_LIBART_PYTHON"])
+            candidates.append(p if p.is_file() else p / "artlib.py")
+        if lib_path is not None:
+            candidates.append(lib_path.parent / "artlib.py")
+        if data_dir is not None:
+            candidates.append(data_dir / "python" / "artlib.py")
+            candidates.append(data_dir.parent / "src" / "libart" / "bindings" / "python" / "artlib.py")
+        # Repo layout: tools/art-mcp/art_mcp/backend.py -> src/libart/bindings/python/artlib.py
+        repo_root = Path(__file__).resolve().parents[3]
+        candidates.append(repo_root / "src" / "libart" / "bindings" / "python" / "artlib.py")
 
-    for candidate in candidates:
-        if candidate.is_file():
-            spec = importlib.util.spec_from_file_location("artlib", candidate)
-            if spec is not None and spec.loader is not None:
-                module = importlib.util.module_from_spec(spec)
-                sys.modules["artlib"] = module
-                spec.loader.exec_module(module)
-                return module
-    raise BackendError(
-        "cannot find artlib.py (upstream libART Python binding); "
-        "install it or set ART_LIBART_PYTHON to its directory"
-    )
+        for candidate in candidates:
+            if candidate.is_file():
+                spec = importlib.util.spec_from_file_location("artlib", candidate)
+                if spec is not None and spec.loader is not None:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    sys.modules["artlib"] = module
+                    return module
+        raise BackendError(
+            "cannot find artlib.py (upstream libART Python binding); "
+            "install it or set ART_LIBART_PYTHON to its directory"
+        )
 
 
 FileSig = tuple[str, int, int]
@@ -173,9 +193,10 @@ FileSig = tuple[str, int, int]
 def _file_sig(path: Path) -> FileSig | None:
     try:
         st = path.stat()
+        resolved = path.resolve()
     except OSError:
         return None
-    return (image_key(path.resolve()), st.st_mtime_ns, st.st_size)
+    return (image_key(resolved), st.st_mtime_ns, st.st_size)
 
 
 def _file_digest(path: Path) -> str | None:
@@ -189,7 +210,7 @@ def _file_digest(path: Path) -> str | None:
 class _EngineSlot:
     engine: Any
     opened_sig: FileSig | None = None
-    applied_key: str | None = None
+    applied_key: tuple[str, ...] | None = None
 
 
 class _SlotHandle:
@@ -287,9 +308,9 @@ class LibArtBackend:
 
     def _acquire_slot(self, image: Path | None) -> _EngineSlot:
         self._slots.acquire()
-        target_sig = _file_sig(image) if image is not None else None
         slot: _EngineSlot | None = None
         try:
+            target_sig = _file_sig(image) if image is not None else None
             with self._pool_lock:
                 if self._closed:
                     raise BackendError("backend is closed")
@@ -341,37 +362,76 @@ class LibArtBackend:
 
     def _exec_on_slot(self, slot: _EngineSlot, verb: str, args: tuple[Any, ...]) -> dict[str, Any]:
         # Avoid redundant raw decode / profile re-application on pooled engines.
-        if verb == "open" and len(args) == 1:
-            sig = _file_sig(Path(args[0]))
-            if sig is not None and slot.opened_sig == sig:
-                return {}
+        if verb == "open":
+            if len(args) == 1:
+                sig = _file_sig(Path(args[0]))
+                if sig is not None and slot.opened_sig == sig:
+                    return {}
+                try:
+                    res = self._raw_exec(slot.engine, verb, args)
+                except BaseException:
+                    slot.opened_sig = None
+                    slot.applied_key = None
+                    raise
+                slot.opened_sig = sig
+                slot.applied_key = (":open",) if sig is not None else None
+                return res
             try:
-                res = self._raw_exec(slot.engine, verb, args)
-            except BaseException:
+                return self._raw_exec(slot.engine, verb, args)
+            finally:
                 slot.opened_sig = None
                 slot.applied_key = None
-                raise
-            slot.opened_sig = sig
-            slot.applied_key = None
-            return res
 
         if verb == "apply" and args:
-            cache_key: str | None = None
             if len(args) == 1:
                 target = str(args[0])
                 if target in (":default", ":neutral"):
-                    cache_key = target
-                else:
-                    cache_key = _file_digest(Path(target))
-            if cache_key is not None and slot.applied_key == cache_key:
-                return {}
+                    target_key = (target,)
+                    if slot.applied_key == target_key:
+                        return {}
+                    try:
+                        res = self._raw_exec(slot.engine, verb, args)
+                    except BaseException:
+                        slot.applied_key = None
+                        raise
+                    slot.applied_key = target_key
+                    return res
+
+                digest = _file_digest(Path(target))
+                if (
+                    digest is not None
+                    and slot.applied_key is not None
+                    and len(slot.applied_key) == 2
+                    and slot.applied_key[0] in _EXACT_PROFILE_BASES
+                    and slot.applied_key[1] == digest
+                ):
+                    return {}
+                prev_base = (
+                    slot.applied_key[0]
+                    if slot.applied_key is not None
+                    and len(slot.applied_key) == 1
+                    and slot.applied_key[0] in _EXACT_PROFILE_BASES
+                    else None
+                )
+                try:
+                    res = self._raw_exec(slot.engine, verb, args)
+                except BaseException:
+                    slot.applied_key = None
+                    raise
+                slot.applied_key = (prev_base, digest) if (prev_base is not None and digest is not None) else None
+                return res
+
             try:
-                res = self._raw_exec(slot.engine, verb, args)
-            except BaseException:
+                return self._raw_exec(slot.engine, verb, args)
+            finally:
                 slot.applied_key = None
-                raise
-            slot.applied_key = cache_key
-            return res
+
+        if verb in _MUTATING_PROFILE_VERBS or verb in ("close", "quit"):
+            try:
+                return self._raw_exec(slot.engine, verb, args)
+            finally:
+                slot.opened_sig = None
+                slot.applied_key = None
 
         return self._raw_exec(slot.engine, verb, args)
 
@@ -529,11 +589,16 @@ class _StreamReader:
         return b"".join(parts)
 
 
-def read_wire_response(recv: Callable[[int], bytes]) -> tuple[bytes, bytes, int]:
+def read_wire_response(
+    recv: Callable[[int], bytes],
+    *,
+    max_bytes: int = WIRE_MAX_RESPONSE,
+) -> tuple[bytes, bytes, int]:
     """Read framed ``O`` / ``E`` / ``X`` response matching ``wire::readResponse``."""
     reader = _StreamReader(recv)
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    total = 0
     while True:
         line = reader.read_line(_WIRE_MAX_HEADER)
         if not line:
@@ -543,6 +608,9 @@ def read_wire_response(recv: Callable[[int], bytes]) -> tuple[bytes, bytes, int]
             return b"".join(out_chunks), b"".join(err_chunks), n
         if kind not in ("O", "E") or n > WIRE_MAX_FRAME:
             raise BackendError("protocol error")
+        if total + n > max_bytes:
+            raise BackendError(f"wire response too large (exceeded {max_bytes} bytes)")
+        total += n
         data = reader.read_exact(n)
         if kind == "O":
             out_chunks.append(data)
@@ -556,6 +624,39 @@ class _UnixStream(Protocol):
     def close(self) -> None: ...
 
 
+class _DeadlineSocket:
+    """``_UnixStream`` adapter over ``socket.socket`` enforcing one monotonic deadline."""
+
+    def __init__(self, sock: socket.socket, deadline: float | None) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def _apply_timeout(self, op: str) -> None:
+        if self._deadline is None:
+            return
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"socket {op} timed out")
+        self._sock.settimeout(rem)
+
+    def sendall(self, data: bytes) -> None:
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            self._apply_timeout("send")
+            sent = self._sock.send(view[offset:])
+            if sent <= 0:
+                raise OSError("socket connection broken during send")
+            offset += sent
+
+    def recv(self, n: int) -> bytes:
+        self._apply_timeout("recv")
+        return self._sock.recv(n)
+
+    def close(self) -> None:
+        self._sock.close()
+
+
 # -- Windows Winsock2 AF_UNIX fallback (CPython on Windows omits socket.AF_UNIX) --
 
 _WINSOCK_AF_UNIX = 1
@@ -564,6 +665,7 @@ _WINSOCK_SOL_SOCKET = 0xFFFF
 _WINSOCK_SO_SNDTIMEO = 0x1005
 _WINSOCK_SO_RCVTIMEO = 0x1006
 _WINSOCK_WSAETIMEDOUT = 10060
+_WINSOCK_WSAECONNREFUSED = 10061
 _WINSOCK_CHUNK = 0x100000
 
 _ws2_lock = threading.Lock()
@@ -612,6 +714,7 @@ class _WinUnixStream:
                 f"socket path too long (at most {_AF_UNIX_PATH_MAX - 1} bytes; "
                 f"use --socket or ART_SERVER_SOCKET): {path}"
             )
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         ws2 = _get_ws2()
         invalid = ctypes.c_size_t(-1).value
         fd = ws2.socket(_WINSOCK_AF_UNIX, _WINSOCK_SOCK_STREAM, 0)
@@ -621,29 +724,47 @@ class _WinUnixStream:
         self._ws2 = ws2
         self._fd = fd
         self._closed = False
+        self._deadline = deadline
         try:
-            self._set_timeout(timeout)
+            ms = self._remaining_ms("connect")
+            self._set_timeout_ms(_WINSOCK_SO_RCVTIMEO, ms)
+            self._set_timeout_ms(_WINSOCK_SO_SNDTIMEO, ms)
             addr = struct.pack(f"<H{_AF_UNIX_PATH_MAX}s", _WINSOCK_AF_UNIX, raw)
             addr_buf = ctypes.create_string_buffer(addr, len(addr))
             if ws2.connect(fd, addr_buf, len(addr)) != 0:
                 err = ws2.WSAGetLastError()
                 if err == _WINSOCK_WSAETIMEDOUT:
                     raise TimeoutError(f"timed out connecting to {path}")
+                if err == _WINSOCK_WSAECONNREFUSED:
+                    raise ConnectionRefusedError(err, f"connect({path}) failed (WSA {err})")
                 raise OSError(err, f"connect({path}) failed (WSA {err})")
         except BaseException:
             self.close()
             raise
 
-    def _set_timeout(self, timeout: float | None) -> None:
-        ms = 0 if timeout is None else max(1, int(timeout * 1000))
+    def _remaining_ms(self, op: str) -> int:
+        if self._deadline is None:
+            return 0
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"socket {op} timed out")
+        return max(1, int(math.ceil(rem * 1000)))
+
+    def _set_timeout_ms(self, opt: int, ms: int) -> None:
         val = ctypes.c_uint32(ms)
-        for opt in (_WINSOCK_SO_RCVTIMEO, _WINSOCK_SO_SNDTIMEO):
-            self._ws2.setsockopt(self._fd, _WINSOCK_SOL_SOCKET, opt, ctypes.byref(val), ctypes.sizeof(val))
+        rc = self._ws2.setsockopt(
+            self._fd, _WINSOCK_SOL_SOCKET, opt, ctypes.byref(val), ctypes.sizeof(val)
+        )
+        if rc != 0:
+            err = self._ws2.WSAGetLastError()
+            raise OSError(err, f"setsockopt({opt:#x}) failed (WSA {err})")
 
     def sendall(self, data: bytes) -> None:
         view = memoryview(data)
         offset = 0
         while offset < len(view):
+            if self._deadline is not None:
+                self._set_timeout_ms(_WINSOCK_SO_SNDTIMEO, self._remaining_ms("send"))
             chunk = bytes(view[offset : offset + _WINSOCK_CHUNK])
             buf = ctypes.create_string_buffer(chunk, len(chunk))
             sent = self._ws2.send(self._fd, buf, len(chunk), 0)
@@ -655,6 +776,8 @@ class _WinUnixStream:
             offset += sent
 
     def recv(self, n: int) -> bytes:
+        if self._deadline is not None:
+            self._set_timeout_ms(_WINSOCK_SO_RCVTIMEO, self._remaining_ms("recv"))
         size = max(1, min(n, _WINSOCK_CHUNK))
         buf = ctypes.create_string_buffer(size)
         got = self._ws2.recv(self._fd, buf, size, 0)
@@ -682,11 +805,18 @@ def _connect_af_unix(path: Path, timeout: float | None) -> _UnixStream:
                 f"socket path too long (at most {_AF_UNIX_PATH_MAX - 1} bytes; "
                 f"use --socket or ART_SERVER_SOCKET): {path}"
             )
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.settimeout(timeout)
+            if deadline is None:
+                sock.settimeout(None)
+            else:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"timed out connecting to {path}")
+                sock.settimeout(rem)
             sock.connect(str(path))
-            return sock
+            return _DeadlineSocket(sock, deadline)
         except BaseException:
             sock.close()
             raise
@@ -733,9 +863,27 @@ class ServerBackend:
         self.config_dir = config_dir
         self._cwd = cwd
         self._lock = threading.Lock()
-        self._opened_sig: FileSig | None = None
-        self._applied_key: str | None = None
         self._closed = False
+
+    @classmethod
+    def probe(
+        cls,
+        socket_path: Path | str | None = None,
+        *,
+        timeout: float = 1.0,
+        env: Mapping[str, str] = os.environ,
+    ) -> Literal["running", "busy", "stopped"]:
+        """Probe an ``ART-cli --server`` socket: ``'running'``, ``'busy'``
+        (timed out while processing another command), or ``'stopped'``
+        (missing socket or connection refused)."""
+        try:
+            client = cls(socket_path, timeout=timeout, env=env)
+            reply = client.run("ping")
+            return "running" if reply.get("result") == "pong" else "stopped"
+        except BackendTimeout:
+            return "busy"
+        except BackendError:
+            return "stopped"
 
     @classmethod
     def is_running(
@@ -746,12 +894,7 @@ class ServerBackend:
         env: Mapping[str, str] = os.environ,
     ) -> bool:
         """Quick ``ping`` check against an ``ART-cli --server`` socket."""
-        try:
-            client = cls(socket_path, timeout=timeout, env=env)
-            reply = client.run("ping")
-            return reply.get("result") == "pong"
-        except BackendError:
-            return False
+        return cls.probe(socket_path, timeout=timeout, env=env) == "running"
 
     @contextmanager
     def session(self, image: Path | None = None) -> Iterator[ArtBackend]:
@@ -765,57 +908,8 @@ class ServerBackend:
             return eng.run(verb, *args)
 
     def _exec(self, verb: str, args: tuple[Any, ...]) -> dict[str, Any]:
-        if verb == "open" and len(args) == 1:
-            target = Path(args[0])
-            sig = _file_sig(target)
-            if sig is not None and self._opened_sig == sig:
-                return {}
-            if sig is not None and self._opened_sig is None:
-                # Cross-invocation cache check: if ART-cli --server already has this
-                # exact image decoded and open, skip re-opening it.
-                try:
-                    files_reply = self._raw_exec("get-files", ())
-                except (BackendCommandError, BackendUnsupported):
-                    files_reply = {}
-                files = files_reply.get("result")
-                if isinstance(files, list) and len(files) == 1 and isinstance(files[0], str):
-                    if image_key(Path(files[0]).resolve()) == sig[0]:
-                        self._opened_sig = sig
-                        self._applied_key = None
-                        return {}
-            try:
-                res = self._raw_exec(verb, args)
-            except BaseException:
-                self._opened_sig = None
-                self._applied_key = None
-                raise
-            self._opened_sig = sig
-            self._applied_key = None
-            return res
-
-        if verb == "apply" and args:
-            cache_key: str | None = None
-            if len(args) == 1:
-                target_str = str(args[0])
-                if target_str in (":default", ":neutral"):
-                    cache_key = target_str
-                else:
-                    cache_key = _file_digest(Path(target_str))
-            if cache_key is not None and self._applied_key == cache_key:
-                return {}
-            try:
-                res = self._raw_exec(verb, args)
-            except BaseException:
-                self._applied_key = None
-                raise
-            self._applied_key = cache_key
-            return res
-
-        if verb == "quit":
-            self._opened_sig = None
-            self._applied_key = None
-            return self._raw_exec(verb, args)
-
+        # Never skip `open` or `apply` based on client-local cache: the daemon
+        # socket may be shared across concurrent clients or files replaced on disk.
         return self._raw_exec(verb, args)
 
     def _raw_exec(self, verb: str, args: tuple[Any, ...]) -> dict[str, Any]:

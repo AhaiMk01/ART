@@ -90,22 +90,80 @@ def test_requested_tags_match_short_group_qualified_and_full_exiv2_keys():
         "Exif.Image.Software": "ILCE-7M3 v3.00",
         "Exif.Image.Artist": "me",
         "ExifTool.MakerNotes.LensID": "FE 24-70",
+        "ExifTool.MakerNotes.Software": "maker-fw",
+        "Xmp.xmp.CreatorTool": "ART",
     }
     m = parse_art_metadata(
         meta,
-        tags=["Software", "EXIF:Artist", "Exif.Image.Software", "ExifTool.MakerNotes.LensID", "NoSuchTag"],
+        tags=[
+            "Software",
+            "EXIF:Artist",
+            "EXIF:Software",
+            "MakerNotes:LensID",
+            "Exif.Image.Software",
+            "ExifTool.MakerNotes.LensID",
+            "XMP:CreatorTool",
+            "NoSuchTag",
+        ],
     )
 
     assert m.tags == {
         "Software": "ILCE-7M3 v3.00",
         "EXIF:Artist": "me",
+        "EXIF:Software": "ILCE-7M3 v3.00",
+        "MakerNotes:LensID": "FE 24-70",
         "Exif.Image.Software": "ILCE-7M3 v3.00",
         "ExifTool.MakerNotes.LensID": "FE 24-70",
+        "XMP:CreatorTool": "ART",
     }
     assert m.make == "SONY"
 
 
-@pytest.mark.parametrize("tag", ["-overwrite_original", "@args.txt", "Make=x", "a b", "", "Exif*;"])
+def test_group_qualified_and_dotted_tags_enforce_namespace_strictness():
+    meta = {
+        "Exif.Image.Software": "ILCE-7M3 v3.00",
+        "Exif.Image.Artist": "me",
+        "Exif.Photo.FNumber": 2.8,
+        "ExifTool.MakerNotes.LensID": "FE 24-70",
+    }
+    m = parse_art_metadata(
+        meta,
+        tags=[
+            "XMP:Software",
+            "IPTC:Artist",
+            "MakerNotes:Software",
+            "EXIF:LensID",
+            "EXIF:Image:FNumber",
+            "Xmp.xmp.Software",
+            "EXIF:Photo:FNumber",
+            "MakerNotes:LensID",
+        ],
+    )
+
+    assert m.tags == {
+        "EXIF:Photo:FNumber": 2.8,
+        "MakerNotes:LensID": "FE 24-70",
+    }
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "-overwrite_original",
+        "@args.txt",
+        "Make=x",
+        "a b",
+        "",
+        "Exif*;",
+        "*",
+        "Software*",
+        "EXIF:*",
+        "Exif.Image.*",
+        "?",
+        "Software?",
+        "EXIF:Soft?are",
+    ],
+)
 def test_tag_names_that_could_act_as_options_are_refused(tag):
     with pytest.raises(InvalidTag):
         check_tags([tag])

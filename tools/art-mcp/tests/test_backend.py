@@ -25,6 +25,7 @@ from art_mcp import backend as art_backend
 from art_mcp.backend import (
     ART_ERR_TIMEOUT,
     ART_ERR_UNSUPPORTED,
+    WIRE_MAX_RESPONSE,
     ArtBackend,
     ArtNotRunning,
     BackendCommandError,
@@ -40,6 +41,7 @@ from art_mcp.backend import (
     default_server_socket,
     encode_wire_request,
     find_art_cli,
+    load_artlib_module,
     parse_cmd_reply,
     read_wire_response,
 )
@@ -249,6 +251,153 @@ def test_libart_backend_error_mapping():
         backend.run("get-info")
 
     backend.close()
+
+
+@pytest.mark.parametrize(
+    "mutating_verb",
+    [
+        "undo",
+        "redo",
+        "history-goto",
+        "snapshot-activate",
+        "snapshot-overwrite",
+        "snapshot-remove",
+    ],
+)
+def test_libart_backend_mutating_verbs_invalidate_slot_cache(tmp_path, mutating_verb):
+    stub = _StubEngine()
+    img = tmp_path / "photo.arw"
+    img.write_bytes(b"raw-v1")
+    arp = tmp_path / "p.arp"
+    arp.write_text("[Exposure]\nCompensation=0\n", encoding="utf-8")
+
+    backend = LibArtBackend(engine_factory=lambda: stub, max_workers=1)
+    with backend.session(img) as eng:
+        eng.run("open", str(img))
+        eng.run("apply", str(arp))
+        eng.run(mutating_verb)
+        eng.run("open", str(img))
+        eng.run("apply", str(arp))
+
+    assert [c[0] for c in stub.calls] == ["open", "apply", mutating_verb, "open", "apply"]
+    backend.close()
+
+
+def test_libart_backend_partial_apply_not_cached_without_exact_base(tmp_path):
+    stub = _StubEngine()
+    img = tmp_path / "photo.arw"
+    img.write_bytes(b"raw-v1")
+    arp_a = tmp_path / "a.arp"
+    arp_b = tmp_path / "b.arp"
+    arp_a.write_text("[Exposure]\nCompensation=1\n", encoding="utf-8")
+    arp_b.write_text("[White Balance]\nTemperature=6000\n", encoding="utf-8")
+
+    backend = LibArtBackend(engine_factory=lambda: stub, max_workers=1)
+    with backend.session(img) as eng:
+        eng.run("open", str(img))
+        eng.run("apply", str(arp_a))
+        # Second different partial apply drops exact-base status: neither b nor a is skipped after.
+        eng.run("apply", str(arp_b))
+        eng.run("apply", str(arp_b))
+        eng.run("apply", str(arp_a))
+        # --append also drops exact-base status.
+        eng.run("apply", ":default")
+        eng.run("apply", "--append", str(arp_a))
+        eng.run("apply", str(arp_a))
+        eng.run("apply", str(arp_a))
+        # Restoring an exact base (:default) allows caching a single apply on top of it again.
+        eng.run("apply", ":default")
+        eng.run("apply", ":default")
+        eng.run("apply", str(arp_a))
+        eng.run("apply", str(arp_a))
+
+    assert [c[0] for c in stub.calls] == [
+        "open",
+        "apply",  # a
+        "apply",  # b
+        "apply",  # b (not skipped)
+        "apply",  # a (not skipped)
+        "apply",  # :default
+        "apply",  # --append a
+        "apply",  # a (not skipped)
+        "apply",  # a (not skipped)
+        "apply",  # :default
+        # second :default skipped
+        "apply",  # a on exact :default base
+        # second a skipped
+    ]
+    backend.close()
+
+
+def test_libart_backend_acquire_slot_releases_semaphore_on_file_sig_error(tmp_path, monkeypatch):
+    stub = _StubEngine()
+    img = tmp_path / "photo.arw"
+    img.write_bytes(b"raw")
+    backend = LibArtBackend(engine_factory=lambda: stub, max_workers=1)
+
+    orig_sig = art_backend._file_sig
+    monkeypatch.setattr(art_backend, "_file_sig", lambda _p: (_ for _ in ()).throw(RuntimeError("stat boom")))
+    with pytest.raises(RuntimeError, match="stat boom"):
+        with backend.session(img):
+            pass
+
+    # Permit must have been released: a subsequent session succeeds without deadlocking.
+    monkeypatch.setattr(art_backend, "_file_sig", orig_sig)
+    with backend.session(img) as eng:
+        assert eng.run("get-version") == {"version": "1.26.test"}
+    backend.close()
+
+
+def test_load_artlib_module_serialized_and_skips_publishing_failed_module(tmp_path, monkeypatch):
+    orig = sys.modules.pop("artlib", None)
+    try:
+        broken = tmp_path / "broken_artlib.py"
+        broken.write_text("PARTIAL = 1\nraise RuntimeError('artlib init boom')\n", encoding="utf-8")
+        monkeypatch.setenv("ART_LIBART_PYTHON", str(broken))
+        with pytest.raises(RuntimeError, match="artlib init boom"):
+            load_artlib_module()
+        assert "artlib" not in sys.modules
+
+        count_file = tmp_path / "exec_count.txt"
+        good = tmp_path / "good_artlib.py"
+        good.write_text(
+            textwrap.dedent(f"""
+            import time
+            from pathlib import Path
+            time.sleep(0.05)
+            p = Path({str(count_file)!r})
+            with p.open("a", encoding="utf-8") as f:
+                f.write("x\\n")
+            SENTINEL = object()
+            """),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("ART_LIBART_PYTHON", str(good))
+
+        results: list[Any] = []
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                results.append(load_artlib_module())
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors
+        assert len(results) == 4
+        assert all(r is results[0] for r in results)
+        assert sys.modules.get("artlib") is results[0]
+        assert len(count_file.read_text(encoding="utf-8").splitlines()) == 1
+    finally:
+        sys.modules.pop("artlib", None)
+        if orig is not None:
+            sys.modules["artlib"] = orig
 
 
 def test_region_rect_maps_fractions_inside_frame():
@@ -537,11 +686,152 @@ def test_wire_request_and_response_framing():
     with pytest.raises(BackendError, match="lost"):
         read_wire_response(lambda n: b"")
 
+    assert WIRE_MAX_RESPONSE == 64 << 20
+    # Aggregate output cap across multiple small frames
+    multi = bytearray(b"O 10\n0123456789" b"E 10\nabcdefghij" b"O 10\n0123456789" b"X 0\n")
 
-def test_server_backend_roundtrip_caching_and_errors(tmp_path):
+    def recv_multi(n: int) -> bytes:
+        chunk = bytes(multi[:n])
+        del multi[:n]
+        return chunk
+
+    with pytest.raises(BackendError, match="too large"):
+        read_wire_response(recv_multi, max_bytes=25)
+
+
+def test_win_unix_stream_setsockopt_check_and_single_monotonic_deadline(monkeypatch, tmp_path):
+    sock_path = tmp_path / "w.sock"
+
+    class _FakeWs2:
+        def __init__(self, *, fail_setsockopt: bool = False, connect_err: int = 0) -> None:
+            self.fail_setsockopt = fail_setsockopt
+            self.connect_err = connect_err
+            self.last_error = 0
+            self.sockopts: list[tuple[int, int]] = []
+            self.closed: list[int] = []
+            self.send_calls = 0
+            self.recv_calls = 0
+            self.clock = 100.0
+
+        def socket(self, _af: int, _ty: int, _proto: int) -> int:
+            return 77
+
+        def setsockopt(self, _fd: int, _lvl: int, opt: int, val_ptr: Any, _size: int) -> int:
+            if self.fail_setsockopt:
+                self.last_error = 10022
+                return -1
+            ms = ctypes.cast(val_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value
+            self.sockopts.append((opt, ms))
+            return 0
+
+        def connect(self, _fd: int, _addr: Any, _len: int) -> int:
+            if self.connect_err:
+                self.last_error = self.connect_err
+                return -1
+            self.clock += 0.125
+            return 0
+
+        def send(self, _fd: int, _buf: Any, length: int, _flags: int) -> int:
+            self.send_calls += 1
+            self.clock += 0.125
+            return length
+
+        def recv(self, _fd: int, buf: Any, _length: int, _flags: int) -> int:
+            self.recv_calls += 1
+            self.clock += 0.375
+            buf[0] = b"X"
+            return 1
+
+        def closesocket(self, fd: int) -> int:
+            self.closed.append(fd)
+            return 0
+
+        def WSAGetLastError(self) -> int:
+            return self.last_error
+
+    # 1. setsockopt failure must raise OSError and close socket.
+    ws_fail = _FakeWs2(fail_setsockopt=True)
+    monkeypatch.setattr(art_backend, "_get_ws2", lambda: ws_fail)
+    monkeypatch.setattr(art_backend.time, "monotonic", lambda: ws_fail.clock)
+    with pytest.raises(OSError, match="setsockopt"):
+        art_backend._WinUnixStream(sock_path, timeout=1.0)
+    assert ws_fail.closed == [77]
+
+    # 2. WSAECONNREFUSED maps to ConnectionRefusedError and closes socket.
+    ws_refused = _FakeWs2(connect_err=art_backend._WINSOCK_WSAECONNREFUSED)
+    monkeypatch.setattr(art_backend, "_get_ws2", lambda: ws_refused)
+    monkeypatch.setattr(art_backend.time, "monotonic", lambda: ws_refused.clock)
+    with pytest.raises(ConnectionRefusedError):
+        art_backend._WinUnixStream(sock_path, timeout=1.0)
+    assert ws_refused.closed == [77]
+
+    # 3. Single monotonic deadline shrinks SO_SNDTIMEO / SO_RCVTIMEO and stops once expired.
+    ws_ok = _FakeWs2()
+    monkeypatch.setattr(art_backend, "_get_ws2", lambda: ws_ok)
+    monkeypatch.setattr(art_backend.time, "monotonic", lambda: ws_ok.clock)
+    stream = art_backend._WinUnixStream(sock_path, timeout=0.5)
+    try:
+        stream.sendall(b"hi")  # clock 100.125 -> setsockopt 375ms, advances to 100.25
+        assert stream.recv(1) == b"X"  # clock 100.25 -> setsockopt 250ms, advances to 100.625
+        with pytest.raises(TimeoutError, match="recv timed out"):
+            stream.recv(1)  # clock 100.625 > deadline 100.5 -> raises before calling ws2.recv
+        assert ws_ok.recv_calls == 1
+        timeouts = [ms for _, ms in ws_ok.sockopts]
+        assert timeouts == [500, 500, 375, 250]
+    finally:
+        stream.close()
+    assert ws_ok.closed == [77]
+
+
+def test_server_backend_slow_drip_hits_single_total_deadline():
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "drip.sock"
+        stop_drip = threading.Event()
+
+        class _DripServer(_MockAfUnixServer):
+            def _handle_conn(self, recv: Any, sendall: Any) -> None:
+                # Drain request header+body, then drip 1-byte O frames slowly.
+                buf = bytearray()
+                while b"\n" not in buf:
+                    chunk = recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                nl = buf.index(b"\n")
+                size = int(bytes(buf[:nl]).decode("ascii").split(" ", 1)[1])
+                body = bytearray(buf[nl + 1 :])
+                while len(body) < size:
+                    chunk = recv(size - len(body))
+                    if not chunk:
+                        return
+                    body.extend(chunk)
+                for _ in range(30):
+                    if stop_drip.is_set():
+                        return
+                    try:
+                        sendall(b"O 1\n ")
+                    except OSError:
+                        return
+                    time.sleep(0.06)
+
+        srv = _DripServer(sock, lambda _c, _a: ("", "", 0, False))
+        srv.start()
+        try:
+            client = ServerBackend(sock, timeout=0.22)
+            t0 = time.monotonic()
+            with pytest.raises(BackendTimeout):
+                client.run("ping")
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.2
+        finally:
+            stop_drip.set()
+            srv.stop()
+
+
+def test_server_backend_roundtrip_cross_client_safety_and_errors(tmp_path):
     with _short_socket_dir() as sock_dir:
         sock = Path(sock_dir) / "s.sock"
-        state: dict[str, Any] = {"opened": None, "next_error": None}
+        state: dict[str, Any] = {"opened": None, "applied": None, "next_error": None}
 
         def handler(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
             verb = args[0]
@@ -560,48 +850,63 @@ def test_server_backend_roundtrip_caching_and_errors(tmp_path):
                 state["opened"] = args[1]
                 return json.dumps({"ok": True}) + "\n", "", 0, False
             if verb == "apply":
+                state["applied"] = args[1]
                 return json.dumps({"ok": True}) + "\n", "", 0, False
             if verb == "get-info":
-                info = {"full_width": 4000, "full_height": 3000}
+                info = {"full_width": 4000, "full_height": 3000, "opened": state["opened"], "applied": state["applied"]}
                 return json.dumps({"ok": True, "result": info}) + "\n", "", 0, False
             if verb == "quit":
                 return json.dumps({"ok": True}) + "\n", "", 0, True
             return json.dumps({"ok": False, "error": f"unknown command: {verb}"}) + "\n", "", 1, False
 
         assert not ServerBackend.is_running(sock)
+        assert ServerBackend.probe(sock) == "stopped"
         srv = _MockAfUnixServer(sock, handler)
         srv.start()
         try:
             assert ServerBackend.is_running(sock)
+            assert ServerBackend.probe(sock) == "running"
             backend = ServerBackend(sock, timeout=5.0)
             assert isinstance(backend, ArtBackend)
             assert backend.max_workers == 1
             assert backend.run("get-version") == {"version": "1.26.server"}
 
-            img = tmp_path / "photo.arw"
-            img.write_bytes(b"raw-v1")
-            arp = tmp_path / "p.arp"
-            arp.write_text("[Exposure]\nCompensation=0\n", encoding="utf-8")
+            img_a = tmp_path / "photo_a.arw"
+            img_b = tmp_path / "photo_b.arw"
+            img_a.write_bytes(b"raw-a-v1")
+            img_b.write_bytes(b"raw-b-v1")
+            arp_a = tmp_path / "a.arp"
+            arp_b = tmp_path / "b.arp"
+            arp_a.write_text("[Exposure]\nCompensation=0\n", encoding="utf-8")
+            arp_b.write_text("[Exposure]\nCompensation=2\n", encoding="utf-8")
 
-            with backend.session(img) as eng:
-                assert eng.run("open", str(img)) == {}
-                assert eng.run("apply", str(arp)) == {}
-                assert eng.run("get-info") == {"full_width": 4000, "full_height": 3000}
-                # Same-instance repeat skips open & apply.
-                assert eng.run("open", str(img)) == {}
-                assert eng.run("apply", str(arp)) == {}
+            with backend.session(img_a) as eng:
+                assert eng.run("open", str(img_a)) == {}
+                assert eng.run("apply", str(arp_a)) == {}
+                info = eng.run("get-info")
+                assert info["opened"] == str(img_a) and info["applied"] == str(arp_a)
 
-            verbs = [args[0] for _, args in srv.requests]
-            assert verbs.count("open") == 1
-            assert verbs.count("apply") == 1
-
-            # Cross-invocation caching: a brand-new ServerBackend sees `img` already open via get-files!
+            # A second client switches the shared daemon to img_b + arp_b.
             backend2 = ServerBackend(sock, timeout=5.0)
-            with backend2.session(img) as eng:
-                assert eng.run("open", str(img)) == {}
-                assert eng.run("get-info") == {"full_width": 4000, "full_height": 3000}
-            verbs_after = [args[0] for _, args in srv.requests]
-            assert verbs_after.count("open") == 1
+            with backend2.session(img_b) as eng:
+                assert eng.run("open", str(img_b)) == {}
+                assert eng.run("apply", str(arp_b)) == {}
+
+            # First client MUST NOT skip open/apply based on stale local state.
+            with backend.session(img_a) as eng:
+                assert eng.run("open", str(img_a)) == {}
+                assert eng.run("apply", str(arp_a)) == {}
+                info = eng.run("get-info")
+                assert info["opened"] == str(img_a) and info["applied"] == str(arp_a)
+
+            # Replacing img_a on disk and opening from a new client also always issues open.
+            img_a.write_bytes(b"raw-a-v2-replaced")
+            opens_before = sum(1 for _, a in srv.requests if a[0] == "open")
+            backend3 = ServerBackend(sock, timeout=5.0)
+            with backend3.session(img_a) as eng:
+                assert eng.run("open", str(img_a)) == {}
+            opens_after = sum(1 for _, a in srv.requests if a[0] == "open")
+            assert opens_after == opens_before + 1
 
             # Error mapping
             with pytest.raises(BackendUnsupported):
@@ -677,6 +982,8 @@ def fake_art_script(tmp_path):
     script.write_text(
         textwrap.dedent("""
         import json, sys, time
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
         assert sys.argv[1] == "--cmd", sys.argv
         verb, rest = sys.argv[2], sys.argv[3:]
         if verb == "get-version":

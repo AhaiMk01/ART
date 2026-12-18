@@ -648,3 +648,141 @@ def test_server_start_status_stop_lifecycle(tmp_path, monkeypatch, capsys):
         finally:
             for s in servers:
                 s.stop()
+
+
+def test_server_status_and_stop_distinguish_busy_from_stopped(tmp_path, monkeypatch, capsys):
+    import json
+    import time
+
+    from test_backend import _MockAfUnixServer, _short_socket_dir
+
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "b.sock"
+        monkeypatch.setenv("ART_AXI_HOME", str(tmp_path / "state"))
+        monkeypatch.setenv("ART_SERVER_SOCKET", str(sock))
+
+        def slow_handler(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
+            verb = args[0]
+            if verb == "ping":
+                time.sleep(0.35)
+                return json.dumps({"ok": True, "result": "pong"}) + "\n", "", 0, False
+            if verb == "quit":
+                time.sleep(0.35)
+                return json.dumps({"ok": True}) + "\n", "", 0, False
+            return json.dumps({"ok": True}) + "\n", "", 0, False
+
+        srv = _MockAfUnixServer(sock, slow_handler)
+        srv.start()
+        try:
+            # Busy server (ping times out) reports `busy`, NOT `stopped`.
+            code = cli.run(["server", "status", "--timeout", "0.15"])
+            out = capsys.readouterr().out
+            assert code == 0, out
+            assert "server: busy" in out and "server: stopped" not in out
+
+            # Stop on a server too busy to answer quit reports `busy` error, NOT `stopped`/`not running`.
+            code = cli.run(["server", "stop", "--timeout", "0.15"])
+            out = capsys.readouterr().out
+            assert code == 1, out
+            assert "code: busy" in out and "not running" not in out
+        finally:
+            srv.stop()
+
+        # When initial ping times out (0.65s > 0.5s probe) so server appears busy,
+        # `stop --timeout 2.0` still sends `quit` and shuts it down cleanly.
+        sock2 = Path(sock_dir) / "b2.sock"
+        monkeypatch.setenv("ART_SERVER_SOCKET", str(sock2))
+
+        def busy_ping_fast_quit(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
+            verb = args[0]
+            if verb == "ping":
+                time.sleep(0.65)
+                return json.dumps({"ok": True, "result": "pong"}) + "\n", "", 0, False
+            if verb == "quit":
+                return json.dumps({"ok": True}) + "\n", "", 0, True
+            return json.dumps({"ok": True}) + "\n", "", 0, False
+
+        srv2 = _MockAfUnixServer(sock2, busy_ping_fast_quit)
+        srv2.start()
+        try:
+            code = cli.run(["server", "stop", "--timeout", "2.0"])
+            out = capsys.readouterr().out
+            assert code == 0, out
+            assert "server: stopped" in out
+        finally:
+            srv2.stop()
+
+
+def test_server_start_reaps_child_on_timeout_early_exit_and_race_loss(tmp_path, monkeypatch, capsys):
+    import json
+
+    from test_backend import _MockAfUnixServer, _short_socket_dir
+
+    from art_mcp.axi import server as axi_server
+
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "r.sock"
+        monkeypatch.setenv("ART_AXI_HOME", str(tmp_path / "state"))
+        monkeypatch.setenv("ART_SERVER_SOCKET", str(sock))
+        monkeypatch.setattr(axi_server, "find_art_cli", lambda *a, **kw: tmp_path / "ART-cli")
+
+        class _TrackedProc:
+            def __init__(self, rc: int | None) -> None:
+                self.pid = 51515
+                self._rc = rc
+                self.terminated = False
+                self.waited = False
+
+            def poll(self) -> int | None:
+                return self._rc
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._rc = -15
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.waited = True
+                return self._rc if self._rc is not None else 0
+
+        # 1. Startup timeout -> terminate() AND wait() called so no zombie/orphan remains.
+        stuck = _TrackedProc(None)
+        monkeypatch.setattr(axi_server, "_spawn_detached", lambda _cmd, _env: stuck)
+        code = cli.run(["server", "start", "--timeout", "0.12"])
+        out = capsys.readouterr().out
+        assert code == 1 and "code: timeout" in out
+        assert stuck.terminated and stuck.waited
+
+        # 2. Early exit with no other server -> server_failed AND wait() reaps child.
+        dead = _TrackedProc(2)
+        monkeypatch.setattr(axi_server, "_spawn_detached", lambda _cmd, _env: dead)
+        code = cli.run(["server", "start", "--timeout", "0.5"])
+        out = capsys.readouterr().out
+        assert code == 1 and "code: server_failed" in out and "status 2" in out
+        assert dead.waited
+
+        # 3. Race loss: child exits while another server wins the socket -> reaped & already running.
+        def handler(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
+            if args[0] == "ping":
+                return json.dumps({"ok": True, "result": "pong"}) + "\n", "", 0, False
+            return json.dumps({"ok": True}) + "\n", "", 0, False
+
+        winner: list[_MockAfUnixServer] = []
+        loser = _TrackedProc(1)
+
+        def race_spawn(_cmd: list[str], _env: dict[str, str]) -> _TrackedProc:
+            srv = _MockAfUnixServer(sock, handler)
+            srv.start()
+            winner.append(srv)
+            return loser
+
+        monkeypatch.setattr(axi_server, "_spawn_detached", race_spawn)
+        try:
+            code = cli.run(["server", "start", "--timeout", "1.0"])
+            out = capsys.readouterr().out
+            assert code == 0, out
+            assert "already running (no-op)" in out
+            assert str(loser.pid) not in out
+            assert loser.waited
+        finally:
+            for s in winner:
+                s.stop()

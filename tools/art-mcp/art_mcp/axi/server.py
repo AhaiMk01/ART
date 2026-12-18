@@ -12,7 +12,13 @@ from typing import Any
 
 from art_mcp.axi.core import Context, Failure, Parser
 from art_mcp.axi.output import shown
-from art_mcp.backend import BackendError, ServerBackend, default_server_socket, find_art_cli
+from art_mcp.backend import (
+    BackendError,
+    BackendTimeout,
+    ServerBackend,
+    default_server_socket,
+    find_art_cli,
+)
 
 DEFAULT_START_TIMEOUT = 15.0
 DEFAULT_STOP_TIMEOUT = 5.0
@@ -100,12 +106,50 @@ def _spawn_detached(cmd: list[str], env: dict[str, str]) -> subprocess.Popen[byt
     return subprocess.Popen(cmd, **kwargs)
 
 
+def _reap_child(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate and wait on a child process so no zombie or orphan remains."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    wait = getattr(proc, "wait", None)
+    if wait is None:
+        return
+    try:
+        wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        kill = getattr(proc, "kill", None)
+        if kill is not None:
+            try:
+                kill()
+            except OSError:
+                pass
+        try:
+            wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    except OSError:
+        pass
+
+
 def _run_status(ctx: Context, sock: Path) -> dict[str, Any]:
-    if not ServerBackend.is_running(sock, timeout=1.0):
+    probe_timeout = ctx.timeout if ctx.timeout is not None else 1.0
+    state = ServerBackend.probe(sock, timeout=probe_timeout)
+    if state == "stopped":
         return {
             "server": "stopped",
             "socket": _show_socket(sock),
             "help": ["art-axi server start"],
+        }
+    if state == "busy":
+        return {
+            "server": "busy",
+            "socket": _show_socket(sock),
+            "help": [
+                "server is running but busy processing another command; retry `art-axi server status`",
+                "art-axi server stop",
+            ],
         }
     out: dict[str, Any] = {"server": "running", "socket": _show_socket(sock)}
     client = ServerBackend(sock, timeout=ctx.timeout or 5.0)
@@ -126,9 +170,16 @@ def _run_status(ctx: Context, sock: Path) -> dict[str, Any]:
 
 
 def _run_start(ctx: Context, sock: Path) -> dict[str, Any]:
-    if ServerBackend.is_running(sock, timeout=0.5):
+    initial = ServerBackend.probe(sock, timeout=0.5)
+    if initial == "running":
         return {
             "server": "already running (no-op)",
+            "socket": _show_socket(sock),
+            "help": ["art-axi server status", "art-axi server stop"],
+        }
+    if initial == "busy":
+        return {
+            "server": "already running (busy)",
             "socket": _show_socket(sock),
             "help": ["art-axi server status", "art-axi server stop"],
         }
@@ -156,27 +207,48 @@ def _run_start(ctx: Context, sock: Path) -> dict[str, Any]:
 
     wait_s = ctx.timeout if ctx.timeout is not None else DEFAULT_START_TIMEOUT
     deadline = time.monotonic() + max(0.1, wait_s)
-    while time.monotonic() < deadline:
-        if ServerBackend.is_running(sock, timeout=0.5):
-            return {
-                "server": "started",
-                "pid": proc.pid,
-                "socket": _show_socket(sock),
-                "help": ["art-axi server status", "art-axi server stop"],
-            }
-        rc = proc.poll()
-        if rc is not None:
-            raise Failure(
-                f"ART-cli --server exited early with status {rc}",
-                ["verify your ART build with `ART-cli --server -V`"],
-                "server_failed",
-            )
-        time.sleep(_POLL_INTERVAL)
-
     try:
-        proc.terminate()
-    except OSError:
-        pass
+        while time.monotonic() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                _reap_child(proc)
+                if ServerBackend.probe(sock, timeout=0.5) in ("running", "busy"):
+                    return {
+                        "server": "already running (no-op)",
+                        "socket": _show_socket(sock),
+                        "help": ["art-axi server status", "art-axi server stop"],
+                    }
+                raise Failure(
+                    f"ART-cli --server exited early with status {rc}",
+                    ["verify your ART build with `ART-cli --server -V`"],
+                    "server_failed",
+                )
+            if ServerBackend.probe(sock, timeout=0.5) == "running":
+                if proc.poll() is not None:
+                    _reap_child(proc)
+                    return {
+                        "server": "already running (no-op)",
+                        "socket": _show_socket(sock),
+                        "help": ["art-axi server status", "art-axi server stop"],
+                    }
+                return {
+                    "server": "started",
+                    "pid": proc.pid,
+                    "socket": _show_socket(sock),
+                    "help": ["art-axi server status", "art-axi server stop"],
+                }
+            time.sleep(_POLL_INTERVAL)
+    except BaseException:
+        _reap_child(proc)
+        raise
+
+    _reap_child(proc)
+    if ServerBackend.probe(sock, timeout=0.5) in ("running", "busy"):
+        return {
+            "server": "already running (no-op)",
+            "socket": _show_socket(sock),
+            "help": ["art-axi server status", "art-axi server stop"],
+        }
     raise Failure(
         f"ART-cli --server did not respond on {_show_socket(sock)} within {wait_s:g}s",
         ["retry with --timeout <seconds>"],
@@ -185,24 +257,46 @@ def _run_start(ctx: Context, sock: Path) -> dict[str, Any]:
 
 
 def _run_stop(ctx: Context, sock: Path) -> dict[str, Any]:
-    if not ServerBackend.is_running(sock, timeout=0.5):
+    probe_timeout = min(ctx.timeout, 0.5) if ctx.timeout is not None else 0.5
+    state = ServerBackend.probe(sock, timeout=probe_timeout)
+    if state == "stopped":
         return {
             "server": "not running (no-op)",
             "socket": _show_socket(sock),
         }
-    client = ServerBackend(sock, timeout=ctx.timeout or 10.0)
+    quit_timeout = ctx.timeout if ctx.timeout is not None else 10.0
+    client = ServerBackend(sock, timeout=quit_timeout)
     try:
         client.run("quit")
+    except BackendTimeout as e:
+        raise Failure(
+            f"ART-cli --server on {_show_socket(sock)} is busy and did not accept `quit` within {quit_timeout:g}s",
+            ["retry `art-axi server stop --timeout <seconds>`", "check `art-axi server status`"],
+            "busy",
+        ) from e
     except BackendError as e:
-        if ServerBackend.is_running(sock, timeout=0.5):
+        after_err = ServerBackend.probe(sock, timeout=0.5)
+        if after_err == "busy":
+            raise Failure(
+                f"ART-cli --server on {_show_socket(sock)} is busy: {e}",
+                ["retry `art-axi server stop --timeout <seconds>`", "check `art-axi server status`"],
+                "busy",
+            ) from e
+        if after_err == "running":
             raise Failure(f"cannot stop ART-cli --server: {e}", code="server_failed") from e
 
     wait_s = min(ctx.timeout, 10.0) if ctx.timeout is not None else DEFAULT_STOP_TIMEOUT
     deadline = time.monotonic() + max(0.1, wait_s)
     while time.monotonic() < deadline:
-        if not ServerBackend.is_running(sock, timeout=0.2):
+        if ServerBackend.probe(sock, timeout=0.2) == "stopped":
             return {"server": "stopped", "socket": _show_socket(sock)}
         time.sleep(_POLL_INTERVAL)
+    if ServerBackend.probe(sock, timeout=0.2) == "busy":
+        raise Failure(
+            f"ART-cli --server on {_show_socket(sock)} is busy and did not exit within {wait_s:g}s",
+            ["check `art-axi server status`"],
+            "busy",
+        )
     raise Failure(
         f"ART-cli --server on {_show_socket(sock)} did not exit within {wait_s:g}s",
         ["check `art-axi server status`"],
