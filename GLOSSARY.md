@@ -31,13 +31,9 @@ _Avoid_: Passthrough, key edit, patch
 ## MCP servers
 
 **Render server**:
-The MCP server that processes images headlessly, without a running ART window, and inspects a single image's metadata and processing profile.
+The MCP server that processes images headlessly in-process via `libART` (`ServerCore` / `EditSession`), without a running ART window, and inspects images' metadata and processing profiles.
 _Avoid_: Headless server, batch server, CLI server
 
 **Live server**:
-The MCP server that controls a running ART editor, reading and changing the image currently open in it.
+The MCP server that controls a running ART editor via official `ART --cmd`, reading and changing the images open in it.
 _Avoid_: GUI server, remote control, editor server
-
-**Control channel**:
-The local connection a running ART editor opens, when the user enables it, so the Live server can read and change the images open in it.
-_Avoid_: IPC, remote API, bridge, socket
