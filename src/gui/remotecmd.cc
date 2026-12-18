@@ -206,8 +206,11 @@ public:
         case art::engine::SpotStatus::OK:
             return true;
         case art::engine::SpotStatus::OUT_OF_FRAME:
-            err = Glib::ustring::compose(
-                "a spot is outside the %1x%2 frame", res.width, res.height);
+            err = res.error.empty()
+                      ? Glib::ustring::compose(
+                            "a spot is outside the %1x%2 frame", res.width,
+                            res.height)
+                      : Glib::ustring(res.error);
             return false;
         case art::engine::SpotStatus::FAILED:
             err = res.error.empty() ? "spot sampling failed" : res.error;
@@ -480,25 +483,38 @@ void cmd_open(Ctx &c, Args &a)
     }
     auto reply = c.reply;
     auto win = c.win;
-    auto open_panels = win->getEditorPanels();
-    const bool already_active =
-        !open_panels.empty() && open_panels[0]->getFileName() == f;
-    if (!already_active && !win->selectEditorPanel(f)) {
-        // dirBrowser->open() takes the file name relative to the directory
-        win->fpanel->dirBrowser->open(Glib::path_get_dirname(f),
-                                      Glib::path_get_basename(f));
-    }
-    poll_until(
-        [reply, win, f]() {
-            auto v = win->getEditorPanels();
-            if (!v.empty() && v[0]->getFileName() == f &&
-                v[0]->isReadyForRemote()) {
-                reply->ok();
-                return true;
+    if (!win->selectEditorPanel(f)) {
+        auto open_panels = win->getEditorPanels();
+        const bool already_open =
+            !open_panels.empty() && open_panels[0]->getFileName() == f;
+        if (already_open) {
+            if (!simpleEditor && win->epanel && open_panels[0] == win->epanel) {
+                win->SetEditorCurrent();
             }
-            return false;
-        },
-        [reply]() { reply->fail("timeout while opening the file"); }, 60);
+        } else {
+            if (!win->fpanel) {
+                throw std::runtime_error(
+                    "cannot open a file in this editor mode");
+            }
+            // dirBrowser->open() takes the file name relative to the directory
+            win->fpanel->dirBrowser->open(Glib::path_get_dirname(f),
+                                          Glib::path_get_basename(f));
+        }
+    }
+    const auto attempt = [reply, win, f]() -> bool {
+        auto v = win->getEditorPanels();
+        if (!v.empty() && v[0]->getFileName() == f &&
+            v[0]->isReadyForRemote()) {
+            reply->ok();
+            return true;
+        }
+        return false;
+    };
+    if (!attempt()) {
+        poll_until(
+            attempt,
+            [reply]() { reply->fail("timeout while opening the file"); }, 60);
+    }
 }
 
 void cmd_save(Ctx &c, Args &a)
@@ -508,24 +524,42 @@ void cmd_save(Ctx &c, Args &a)
     }
     auto win = c.win;
     auto reply = c.reply;
-    if (win->getEditorPanels().empty()) {
+    auto initial_panels = win->getEditorPanels();
+    if (initial_panels.empty()) {
         throw std::runtime_error("no image is open in the editor");
     }
-    const auto attempt = [reply, win]() -> bool {
+    EditorPanel *const target_ep = initial_panels[0];
+    const Glib::ustring target_image = target_ep->getFileName();
+    if (target_image.empty()) {
+        throw std::runtime_error("no image is open in the editor");
+    }
+    const auto attempt = [reply, win, target_ep, target_image]() -> bool {
         auto v = win->getEditorPanels();
-        if (v.empty() || !v[0]->isReadyForRemote()) {
-            return false;
-        }
-        EditorPanel *ep = v[0];
-        const auto image = ep->getFileName();
-        if (!Glib::file_test(image, Glib::FILE_TEST_IS_REGULAR)) {
-            reply->fail(image + " no longer exists; nothing was saved");
+        auto it = std::find(v.begin(), v.end(), target_ep);
+        if (it == v.end() || target_ep->getFileName() != target_image) {
+            reply->fail("the editor changed before the image could be saved");
             return true;
         }
-        ep->saveProfile();
+        if (!target_ep->isReadyForRemote()) {
+            return false;
+        }
+        if (!Glib::file_test(target_image, Glib::FILE_TEST_IS_REGULAR)) {
+            reply->fail(target_image + " no longer exists; nothing was saved");
+            return true;
+        }
+        if (!target_ep->saveProfile()) {
+            const auto sidecar = options.saveParamsFile
+                                     ? options.getParamFile(target_image)
+                                     : Glib::ustring();
+            reply->fail(sidecar.empty()
+                            ? "cannot save processing parameters for " +
+                                  target_image
+                            : "cannot write " + sidecar);
+            return true;
+        }
         remote::json::Value r = remote::json::Value::object();
         if (options.saveParamsFile) {
-            const auto sidecar = options.getParamFile(image);
+            const auto sidecar = options.getParamFile(target_image);
             if (!Glib::file_test(sidecar, Glib::FILE_TEST_IS_REGULAR)) {
                 reply->fail("ART did not write " + sidecar);
                 return true;
@@ -575,6 +609,10 @@ void cmd_queue_start(Ctx &c, Args &a)
         throw std::runtime_error("usage: queue-start");
     }
     auto *panel = c.win->getBatchQueuePanel();
+    if (!panel || !panel->getBatchQueue()) {
+        c.reply->fail("batch queue is not available in this mode");
+        return;
+    }
     bool running = false;
     panel->getBatchQueue()->entryStatuses(running);
     const bool already = running;
@@ -595,6 +633,10 @@ void cmd_queue_status(Ctx &c, Args &a)
         throw std::runtime_error("usage: queue-status");
     }
     auto *panel = c.win->getBatchQueuePanel();
+    if (!panel || !panel->getBatchQueue()) {
+        c.reply->fail("batch queue is not available in this mode");
+        return;
+    }
     bool running = false;
     remote::json::Value list = remote::json::Value::array();
     for (const auto &e : panel->getBatchQueue()->entryStatuses(running)) {

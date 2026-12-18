@@ -117,6 +117,53 @@ private:
     std::vector<unsigned char> data_;
 };
 
+std::string canonical_path_for_compare(const Glib::ustring &path)
+{
+    if (path.empty()) {
+        return {};
+    }
+    char *canon = g_canonicalize_filename(path.c_str(), nullptr);
+    std::string s = canon ? canon : path.raw();
+    g_free(canon);
+    const std::string resolved = utils::resolveSymlinks(s);
+    if (resolved != s) {
+        char *canon2 = g_canonicalize_filename(resolved.c_str(), nullptr);
+        if (canon2) {
+            s = canon2;
+            g_free(canon2);
+        } else {
+            s = resolved;
+        }
+    }
+#if defined(WIN32) || defined(_WIN32)
+    for (char &ch : s) {
+        if (ch == '/') {
+            ch = '\\';
+        }
+    }
+    gchar *folded = g_utf8_casefold(s.c_str(), -1);
+    if (folded) {
+        s = folded;
+        g_free(folded);
+    }
+#else
+    char *rp = realpath(s.c_str(), nullptr);
+    if (rp) {
+        s = rp;
+        free(rp);
+    } else {
+        const std::string dir = Glib::path_get_dirname(s);
+        const std::string base = Glib::path_get_basename(s);
+        char *rdir = realpath(dir.c_str(), nullptr);
+        if (rdir) {
+            s = Glib::build_filename(rdir, base);
+            free(rdir);
+        }
+    }
+#endif
+    return s;
+}
+
 } // namespace
 
 
@@ -692,7 +739,29 @@ bool EditSession::stageStats(const eng::StageStatsRequest &req,
         return false;
     }
     if (!req.imagePath.empty()) {
-        const Glib::ustring dir = Glib::path_get_dirname(req.imagePath);
+        const Glib::ustring preview_path(req.imagePath);
+        const std::string preview_canon =
+            canonical_path_for_compare(preview_path);
+        if (preview_canon == canonical_path_for_compare(fname_)) {
+            err = "cannot overwrite the input file: " + preview_path;
+            return false;
+        }
+        if (!sidecar_.empty() &&
+            preview_canon == canonical_path_for_compare(sidecar_)) {
+            err = "cannot overwrite the sidecar file: " + preview_path;
+            return false;
+        }
+        if (Glib::file_test(preview_path, Glib::FILE_TEST_IS_DIR)) {
+            err = preview_path + " is a directory";
+            return false;
+        }
+        if (!req.overwritePreview &&
+            (Glib::file_test(preview_path, Glib::FILE_TEST_EXISTS) ||
+             Glib::file_test(preview_path, Glib::FILE_TEST_IS_SYMLINK))) {
+            err = preview_path + " already exists (use --overwrite)";
+            return false;
+        }
+        const Glib::ustring dir = Glib::path_get_dirname(preview_path);
         if (!Glib::file_test(dir, Glib::FILE_TEST_IS_DIR)) {
             err = "no such directory: " + dir;
             return false;

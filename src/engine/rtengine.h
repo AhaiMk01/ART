@@ -791,6 +791,7 @@ struct StageStatsRequest {
     // through the sRGB curve, no colour management. A view of the data, not
     // a rendering.
     std::string imagePath;
+    bool overwritePreview = false;
 };
 
 struct StageChannelStats {

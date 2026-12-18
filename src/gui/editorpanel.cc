@@ -1589,23 +1589,24 @@ void EditorPanel::close()
     openThm = nullptr;
 }
 
-void EditorPanel::saveProfile(bool async)
+bool EditorPanel::saveProfile(bool async)
 {
     if (!ipc || !openThm) {
-        return;
+        return false;
     }
 
     if (autosave_conn_.connected()) {
         autosave_conn_.disconnect();
     }
 
+    bool ok = false;
     // If the file was deleted, do not generate ghost entries
     if (Glib::file_test(fname, Glib::FILE_TEST_EXISTS)) {
         ProcParams params;
         ipc->getParams(&params);
 
         // Will update both the cached and sidecar files if necessary
-        openThm->saveProcParams(FullPartialProfile(params), EDITOR, async);
+        ok = openThm->saveProcParams(FullPartialProfile(params), EDITOR, async);
     }
 
     if (options.sidecar_autosave_interval > 0) {
@@ -1613,6 +1614,7 @@ void EditorPanel::saveProfile(bool async)
             sigc::mem_fun(*this, &EditorPanel::autosave),
             options.sidecar_autosave_interval * 60000);
     }
+    return ok;
 }
 
 Glib::ustring EditorPanel::getShortName()

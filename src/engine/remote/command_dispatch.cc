@@ -26,6 +26,8 @@
 #include "../utils/version.h"
 #include "../../gui/options.h"
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -75,12 +77,17 @@ bool take_option(Args &args, const Glib::ustring &name, Glib::ustring &value)
 
 bool parse_int(const Glib::ustring &s, int &out)
 {
-    char *end = nullptr;
-    long v = strtol(s.c_str(), &end, 10);
-    if (s.empty() || *end) {
+    if (s.empty()) {
         return false;
     }
-    out = int(v);
+    char *end = nullptr;
+    errno = 0;
+    long v = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end || errno == ERANGE ||
+        v < INT_MIN || v > INT_MAX) {
+        return false;
+    }
+    out = static_cast<int>(v);
     return true;
 }
 
@@ -684,8 +691,8 @@ void cmd_sample_spots(Context &c, Args &a)
     if (a.size() < 4 || (a.size() - 2) % 2 != 0) {
         throw std::runtime_error(usage);
     }
-    if (!parse_int(a[0], req.size) || req.size < 1) {
-        throw std::runtime_error("SIZE must be an integer >= 1");
+    if (!parse_int(a[0], req.size) || req.size < 1 || req.size > 256) {
+        throw std::runtime_error("SIZE must be an integer from 1 to 256");
     }
     if (a[1] == "working") {
         req.space = SpotSpace::WORKING;
@@ -725,7 +732,7 @@ void cmd_stage_stats(Context &c, Args &a)
 {
     const char *usage =
         "usage: stage-stats [--stage converted] [--bins N] [--maxsize N] "
-        "[--region X0,Y0,X1,Y1] [--preview OUT.jpg]";
+        "[--region X0,Y0,X1,Y1] [--preview OUT.jpg] [--overwrite]";
     StageStatsRequest req;
     Glib::ustring stage_val, bins_val, maxsize_val, region_val, preview_val;
     if (take_option(a, "--stage", stage_val)) {
@@ -778,6 +785,7 @@ void cmd_stage_stats(Context &c, Args &a)
         }
         req.imagePath = abspath(preview_val, c.cwd).raw();
     }
+    req.overwritePreview = take_flag(a, "--overwrite");
     for (auto &x : a) {
         if (x.compare(0, 2, "--") == 0) {
             throw std::runtime_error("unknown option: " + x);

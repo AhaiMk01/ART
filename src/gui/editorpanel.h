@@ -160,7 +160,9 @@ public:
     // are written by a background thread, which is what to use when the caller
     // must not wait for the file system (see Thumbnail::saveProcParams()); the
     // callers that need the files to be there right away must not.
-    void saveProfile(bool async = false);
+    // Returns false if no image is open, the source file is missing, or a
+    // synchronous parameter write failed.
+    bool saveProfile(bool async = false);
     Glib::ustring getShortName();
     Glib::ustring getFileName();
     // Spot values as the film negative pickers read them (frame pixels);

@@ -22,6 +22,7 @@
 #include <limits>
 
 #include <cmath>
+#include <glibmm/fileutils.h>
 #include <iostream>
 #include <locale>
 #include <sstream>
@@ -792,6 +793,17 @@ SpotStatus checkSpots(int fw, int fh, const SpotRequest &req,
 {
     res.width = fw;
     res.height = fh;
+    res.error.clear();
+    if (req.size < 1 || req.size > 256) {
+        res.error = "spot size must be from 1 to 256";
+        return SpotStatus::FAILED;
+    }
+    if (req.size > fw || req.size > fh) {
+        res.error = "spot size " + std::to_string(req.size) +
+                    " exceeds the frame " + std::to_string(fw) + "x" +
+                    std::to_string(fh);
+        return SpotStatus::OUT_OF_FRAME;
+    }
     for (auto &p : req.pos) {
         if (p.first < 0 || p.first >= fw || p.second < 0 || p.second >= fh) {
             res.error = "spot (" + std::to_string(p.first) + "," +
@@ -1397,6 +1409,12 @@ bool filmStageStats(Imagefloat *img, const ProcParams &params,
                     "0 <= y0 < y1 <= 1";
         return false;
     }
+    if (!req.imagePath.empty() && !req.overwritePreview &&
+        (Glib::file_test(req.imagePath, Glib::FILE_TEST_EXISTS) ||
+         Glib::file_test(req.imagePath, Glib::FILE_TEST_IS_SYMLINK))) {
+        res.error = req.imagePath + " already exists (use --overwrite)";
+        return false;
+    }
     res.w = params.filmNegative.cineonReferenceWhite;
     res.lo = -6553.5;
     res.hi = 131070.0;
@@ -1501,6 +1519,12 @@ bool filmStageStats(Imagefloat *img, const ProcParams &params,
                     *dst[c] = static_cast<unsigned char>(u * 255.0 + 0.5);
                 }
             }
+        }
+        if (!req.overwritePreview &&
+            (Glib::file_test(req.imagePath, Glib::FILE_TEST_EXISTS) ||
+             Glib::file_test(req.imagePath, Glib::FILE_TEST_IS_SYMLINK))) {
+            res.error = req.imagePath + " already exists (use --overwrite)";
+            return false;
         }
         if (view.saveAsJPEG(req.imagePath, 92) != IMIO_SUCCESS) {
             res.error = "cannot write the stage image " + req.imagePath;

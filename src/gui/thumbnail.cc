@@ -780,9 +780,10 @@ bool Thumbnail::paramFilesExist() const
                            Glib::FILE_TEST_EXISTS);
 }
 
-void Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
+bool Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
                                bool async)
 {
+    bool ok = true;
     {
         MyMutex::MyLock lock(mutex);
         ProcParams tmp = pparams.master;
@@ -791,6 +792,12 @@ void Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
         if (pparams.master != tmp) {
             cfs.recentlySaved = false;
             pparamsDirty_ = true;
+        }
+
+        if (!async) {
+            // Wait for any in-flight background write before checking disk
+            // state or overwriting it synchronously.
+            writer().wait(fname.raw());
         }
 
         // The parameters can already be here (and equal to pp) without having
@@ -802,7 +809,7 @@ void Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
             // everything is already on disk: don't touch the files (which can
             // be slow), and don't make the listeners throw away and regenerate
             // the thumbnail
-            return;
+            return true;
         }
 
         // do not update rank, colorlabel and inTrash
@@ -815,13 +822,14 @@ void Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
         if (async) {
             updateCacheAsync();
         } else {
-            updateCache();
+            ok = updateCache();
         }
     } // end of mutex lock
 
     for (size_t i = 0; i < listeners.size(); i++) {
         listeners[i]->procParamsChanged(this, whoChangedIt);
     }
+    return ok;
 }
 
 void Thumbnail::updateCacheAsync()
@@ -1385,7 +1393,7 @@ void Thumbnail::saveThumbnail()
  * the cache folder, i.e. some General, DateTime, ExifInfo, File info and
  * ExtraRawInfo,
  */
-void Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
+bool Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
 {
     // a background write started earlier must not complete after (and so
     // overwrite) this one
@@ -1405,15 +1413,32 @@ void Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
         !Glib::file_test(getCacheFileName("profiles", paramFileExtension),
                          Glib::FILE_TEST_EXISTS);
 
+    bool ok = true;
     if (updatePParams && pparamsValid &&
         (pparamsDirty_ || sidecar_missing || cache_missing)) {
-        if (pparams.save(
+        int err = 0;
+        if (options.saveParamsFile && options.saveParamsCache) {
+            // Write sidecar and cache separately so a sidecar write failure is
+            // not masked by a successful cache write (ProcParamsWithSnapshots::
+            // save() combines two targets with bitwise AND).
+            const int err_sidecar = pparams.save(
+                cachemgr->getProgressListener(), options.getParamFile(fname));
+            const int err_cache = pparams.save(
+                cachemgr->getProgressListener(),
+                getCacheFileName("profiles", paramFileExtension));
+            err = (err_sidecar != 0 || err_cache != 0) ? 1 : 0;
+        } else {
+            err = pparams.save(
                 cachemgr->getProgressListener(),
                 options.saveParamsFile ? options.getParamFile(fname) : "",
                 options.saveParamsCache
                     ? getCacheFileName("profiles", paramFileExtension)
-                    : "") == 0) {
+                    : "");
+        }
+        if (err == 0) {
             pparamsDirty_ = false;
+        } else {
+            ok = false;
         }
     }
 
@@ -1424,6 +1449,8 @@ void Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
     if (updatePParams && pparamsValid) {
         saveMetadata();
     }
+
+    return ok;
 }
 
 Thumbnail::~Thumbnail()
