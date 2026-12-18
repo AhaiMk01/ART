@@ -6,7 +6,7 @@ Engine coverage lives in test_integration_film_negative.py (needs ART_DIR).
 
 Profile method selection is implemented only in C++:
 ProcParams::load and KeyFilePartialProfile::applyTo in
-src/engine/procparams.cc. tools/mcp keyfile loading does not mirror that
+src/engine/procparams.cc. tools/art-mcp keyfile loading does not mirror that
 rule, so the sidecar cases below only lock the fixture files a human or
 art-cli can load. They do not pretend a Python merge selected the method.
 """

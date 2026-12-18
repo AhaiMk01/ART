@@ -36,7 +36,7 @@ From [Implementation language and SDK](https://github.com/AhaiMk01/ART/issues/7)
 - **Language / SDK:** Python >= 3.11, official `mcp` SDK, pinned `mcp>=2,<3`
   (`MCPServer` from `mcp.server.mcpserver`). The stdio transport moves fd 0/1
   off the wire, so native engine or subprocess output can't corrupt the protocol.
-- **Location:** `tools/mcp/` in the fork, outside `src/` and CMake.
+- **Location:** `tools/art-mcp/` in the fork, outside `src/` and CMake.
 - **Package:** `art_mcp`, managed with `uv` (`pyproject.toml` + `uv.lock`).
   Shared modules (schema, profile I/O, preview files, metadata) plus two entry
   points: `art-mcp-render`, `art-mcp-live`. Clients see two separate servers.
@@ -66,7 +66,7 @@ From [Implementation language and SDK](https://github.com/AhaiMk01/ART/issues/7)
   the sheets).
 
 ```
-tools/mcp/
+tools/art-mcp/
   pyproject.toml, uv.lock
   art_mcp/
     schema.py       # curated adjustments (Pydantic), PPVERSION it targets
@@ -440,7 +440,7 @@ pickers use, not an approximation from a rendered file.
   frame-pixel positions on a preview, so spots need not be mapped by hand.
 - The tool description is generic (what it reads, coordinates, scale,
   errors) and ends with one line pointing at the skills for scan workflows
-  (`tools/mcp/skills`). The film negative maths and the workflow around it
+  (`tools/art-mcp/skills`). The film negative maths and the workflow around it
   live in the `film-negative` skill and its `reference.md`: the two-spot
   formulas, the least-squares fit of `RedRatio`/`BlueRatio` over many neutral
   spots (and the pooled fit over a roll), `RefInput = avg`,
@@ -1238,15 +1238,15 @@ never launches ART.
 - Claude Code, per user:
 
   ```sh
-  claude mcp add art-render -- uv run --directory <repo>/tools/mcp art-mcp-render
-  claude mcp add art-live -- uv run --directory <repo>/tools/mcp art-mcp-live
+  claude mcp add art-render -- uv run --directory <repo>/tools/art-mcp art-mcp-render
+  claude mcp add art-live -- uv run --directory <repo>/tools/art-mcp art-mcp-live
   ```
 
 - Repo-root `.mcp.json` registers both (project scope, the user approves on
-  first use), with relative `--directory tools/mcp`.
+  first use), with relative `--directory tools/art-mcp`.
 - Claude Desktop: same command in `claude_desktop_config.json` under
   `mcpServers`, with an absolute path.
-- Agent CLI: `uv run --directory <repo>/tools/mcp art-axi` (optionally with
+- Agent CLI: `uv run --directory <repo>/tools/art-mcp art-axi` (optionally with
   `art-axi server start|stop|status` for a persistent `ART-cli --server`).
 - Optional args: `--art-dir`, `--inline-previews`, plus `--library`,
   `--data-dir`, `--workers` (Render) and `--timeout` (Live). Optional
@@ -1273,7 +1273,7 @@ There is no C++ test suite. For the Python package:
 
 - Typed shapes for the hard tools (other curves, equalizers, masks, Spot
   Removal).
-- Extracting `tools/mcp/` into a standalone repo.
+- Extracting `tools/art-mcp/` into a standalone repo.
 - Folder-wide catalog queries (ruled out).
 
 ## Appendix A: Curated adjustment schema

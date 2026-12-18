@@ -110,6 +110,6 @@ def register(server: MCPServer, session: RenderSession) -> None:
         other images.
 
         Step-by-step workflows (film negatives, faded slides): see the
-        skills in tools/mcp/skills."""
+        skills in tools/art-mcp/skills."""
         with as_tool_errors():
             return ops.save_partial_profile(session, path, dest, overwrite, exclude, vs, verbose)

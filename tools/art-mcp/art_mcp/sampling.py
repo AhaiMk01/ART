@@ -41,7 +41,7 @@ SPOTS_PREFIX = "ART-SPOTS "
 UNSUPPORTED_SPOTS = "needs an ART build with spot sampling (the fork); point --art-dir/ART_DIR at it"
 UNSUPPORTED_STAGE = "needs an ART build with staged sampling (stage converted); point --art-dir/ART_DIR at it"
 
-SKILLS_POINTER = "Step-by-step workflows (film negatives, faded slides): see the skills in tools/mcp/skills."
+SKILLS_POINTER = "Step-by-step workflows (film negatives, faded slides): see the skills in tools/art-mcp/skills."
 
 SAMPLE_SPOTS_DOC = (
     """Read what ART's own pickers read: linear values of square spots of the image.

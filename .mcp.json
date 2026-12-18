@@ -2,11 +2,11 @@
   "mcpServers": {
     "art-render": {
       "command": "uv",
-      "args": ["run", "--directory", "tools/mcp", "art-mcp-render"]
+      "args": ["run", "--directory", "tools/art-mcp", "art-mcp-render"]
     },
     "art-live": {
       "command": "uv",
-      "args": ["run", "--directory", "tools/mcp", "art-mcp-live"]
+      "args": ["run", "--directory", "tools/art-mcp", "art-mcp-live"]
     }
   }
 }

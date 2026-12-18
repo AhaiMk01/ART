@@ -131,7 +131,7 @@ def load_artlib_module(lib_path: Path | None = None, data_dir: Path | None = Non
     if data_dir is not None:
         candidates.append(data_dir / "python" / "artlib.py")
         candidates.append(data_dir.parent / "src" / "libart" / "bindings" / "python" / "artlib.py")
-    # Repo layout: tools/mcp/art_mcp/backend.py -> src/libart/bindings/python/artlib.py
+    # Repo layout: tools/art-mcp/art_mcp/backend.py -> src/libart/bindings/python/artlib.py
     repo_root = Path(__file__).resolve().parents[3]
     candidates.append(repo_root / "src" / "libart" / "bindings" / "python" / "artlib.py")
 
