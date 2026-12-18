@@ -50,6 +50,13 @@ def film_method_missing(layer: KeyFile) -> bool:
     film = layer.get(FILM_NEGATIVE, {})
     if "Method" in film or not any(key in film for key in FILM_OLD_KEYS):
         return False
+    fmt = film.get("FormatVersion")
+    if fmt is not None:
+        try:
+            if int(fmt) >= 1:
+                return False
+        except ValueError:
+            pass
     version = layer.get("Version", {}).get("Version")
     try:
         return version is None or int(version) < FILM_METHOD_VERSION

@@ -4,11 +4,11 @@ the fork's KeyFilePartialProfile::applyTo does in the editor."""
 from art_mcp.layering import overlay
 
 BASE = {
-    "Version": {"AppVersion": "1.26", "Version": "1064"},
+    "Version": {"AppVersion": "1.26", "Version": "1047"},
     "Exposure": {"Enabled": "true", "Compensation": "0", "HLRecovery": "Balanced"},
     "Crop": {"Enabled": "true", "X": "100"},
     "ColorCorrection": {"Enabled": "true", "LabRegionA_1": "0.1", "LabRegionA_2": "0.2"},
-    "Film Negative": {"Enabled": "false", "Method": "namicolor", "RedRatio": "1.0"},
+    "Film Negative": {"FormatVersion": "2", "Enabled": "false", "Method": "namicolor", "RedRatio": "1.0"},
 }
 
 
@@ -48,6 +48,9 @@ def test_old_film_keys_without_a_method_select_power_law():
 def test_a_method_or_a_newer_version_keeps_the_film_method():
     with_method = overlay(BASE, {"Film Negative": {"RedRatio": "1.3", "Method": "namicolor"}})
     newer = overlay(BASE, {"Version": {"Version": "1046"}, "Film Negative": {"RedRatio": "1.3"}})
+    with_format_version = overlay(BASE, {"Film Negative": {"FormatVersion": "2", "RedRatio": "1.3"}})
     no_old_keys = overlay(BASE, {"Film Negative": {"Enabled": "true"}})
 
-    assert [m["Film Negative"]["Method"] for m in (with_method, newer, no_old_keys)] == ["namicolor"] * 3
+    assert [m["Film Negative"]["Method"] for m in (with_method, newer, with_format_version, no_old_keys)] == [
+        "namicolor"
+    ] * 4

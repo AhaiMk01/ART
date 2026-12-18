@@ -40,9 +40,10 @@ ESTIMATED_L = 8005.702011484375
 SERVER_L = 1266.015847703125
 
 BASE = """[Version]
-Version=1055
+Version=1047
 
 [Film Negative]
+FormatVersion=2
 Enabled=true
 RedRatio=1
 GreenExponent=2
@@ -55,6 +56,14 @@ RefOutput={ref_out}
 
 def profile(ref_in="100;100;100", ref_out="1000;1000;1000", extra=""):
     return keyfile.loads(BASE.format(ref_in=ref_in, ref_out=ref_out) + extra)
+
+
+def legacy_profile(version, ref_in="100;100;100", ref_out="1000;1000;1000", extra=""):
+    """A pre-FormatVersion sidecar from an earlier PPVERSION."""
+    out = profile(ref_in=ref_in, ref_out=ref_out, extra=extra)
+    out["Version"]["Version"] = str(version)
+    out["Film Negative"].pop("FormatVersion", None)
+    return out
 
 
 def adj(**fields):
@@ -224,8 +233,7 @@ def test_only_power_law_to_power_law_uses_reference_picker(current, requested):
 
 def test_namicolor_mask_opt_in_is_refused_below_1055():
     basis = '{"v":1,"color_space":"working","profile":"Rec2020","input_gamma":"1","source":"Unknown"}'
-    old = profile(extra=f"Method=namicolor\nMatrixBasis={basis}\n")
-    old["Version"]["Version"] = "1054"
+    old = legacy_profile("1054", extra=f"Method=namicolor\nMatrixBasis={basis}\n")
     changes = WorkingChanges(old)
     before = keyfile.dumps(changes.profile)
     with pytest.raises(AdjustmentError, match="Version 1054"):
@@ -859,11 +867,13 @@ def test_namicolor_rejects_invalid_stored_custom_matrix_atomically(stored):
     {"matrix_preset": "status_m_reference"},
 ])
 def test_explicit_namicolor_mask_opt_in_is_refused_on_an_old_profile_version(fields):
-    old = profile(extra=(
-        "Method=namicolor\nMatrixPreset=custom\nMatrix=1;0.2;0;0;1;0;0;0;1\n"
-        'MatrixBasis={"v":1,"color_space":"working","profile":"Rec2020","input_gamma":"1","source":"Unknown"}\n'
-    ))
-    old["Version"]["Version"] = "1054"
+    old = legacy_profile(
+        "1054",
+        extra=(
+            "Method=namicolor\nMatrixPreset=custom\nMatrix=1;0.2;0;0;1;0;0;0;1\n"
+            'MatrixBasis={"v":1,"color_space":"working","profile":"Rec2020","input_gamma":"1","source":"Unknown"}\n'
+        ),
+    )
     changes = WorkingChanges(old)
     before = keyfile.dumps(changes.profile)
     with pytest.raises(AdjustmentError, match="re-save the sidecar in ART"):
@@ -872,8 +882,7 @@ def test_explicit_namicolor_mask_opt_in_is_refused_on_an_old_profile_version(fie
 
 
 def test_unrelated_namicolor_edit_preserves_old_dormant_preset_version():
-    old = profile(extra="Method=namicolor\nMatrixPreset=custom\nMatrix=nan\nMatrixBasis=old basis\n")
-    old["Version"]["Version"] = "1054"
+    old = legacy_profile("1054", extra="Method=namicolor\nMatrixPreset=custom\nMatrix=nan\nMatrixBasis=old basis\n")
     changes = WorkingChanges(old)
     changes.edit(adj(namicolor_master_shift=-0.2), [])
     assert changes.profile["Version"]["Version"] == "1054"
@@ -909,8 +918,7 @@ OLD_BASIS = '{"v":1,"color_space":"working","profile":"Rec2020","input_gamma":"1
     {"calibration_note": "x"},
 ])
 def test_keys_read_from_1046_are_refused_below_it_and_version_is_untouched(version, fields):
-    old = profile()
-    old["Version"]["Version"] = version
+    old = legacy_profile(version)
     changes = WorkingChanges(old)
     before = keyfile.dumps(changes.profile)
     with pytest.raises(AdjustmentError, match="re-save the sidecar in ART"):
@@ -919,8 +927,7 @@ def test_keys_read_from_1046_are_refused_below_it_and_version_is_untouched(versi
 
 
 def test_keys_read_from_1046_are_accepted_from_it():
-    old = profile()
-    old["Version"]["Version"] = "1046"
+    old = legacy_profile("1046")
     changes = WorkingChanges(old)
     changes.edit(adj(film_type="reversal"), [])
     assert changes.profile["Version"]["Version"] == "1046"
@@ -928,7 +935,7 @@ def test_keys_read_from_1046_are_accepted_from_it():
 
 
 def test_a_sidecar_without_a_version_is_current_like_art_and_not_refused():
-    old = profile()
+    old = legacy_profile("1047")
     del old["Version"]
     changes = WorkingChanges(old)
     changes.edit(adj(film_type="reversal"), [])
@@ -936,8 +943,7 @@ def test_a_sidecar_without_a_version_is_current_like_art_and_not_refused():
 
 
 def test_no_film_negative_edit_ever_raises_the_version():
-    old = profile()
-    old["Version"]["Version"] = "1050"
+    old = legacy_profile("1050")
     changes = WorkingChanges(old)
     changes.edit(adj(flare=[0.01, 0, 0]), [])
     assert changes.profile["Version"]["Version"] == "1050"
@@ -945,8 +951,7 @@ def test_no_film_negative_edit_ever_raises_the_version():
 
 @pytest.mark.parametrize("version", ["1010", "1038"])
 def test_typed_reference_edits_are_refused_below_1039_like_a_legacy_profile(version):
-    old = profile()
-    old["Version"]["Version"] = version
+    old = legacy_profile(version)
     with pytest.raises(AdjustmentError, match="legacy"):
         WorkingChanges(old).edit(adj(ref_input=[100, 100, 100]), [])
     assert "film_negative" not in read_format(old).adjustments
@@ -960,13 +965,16 @@ def test_namicolor_accepts_a_non_identity_preset_with_its_basis():
 
 def test_reference_white_and_fit_base_anchor_follow_the_sidecar_version():
     for version, white, anchor in (("1057", 1.0, "legacy"), ("1058", 0.9, "code95")):
-        old = profile(extra="Method=namicolor\n")
-        old["Version"]["Version"] = version
+        old = legacy_profile(version, extra="Method=namicolor\n")
         film = read_format(old).adjustments["film_negative"]
         assert film["cineon_reference_white"] == white
         assert film["fit_base_anchor"] == anchor
-    explicit = profile(extra="Method=namicolor\nCineonReferenceWhite=0.8\nNamiColorFitBaseAnchor=code95\n")
-    explicit["Version"]["Version"] = "1057"
+    current = profile(extra="Method=namicolor\n")
+    film = read_format(current).adjustments["film_negative"]
+    assert (film["cineon_reference_white"], film["fit_base_anchor"]) == (0.9, "code95")
+    explicit = legacy_profile(
+        "1057", extra="Method=namicolor\nCineonReferenceWhite=0.8\nNamiColorFitBaseAnchor=code95\n"
+    )
     film = read_format(explicit).adjustments["film_negative"]
     assert (film["cineon_reference_white"], film["fit_base_anchor"]) == (0.8, "code95")
 
@@ -978,33 +986,51 @@ def test_defaults_declare_white_09_and_code95_anchor():
 
 
 def test_fit_base_enable_is_refused_on_a_sidecar_older_than_1058():
-    old = profile(extra="Method=namicolor\n")
-    old["Version"]["Version"] = "1057"
+    old = legacy_profile("1057", extra="Method=namicolor\n")
     changes = WorkingChanges(old)
     with pytest.raises(AdjustmentError, match="1058"):
         changes.edit(adj(namicolor_fit_base=True), [])
     changes.edit(adj(namicolor_fit_base=True, fit_base_anchor="legacy"), [])
     assert changes.profile["Film Negative"]["NamiColorFitBaseAnchor"] == "legacy"
     assert changes.profile["Version"]["Version"] == "1057"
-    current = profile(extra="Method=namicolor\n")
-    current["Version"]["Version"] = "1058"
-    WorkingChanges(current).edit(adj(namicolor_fit_base=True), [])
+    legacy_new = legacy_profile("1058", extra="Method=namicolor\n")
+    WorkingChanges(legacy_new).edit(adj(namicolor_fit_base=True), [])
+    WorkingChanges(profile(extra="Method=namicolor\n")).edit(adj(namicolor_fit_base=True), [])
 
 
 def test_partial_of_an_old_conversion_carries_white_1_and_legacy_anchor():
-    old = profile()
-    old["Version"]["Version"] = "1057"
+    old = legacy_profile("1057")
     changes = WorkingChanges(old)
     changes.edit(adj(method="namicolor"), [])
     saved = keyfile.loads(keyfile.dumps(changes.partial_profile()))
+    assert saved["Version"]["Version"] == "1057"
     assert saved["Film Negative"]["CineonReferenceWhite"] == "1"
     assert saved["Film Negative"]["NamiColorFitBaseAnchor"] == "legacy"
 
 
+def test_format_version_decouples_film_negative_from_global_ppversion():
+    # New ART profile (Version=1047, FormatVersion=2) and future upstream bumps (e.g. 1065)
+    # both resolve modern defaults and allow NamiColor masks + FitBase without raising [Version].
+    for version in ("1047", "1065"):
+        current = profile(extra="Method=namicolor\n")
+        current["Version"]["Version"] = version
+        view = read_format(current)
+        assert "Film Negative" not in view.raw
+        assert view.adjustments["film_negative"]["cineon_reference_white"] == 0.9
+        assert view.adjustments["film_negative"]["fit_base_anchor"] == "code95"
+        changes = WorkingChanges(current)
+        changes.edit(adj(namicolor_fit_base=True, matrix_preset="status_m_reference", matrix_basis=OLD_BASIS), [])
+        partial = changes.partial_profile()
+        assert partial["Film Negative"]["FormatVersion"] == "2"
+        assert "Version" not in partial
+
+
 def test_flare_defaults_to_zero_whatever_the_version():
-    for version in ("1050", "1059"):
-        old = profile(extra="Method=namicolor\n")
-        old["Version"]["Version"] = version
+    for old in (
+        legacy_profile("1050", extra="Method=namicolor\n"),
+        legacy_profile("1059", extra="Method=namicolor\n"),
+        profile(extra="Method=namicolor\n"),
+    ):
         assert read_format(old).adjustments["film_negative"]["flare"] == [0.0, 0.0, 0.0]
 
 

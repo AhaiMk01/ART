@@ -31,6 +31,7 @@ from art_mcp.filmnegative import (
     check_matrix_coefficients,
     check_namicolor,
     check_namicolor_matrix_basis,
+    film_format_version,
     film_version_edits,
     format_triple,
     is_legacy,
@@ -524,9 +525,13 @@ def _with_film_compatibility(partial: KeyFile, profile: KeyFile) -> KeyFile:
     entries = partial.get(FILM_GROUP)
     if entries is None:
         return partial
-    version = ppversion_of(profile)
-    if version is not None and version < PPVERSION:
-        partial.setdefault(VERSION_GROUP, {})["Version"] = str(version)
+    fmt = film_format_version(profile)
+    if fmt is not None:
+        entries.setdefault("FormatVersion", str(fmt))
+    else:
+        version = ppversion_of(profile)
+        if version is not None and (version < PPVERSION or 1046 <= version <= 1064):
+            partial.setdefault(VERSION_GROUP, {})["Version"] = str(version)
     if "Method" in entries and "CineonReferenceWhite" not in entries:
         entries["CineonReferenceWhite"] = read_cineon_reference_white(profile)
     if "Method" in entries and "NamiColorFitBaseAnchor" not in entries:
@@ -612,8 +617,11 @@ def typed_adjustments(profile: KeyFile) -> tuple[dict[str, dict[str, Any]], set[
             typed[name], cc_consumed = read_color_correction(entries)
             consumed |= cc_consumed
             continue
-        if name == "film_negative" and is_legacy(entries, profile_version(profile)):
-            continue  # legacy forms stay raw
+        if name == "film_negative":
+            if is_legacy(entries, profile_version(profile)):
+                continue  # legacy forms stay raw
+            if "FormatVersion" in entries:
+                consumed.add((group, "FormatVersion"))
         values: dict[str, Any] = {}
         for field, info in model.model_fields.items():
             extra = info.json_schema_extra

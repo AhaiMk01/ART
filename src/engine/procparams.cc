@@ -3256,6 +3256,10 @@ bool filmNegativeMissingMethodSelectsPowerLaw(const KF &keyFile)
         keyFile.has_key("Film Negative", "Method")) {
         return false;
     }
+    if (keyFile.has_key("Film Negative", "FormatVersion") &&
+        keyFile.get_integer("Film Negative", "FormatVersion") >= 1) {
+        return false;
+    }
     if (!keyFile.has_group("Version") ||
         !keyFile.has_key("Version", "Version")) {
         return true;
@@ -4267,6 +4271,8 @@ int ProcParams::save(ProgressListener *pl, bool save_general, KeyFile &keyFile,
 
         // Film negative
         if (RELEVANT_(filmNegative)) {
+            saveToKeyfile("Film Negative", "FormatVersion",
+                          int(FilmNegativeParams::kFormatVersion), keyFile);
             saveToKeyfile("Film Negative", "Enabled", filmNegative.enabled,
                           keyFile);
             saveToKeyfile(
@@ -4596,6 +4602,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
         Glib::ustring basedir = Glib::path_get_dirname(fname);
         bool filmNegIdError = false;
 
+        bool hasPpVersion = !load_general;
         if (load_general) {
             ppVersion = PPVERSION;
             appVersion = ART_VERSION;
@@ -4607,6 +4614,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
 
                 if (keyFile.has_key("Version", "Version")) {
                     ppVersion = keyFile.get_integer("Version", "Version");
+                    hasPpVersion = true;
                 }
             }
 
@@ -5214,8 +5222,10 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                               textureBoost.selectedRegion);
         }
 
-        // renamed in 1062 (upstream 1046, which the fork's film versions
-        // 1046-1061 collide with): look the group up by name
+        // Upstream renamed FattalToneMapping -> DynamicRangeCompression in
+        // 1046, which collided with legacy fork sidecars 1046-1061 (which still
+        // wrote FattalToneMapping). Looking up the group by name handles both
+        // upstream (< 1046 and >= 1046) and legacy fork sidecars safely.
         const auto drcomp_name =
             keyFile.has_group("DynamicRangeCompression")
                 ? "DynamicRangeCompression"
@@ -5800,7 +5810,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
         if (keyFile.has_group("Grain") && RELEVANT_(grain)) {
             assignFromKeyfile(keyFile, "Grain", "Enabled", grain.enabled);
             assignFromKeyfile(keyFile, "Grain", "ISO", grain.iso);
-            if (ppVersion < 1063) { // upstream 1047
+            if (ppVersion < 1047) {
                 grain.iso = std::min(int(grain.iso * 1.5 + 0.5), 6400);
             }
             assignFromKeyfile(keyFile, "Grain", "Strength", grain.strength);
@@ -5921,7 +5931,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                 if (assignFromKeyfile(keyFile, smoothing_group,
                                       Glib::ustring("NoiseCoarseness_") + n,
                                       cur.noise_coarseness)) {
-                    if (ppVersion < 1063) { // upstream 1047
+                    if (ppVersion < 1047) {
                         cur.noise_coarseness =
                             std::min(int(cur.noise_coarseness * 1.5 + 0.5), 100);
                     }
@@ -6577,6 +6587,25 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
         }
 
         if (keyFile.has_group("Film Negative") && RELEVANT_(filmNegative)) {
+            int fnFormatVersion = 0;
+            const bool hasFnFormatVersion = assignFromKeyfile(
+                keyFile, "Film Negative", "FormatVersion", fnFormatVersion);
+            // A versionless profile (neither FormatVersion nor [Version]
+            // Version) is treated as current, matching ppVersion = PPVERSION.
+            if (!hasFnFormatVersion && !hasPpVersion) {
+                fnFormatVersion = FilmNegativeParams::kFormatVersion;
+            }
+            const bool fnLegacyForkRange =
+                !hasFnFormatVersion && ppVersion >= 1046 && ppVersion <= 1064;
+            const bool fnHasTransmissionFloorDefault =
+                fnFormatVersion >= 2 ||
+                (fnLegacyForkRange && ppVersion >= 1060);
+            const bool fnHasWhite09Default =
+                fnFormatVersion >= 1 ||
+                (fnLegacyForkRange && ppVersion >= 1058);
+            const bool fnSupportsNamiColorMask =
+                fnFormatVersion >= 1 ||
+                (fnLegacyForkRange && ppVersion >= 1055);
             const bool replaceFilmMethod =
                 keyFile.has_key("Film Negative", "Method") ||
                 filmNegativeMissingMethodSelectsPowerLaw(keyFile);
@@ -6599,7 +6628,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                 replaceFilmMethod) {
                 // Old sidecars keep the 1e-10 floor they rendered with.
                 filmNegative.transmissionFloor =
-                    ppVersion >= 1060 ? 1.0 / 65535.0 : 1e-10;
+                    fnHasTransmissionFloorDefault ? 1.0 / 65535.0 : 1e-10;
             }
             {
                 // Not version-gated: absent means no veiling light.
@@ -6632,7 +6661,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                     // Old sidecars keep the 93/1023 lift; partials without
                     // the key and without a method do not change the anchor.
                     filmNegative.namicolorFitBaseAnchor =
-                        ppVersion >= 1058
+                        fnHasWhite09Default
                             ? FilmNegativeParams::FitBaseAnchor::CODE95
                             : FilmNegativeParams::FitBaseAnchor::LEGACY;
                 }
@@ -6747,7 +6776,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                 }
             }
 
-            if (ppVersion >= 1046) {
+            if (fnFormatVersion >= 1 || ppVersion >= 1046) {
                 {
                     Glib::ustring s;
                     if (assignFromKeyfile(keyFile, "Film Negative", "FilmType",
@@ -6781,7 +6810,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                                                keyFile, "MatrixPreset",
                                                presetIds, 3, 2)) {
                             filmNegIdError = true;
-                        } else if (ppVersion < 1055 &&
+                        } else if (!fnSupportsNamiColorMask &&
                                    filmNegative.method ==
                                        FilmNegativeParams::Method::NAMICOLOR) {
                             // Older NamiColor profiles never applied this preset.
@@ -6815,10 +6844,13 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
             if (!assignFromKeyfile(keyFile, "Film Negative",
                                    "CineonReferenceWhite",
                                    filmNegative.cineonReferenceWhite) &&
-                replaceFilmMethod && ppVersion < 1058) {
-                // Before 1058 the shared white was 1.0 (code 685 = linear 1).
-                // Explicit values always win; unrelated partials keep W.
-                filmNegative.cineonReferenceWhite = 1.0;
+                replaceFilmMethod) {
+                // FormatVersion >= 1 (and legacy fork 1058..1064) default
+                // W = 0.9; older sidecars without the key keep W = 1.0 (code
+                // 685 = linear 1). Explicit values always win; unrelated
+                // partials keep W.
+                filmNegative.cineonReferenceWhite =
+                    fnHasWhite09Default ? 0.9 : 1.0;
             }
             if (filmNegative.cineonReferenceWhite < 1e-6) {
                 filmNegative.cineonReferenceWhite = 1e-6;

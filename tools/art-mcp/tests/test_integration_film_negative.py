@@ -168,10 +168,13 @@ def test_transmission_floor_keeps_black_raw_values_finite_on_new_profiles(tmp_pa
     profile = film(base, method="namicolor", namicolor_input_gain=1, namicolor_gain=[0.218, 0.218, 0.218])
     result, written = render(tmp_path, black, profile, "floor-new")
     assert result.returncode == 0, result.stdout + result.stderr
+    assert written["Version"]["Version"] == "1047"
+    assert written["Film Negative"]["FormatVersion"] == "2"
     assert float(written["Film Negative"]["TransmissionFloor"]) == pytest.approx(1 / 65535)
 
     old = copy.deepcopy(profile)
     old["Version"]["Version"] = "1059"
+    old["Film Negative"].pop("FormatVersion", None)
     old["Film Negative"].pop("TransmissionFloor", None)
     result, _ = render(tmp_path, black, old, "floor-old")
     assert result.returncode != 0
@@ -206,6 +209,7 @@ def test_namicolor_identity_is_exact_and_old_dormant_masks_migrate(tmp_path, sca
     for preset in ("custom", "status_m_reference"):
         old = keyfile.loads(keyfile.dumps(identity))
         old["Version"]["Version"] = "1054"
+        old["Film Negative"].pop("FormatVersion", None)
         retained = "1;0.4;0;0;1;0;0;0;1;"
         old["Film Negative"].update({
             "MatrixPreset": preset, "Matrix": retained,
@@ -298,6 +302,7 @@ def test_real_raw_namicolor_typed_mask_changes_pixels_and_identity_preserves_the
     assert result.returncode == 0, result.stdout + result.stderr
     assert pixels(tmp_path / "raw-custom-identity.jpg") == expected
     custom_identity["Version"]["Version"] = "1054"
+    custom_identity["Film Negative"].pop("FormatVersion", None)
     request = parse_adjustments({"film_negative": {
         "matrix": [1, 0.4, 0, 0, 1, 0, 0, -0.3, 1],
     }})
@@ -323,7 +328,7 @@ def _unit_white_profile(base, version=None, **fields):
     profile["Color Management"].update({"WorkingProfile": "sRGB", "OutputProfile": "(none)"})
     if version is not None:  # an older sidecar: ART reads the missing keys by its version
         profile["Version"]["Version"] = str(version)
-        for key in ("CineonReferenceWhite", "NamiColorFitBaseAnchor"):
+        for key in ("FormatVersion", "CineonReferenceWhite", "NamiColorFitBaseAnchor"):
             profile["Film Negative"].pop(key, None)
     return profile
 

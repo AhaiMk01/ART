@@ -12,9 +12,13 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationEr
 from art_mcp.compactschema import CompactModel, compact_model_schema, full_schema
 from art_mcp.curves import CurveSpec
 
-PPVERSION = 1064
+PPVERSION = 1047
 """The processing-profile version (``src/utils/ppversion.h``) this schema was
 written for."""
+
+FILM_NEGATIVE_FORMAT_VERSION = 2
+"""The tool-local ``[Film Negative] FormatVersion`` (``FilmNegativeParams::kFormatVersion``
+in ``src/engine/procparams.h``) this schema was written for."""
 
 
 def F(

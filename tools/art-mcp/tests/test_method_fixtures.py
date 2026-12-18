@@ -87,6 +87,9 @@ def _spec_selects_power_law(entries):
         return False
     if not OLD_KEYS.intersection(film):
         return False
+    fmt = film.get("FormatVersion")
+    if fmt is not None and int(fmt) >= 1:
+        return False
     version = entries.get("Version", {}).get("Version")
     if version is None:
         return True
@@ -109,6 +112,7 @@ def test_partial_method_fixtures_match_the_spec_rule():
     )
     assert _spec_selects_power_law(_entries("versionless_old_keys.arp"))
     assert not _spec_selects_power_law(_entries("versionless_new_fields_only.arp"))
+    assert not _spec_selects_power_law({"Film Negative": {"FormatVersion": "2", "RedRatio": "1.3"}})
     for name in (
         "current_partial_no_method.arp",
         "prefeature_partial_old_keys.arp",

@@ -89,6 +89,39 @@ def profile_version(profile: KeyFile) -> int | None:
     return int(text) if text.isdigit() else None
 
 
+def film_format_version(profile: KeyFile) -> int | None:
+    """The stored ``[Film Negative] FormatVersion``, or None if absent/unreadable."""
+    text = (profile.get(GROUP) or {}).get("FormatVersion", "")
+    return int(text) if text.isdigit() else None
+
+
+def film_has_v1046_fields(profile: KeyFile) -> bool:
+    """Whether ART reads FilmType/Matrix*/CalibrationNote from ``profile``."""
+    fmt = film_format_version(profile)
+    if fmt is not None:
+        return fmt >= 1
+    version = profile_version(profile)
+    return version is None or version >= 1046
+
+
+def film_supports_namicolor_mask(profile: KeyFile) -> bool:
+    """Whether ART keeps a non-identity NamiColor MatrixPreset (else resets to Identity)."""
+    fmt = film_format_version(profile)
+    if fmt is not None:
+        return fmt >= 1
+    version = profile_version(profile)
+    return version is None or 1055 <= version <= 1064
+
+
+def film_has_white_09_default(profile: KeyFile) -> bool:
+    """Whether missing CineonReferenceWhite/NamiColorFitBaseAnchor default to 0.9/code95."""
+    fmt = film_format_version(profile)
+    if fmt is not None:
+        return fmt >= 1
+    version = profile_version(profile)
+    return version is None or 1058 <= version <= 1064
+
+
 def is_legacy(entries: Group, version: int | None = None) -> bool:
     """An active power-law profile whose references ART upgrades from V1/V2.
     Other methods retain this compatibility data inactive. Below Version 1039
@@ -130,8 +163,7 @@ def read_cineon_reference_white(profile: KeyFile) -> str:
     entries = profile.get(GROUP) or {}
     if "CineonReferenceWhite" in entries:
         return entries["CineonReferenceWhite"]
-    version = profile.get("Version", {}).get("Version", "")
-    return "1" if version.isdigit() and int(version) < 1058 else "0.9"
+    return "0.9" if film_has_white_09_default(profile) else "1"
 
 
 def read_fit_base_anchor(profile: KeyFile) -> str:
@@ -139,8 +171,7 @@ def read_fit_base_anchor(profile: KeyFile) -> str:
     entries = profile.get(GROUP) or {}
     if "NamiColorFitBaseAnchor" in entries:
         return entries["NamiColorFitBaseAnchor"]
-    version = profile.get("Version", {}).get("Version", "")
-    return "legacy" if version.isdigit() and int(version) < 1058 else "code95"
+    return "code95" if film_has_white_09_default(profile) else "legacy"
 
 
 _V1046_FIELDS = (
@@ -150,41 +181,44 @@ _V1046_FIELDS = (
     "matrix_basis",
     "calibration_note",
 )
-"""Fields whose keys ART reads only when the sidecar's Version is >= 1046."""
+"""Fields whose keys ART reads only when FormatVersion >= 1 or Version >= 1046."""
 
 
 def film_version_edits(tool: FilmNegative, profile: KeyFile, mask_opt_in: bool) -> list[RawEdit]:
     """The implied edits of a film-negative request. [Version] is never raised:
     it decides how ART migrates every other tool. Keys ART only reads at a
-    newer Version make the edit refuse instead, until ART has re-saved the
-    sidecar."""
+    newer Version / FormatVersion make the edit refuse instead, until ART has
+    re-saved the sidecar."""
     entries = profile.get(GROUP) or {}
     version = profile_version(profile)
-    if version is not None:
+    fmt = film_format_version(profile)
+    if version is not None or fmt is not None:
         resave = "open and re-save the sidecar in ART (which migrates it), then retry"
+        label = f"FormatVersion {fmt}" if fmt is not None else f"Version {version}"
         gated = [f for f in _V1046_FIELDS if getattr(tool, f) is not None]
-        if version < 1046 and gated:
+        if not film_has_v1046_fields(profile) and gated:
             raise AdjustmentError(
                 "out_of_range",
-                f"film_negative: this sidecar is Version {version}; ART ignores "
+                f"film_negative: this sidecar is {label}; ART ignores "
                 f"{', '.join(gated)} below Version 1046. {resave}",
             )
-        if version < 1055 and mask_opt_in:
+        if not film_supports_namicolor_mask(profile) and mask_opt_in:
             raise AdjustmentError(
                 "out_of_range",
-                f"film_negative: this sidecar is Version {version}; ART resets a "
-                f"NamiColor matrix preset to Identity below Version 1055. {resave}",
+                f"film_negative: this sidecar is {label}; ART resets a "
+                f"NamiColor matrix preset to Identity below Version 1055 / FormatVersion 1. {resave}",
             )
         if (
-            version < 1058
+            not film_has_white_09_default(profile)
             and tool.namicolor_fit_base
             and tool.fit_base_anchor is None
             and "NamiColorFitBaseAnchor" not in entries
         ):
             raise AdjustmentError(
                 "out_of_range",
-                f"film_negative: this sidecar is Version {version}; ART reads namicolor_fit_base "
-                f"as the legacy 93/1023 map below Version 1058, not the code 95 anchor. {resave}",
+                f"film_negative: this sidecar is {label}; ART reads namicolor_fit_base "
+                f"as the legacy 93/1023 map below Version 1058 / FormatVersion 1, "
+                f"not the code 95 anchor. {resave}",
             )
     return []
 
@@ -336,8 +370,7 @@ def check_namicolor_matrix_basis(tool: FilmNegative, profile: KeyFile) -> bool:
         getattr(tool, name) is not None
         for name in ("matrix_preset", "matrix", "matrix_basis")
     )
-    version = profile.get("Version", {}).get("Version", "")
-    if version.isdigit() and int(version) < 1055 and not opted_in:
+    if not film_supports_namicolor_mask(profile) and not opted_in:
         return False  # ART will migrate this old dormant preset to Identity.
     if _preset_name(tool, entries) == "custom":
         matrix = tool.matrix if tool.matrix is not None else read_matrix_field(entries.get("Matrix"))
