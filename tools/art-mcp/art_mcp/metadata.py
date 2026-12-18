@@ -101,16 +101,17 @@ def _positive_int(value: Any) -> int | None:
 
 
 def _namespace_prefix(group: str) -> str | None:
-    """Map a requested ``Group:`` prefix to the lowercased Exiv2/ExifTool key prefix."""
+    """Map a supported ``Group:`` prefix to the lowercased ART ``get-metadata``
+    key prefix, or ``None`` if the namespace is not provided by ART."""
     raw_parts = re.split(r"[:.]", group)
     if not raw_parts or any(not p for p in raw_parts):
         return None
     parts = [p.casefold() for p in raw_parts]
-    if parts == ["exif"]:
-        return "exif."
+    if parts[0] == "exif":
+        return ".".join(parts) + "."
     if parts in (["makernotes"], ["makernote"], ["exiftool", "makernotes"], ["exiftool", "makernote"]):
         return "exiftool.makernotes."
-    return ".".join(parts) + "."
+    return None
 
 
 def _match_tag(meta: dict[str, Any], tag: str) -> tuple[bool, Any]:
@@ -209,6 +210,26 @@ def check_tags(tags: Sequence[str]) -> None:
     for tag in tags:
         if "*" in tag or "?" in tag or not TAG_NAME.fullmatch(tag):
             raise InvalidTag(f"not a metadata tag name: {tag!r}")
+        if ":" in tag:
+            group, leaf = tag.rsplit(":", 1)
+            if not leaf or any(not p for p in leaf.split(".")):
+                raise InvalidTag(f"not a metadata tag name: {tag!r}")
+            if _namespace_prefix(group) is None:
+                raise InvalidTag(
+                    f"unsupported metadata namespace in tag {tag!r}; "
+                    "ART get-metadata provides EXIF and MakerNotes"
+                )
+        elif "." in tag:
+            parts = [p.casefold() for p in tag.split(".")]
+            if any(not p for p in parts) or len(parts) < 2:
+                raise InvalidTag(f"not a metadata tag name: {tag!r}")
+            if parts[0] != "exif" and not (
+                len(parts) >= 3 and parts[:2] in (["exiftool", "makernotes"], ["exiftool", "makernote"])
+            ):
+                raise InvalidTag(
+                    f"unsupported metadata namespace in tag {tag!r}; "
+                    "ART get-metadata provides EXIF and MakerNotes"
+                )
 
 
 class MetadataProblem(Exception):

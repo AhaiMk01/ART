@@ -91,7 +91,6 @@ def test_requested_tags_match_short_group_qualified_and_full_exiv2_keys():
         "Exif.Image.Artist": "me",
         "ExifTool.MakerNotes.LensID": "FE 24-70",
         "ExifTool.MakerNotes.Software": "maker-fw",
-        "Xmp.xmp.CreatorTool": "ART",
     }
     m = parse_art_metadata(
         meta,
@@ -102,7 +101,6 @@ def test_requested_tags_match_short_group_qualified_and_full_exiv2_keys():
             "MakerNotes:LensID",
             "Exif.Image.Software",
             "ExifTool.MakerNotes.LensID",
-            "XMP:CreatorTool",
             "NoSuchTag",
         ],
     )
@@ -114,7 +112,6 @@ def test_requested_tags_match_short_group_qualified_and_full_exiv2_keys():
         "MakerNotes:LensID": "FE 24-70",
         "Exif.Image.Software": "ILCE-7M3 v3.00",
         "ExifTool.MakerNotes.LensID": "FE 24-70",
-        "XMP:CreatorTool": "ART",
     }
     assert m.make == "SONY"
 
@@ -162,6 +159,17 @@ def test_group_qualified_and_dotted_tags_enforce_namespace_strictness():
         "?",
         "Software?",
         "EXIF:Soft?are",
+        "EXIF:",
+        "EXIF::Software",
+        "Exif..Software",
+        "ExifTool.MakerNotes",
+        "XMP:Software",
+        "xmp:CreatorTool",
+        "IPTC:Artist",
+        "File:FileSize",
+        "Composite:Aperture",
+        "Xmp.xmp.Software",
+        "Iptc.Application2.Byline",
     ],
 )
 def test_tag_names_that_could_act_as_options_are_refused(tag):
@@ -169,7 +177,21 @@ def test_tag_names_that_could_act_as_options_are_refused(tag):
         check_tags([tag])
 
 
-@pytest.mark.parametrize("tag", ["Software", "EXIF:Software", "Exif.Image.Software", "ExifTool.MakerNotes.LensID"])
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "Software",
+        "EXIF:Software",
+        "exif:software",
+        "EXIF:Photo:FNumber",
+        "MakerNotes:LensID",
+        "makernotes:LensID",
+        "MakerNote:LensID",
+        "ExifTool:MakerNotes:LensID",
+        "Exif.Image.Software",
+        "ExifTool.MakerNotes.LensID",
+    ],
+)
 def test_valid_tag_names_are_accepted(tag):
     check_tags([tag])
 

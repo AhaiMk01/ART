@@ -44,6 +44,7 @@ from art_mcp.backend import (
     load_artlib_module,
     parse_cmd_reply,
     read_wire_response,
+    server_socket_lock,
 )
 from art_mcp.frame import Rect, region_rect
 from art_mcp.render.errors import RenderError
@@ -703,11 +704,22 @@ def test_win_unix_stream_setsockopt_check_and_single_monotonic_deadline(monkeypa
     sock_path = tmp_path / "w.sock"
 
     class _FakeWs2:
-        def __init__(self, *, fail_setsockopt: bool = False, connect_err: int = 0) -> None:
+        def __init__(
+            self,
+            *,
+            fail_setsockopt: bool = False,
+            connect_err: int = 0,
+            select_rc: int = 1,
+            so_error: int = 0,
+        ) -> None:
             self.fail_setsockopt = fail_setsockopt
             self.connect_err = connect_err
+            self.select_rc = select_rc
+            self.so_error = so_error
             self.last_error = 0
             self.sockopts: list[tuple[int, int]] = []
+            self.ioctls: list[tuple[int, int]] = []
+            self.select_timeouts: list[tuple[int, int]] = []
             self.closed: list[int] = []
             self.send_calls = 0
             self.recv_calls = 0
@@ -715,6 +727,29 @@ def test_win_unix_stream_setsockopt_check_and_single_monotonic_deadline(monkeypa
 
         def socket(self, _af: int, _ty: int, _proto: int) -> int:
             return 77
+
+        def ioctlsocket(self, _fd: int, cmd: int, arg_ptr: Any) -> int:
+            val = ctypes.cast(arg_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value
+            self.ioctls.append((cmd, val))
+            return 0
+
+        def select(self, _nfds: int, _rfds: Any, wfds: Any, efds: Any, tv_ptr: Any) -> int:
+            tv = ctypes.cast(tv_ptr, ctypes.POINTER(art_backend._WinTimeval)).contents
+            self.select_timeouts.append((tv.tv_sec, tv.tv_usec))
+            self.clock += 0.1
+            if self.select_rc == 0:
+                if wfds is not None:
+                    ctypes.cast(wfds, ctypes.POINTER(art_backend._WinFdSet)).contents.fd_count = 0
+                if efds is not None:
+                    ctypes.cast(efds, ctypes.POINTER(art_backend._WinFdSet)).contents.fd_count = 0
+            elif self.so_error != 0 and wfds is not None:
+                ctypes.cast(wfds, ctypes.POINTER(art_backend._WinFdSet)).contents.fd_count = 0
+            return self.select_rc
+
+        def getsockopt(self, _fd: int, _lvl: int, opt: int, val_ptr: Any, _len_ptr: Any) -> int:
+            assert opt == art_backend._WINSOCK_SO_ERROR
+            ctypes.cast(val_ptr, ctypes.POINTER(ctypes.c_int)).contents.value = self.so_error
+            return 0
 
         def setsockopt(self, _fd: int, _lvl: int, opt: int, val_ptr: Any, _size: int) -> int:
             if self.fail_setsockopt:
@@ -765,12 +800,53 @@ def test_win_unix_stream_setsockopt_check_and_single_monotonic_deadline(monkeypa
         art_backend._WinUnixStream(sock_path, timeout=1.0)
     assert ws_refused.closed == [77]
 
-    # 3. Single monotonic deadline shrinks SO_SNDTIMEO / SO_RCVTIMEO and stops once expired.
+    # 3. Non-blocking connect (WSAEWOULDBLOCK) -> select timeout raises TimeoutError and closes socket.
+    ws_nb_to = _FakeWs2(connect_err=art_backend._WINSOCK_WSAEWOULDBLOCK, select_rc=0)
+    monkeypatch.setattr(art_backend, "_get_ws2", lambda: ws_nb_to)
+    monkeypatch.setattr(art_backend.time, "monotonic", lambda: ws_nb_to.clock)
+    with pytest.raises(TimeoutError, match="timed out connecting"):
+        art_backend._WinUnixStream(sock_path, timeout=0.25)
+    assert ws_nb_to.ioctls == [(art_backend._WINSOCK_FIONBIO, 1)]
+    assert ws_nb_to.select_timeouts == [(0, 250_000)]
+    assert ws_nb_to.closed == [77]
+
+    # 4. Non-blocking connect -> select ready + SO_ERROR=WSAECONNREFUSED raises ConnectionRefusedError.
+    ws_nb_err = _FakeWs2(
+        connect_err=art_backend._WINSOCK_WSAEWOULDBLOCK,
+        select_rc=1,
+        so_error=art_backend._WINSOCK_WSAECONNREFUSED,
+    )
+    monkeypatch.setattr(art_backend, "_get_ws2", lambda: ws_nb_err)
+    monkeypatch.setattr(art_backend.time, "monotonic", lambda: ws_nb_err.clock)
+    with pytest.raises(ConnectionRefusedError):
+        art_backend._WinUnixStream(sock_path, timeout=0.5)
+    assert ws_nb_err.closed == [77]
+
+    # 5. Non-blocking connect -> select ready + SO_ERROR=0 restores blocking mode (FIONBIO=0).
+    ws_nb_ok = _FakeWs2(connect_err=art_backend._WINSOCK_WSAEWOULDBLOCK, select_rc=1, so_error=0)
+    monkeypatch.setattr(art_backend, "_get_ws2", lambda: ws_nb_ok)
+    monkeypatch.setattr(art_backend.time, "monotonic", lambda: ws_nb_ok.clock)
+    nb_stream = art_backend._WinUnixStream(sock_path, timeout=0.5)
+    try:
+        assert ws_nb_ok.ioctls == [
+            (art_backend._WINSOCK_FIONBIO, 1),
+            (art_backend._WINSOCK_FIONBIO, 0),
+        ]
+        assert ws_nb_ok.select_timeouts == [(0, 500_000)]
+    finally:
+        nb_stream.close()
+    assert ws_nb_ok.closed == [77]
+
+    # 6. Single monotonic deadline shrinks SO_SNDTIMEO / SO_RCVTIMEO and stops once expired.
     ws_ok = _FakeWs2()
     monkeypatch.setattr(art_backend, "_get_ws2", lambda: ws_ok)
     monkeypatch.setattr(art_backend.time, "monotonic", lambda: ws_ok.clock)
     stream = art_backend._WinUnixStream(sock_path, timeout=0.5)
     try:
+        assert ws_ok.ioctls == [
+            (art_backend._WINSOCK_FIONBIO, 1),
+            (art_backend._WINSOCK_FIONBIO, 0),
+        ]
         stream.sendall(b"hi")  # clock 100.125 -> setsockopt 375ms, advances to 100.25
         assert stream.recv(1) == b"X"  # clock 100.25 -> setsockopt 250ms, advances to 100.625
         with pytest.raises(TimeoutError, match="recv timed out"):
@@ -927,6 +1003,96 @@ def test_server_backend_roundtrip_cross_client_safety_and_errors(tmp_path):
         finally:
             srv.stop()
         assert not ServerBackend.is_running(sock)
+
+
+def test_server_backend_concurrent_sessions_serialize_across_clients(tmp_path):
+    """Two independent ServerBackend clients running compound open->apply->get-info
+    sessions concurrently must serialize via <socket>.lock so A never gets B's image."""
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "shared.sock"
+        state: dict[str, Any] = {"opened": None, "applied": None}
+
+        def handler(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
+            verb = args[0]
+            if verb == "open":
+                state["opened"] = args[1]
+                return json.dumps({"ok": True}) + "\n", "", 0, False
+            if verb == "apply":
+                state["applied"] = args[1]
+                return json.dumps({"ok": True}) + "\n", "", 0, False
+            if verb == "get-info":
+                return (
+                    json.dumps({"ok": True, "result": {"opened": state["opened"], "applied": state["applied"]}}) + "\n",
+                    "",
+                    0,
+                    False,
+                )
+            return json.dumps({"ok": True}) + "\n", "", 0, False
+
+        srv = _MockAfUnixServer(sock, handler)
+        srv.start()
+        try:
+            img_a, img_b = tmp_path / "a.arw", tmp_path / "b.arw"
+            arp_a, arp_b = tmp_path / "a.arp", tmp_path / "b.arp"
+            for p in (img_a, img_b):
+                p.write_bytes(b"raw")
+            arp_a.write_text("[Exposure]\nCompensation=0\n", encoding="utf-8")
+            arp_b.write_text("[Exposure]\nCompensation=2\n", encoding="utf-8")
+
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+            seen: dict[str, list[tuple[str, str]]] = {"a": [], "b": []}
+
+            def run_client(label: str, img: Path, arp: Path) -> None:
+                client = ServerBackend(sock, timeout=5.0)
+                try:
+                    barrier.wait(timeout=2.0)
+                    for _ in range(4):
+                        with client.session(img) as eng:
+                            eng.run("open", str(img))
+                            time.sleep(0.025)
+                            eng.run("apply", str(arp))
+                            time.sleep(0.025)
+                            info = eng.run("get-info")
+                            seen[label].append((info["opened"], info["applied"]))
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            t_a = threading.Thread(target=run_client, args=("a", img_a, arp_a))
+            t_b = threading.Thread(target=run_client, args=("b", img_b, arp_b))
+            t_a.start()
+            t_b.start()
+            t_a.join(timeout=10.0)
+            t_b.join(timeout=10.0)
+
+            assert not errors
+            assert seen["a"] == [(str(img_a), str(arp_a))] * 4
+            assert seen["b"] == [(str(img_b), str(arp_b))] * 4
+
+            # Verify reentrancy in the same thread and timeout contention across threads.
+            held = threading.Event()
+            release = threading.Event()
+            contend_result: list[str] = []
+
+            def holder() -> None:
+                with server_socket_lock(sock, timeout=1.0):
+                    with server_socket_lock(sock, timeout=0.0):
+                        held.set()
+                        release.wait(timeout=2.0)
+
+            th = threading.Thread(target=holder)
+            th.start()
+            assert held.wait(timeout=2.0)
+            try:
+                with pytest.raises(BackendTimeout):
+                    with server_socket_lock(sock, timeout=0.05):
+                        contend_result.append("acquired")
+            finally:
+                release.set()
+                th.join(timeout=2.0)
+            assert contend_result == []
+        finally:
+            srv.stop()
 
 
 def test_connect_or_inprocess_prefers_running_server_and_falls_back(monkeypatch):

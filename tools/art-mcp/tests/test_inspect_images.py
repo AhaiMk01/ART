@@ -200,7 +200,10 @@ async def test_render_100_paths_are_accepted(tmp_path, roll):
     assert len(result.structured_content["items"]) == 100
 
 
-@pytest.mark.parametrize("bad_tag", ["-overwrite_original", "Software*", "EXIF:?"])
+@pytest.mark.parametrize(
+    "bad_tag",
+    ["-overwrite_original", "Software*", "EXIF:?", "XMP:Software", "IPTC:Artist", "Xmp.xmp.Software"],
+)
 async def test_render_a_bad_tag_name_fails_the_call_even_when_no_frame_is_open(tmp_path, roll, bad_tag):
     async with Client(render_server(tmp_path)) as client:
         result = await client.call_tool("inspect_images", {"paths": paths(roll), "tags": [bad_tag]})

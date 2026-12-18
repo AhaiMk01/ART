@@ -18,6 +18,7 @@ from art_mcp.backend import (
     ServerBackend,
     default_server_socket,
     find_art_cli,
+    server_socket_lock,
 )
 
 DEFAULT_START_TIMEOUT = 15.0
@@ -170,90 +171,103 @@ def _run_status(ctx: Context, sock: Path) -> dict[str, Any]:
 
 
 def _run_start(ctx: Context, sock: Path) -> dict[str, Any]:
-    initial = ServerBackend.probe(sock, timeout=0.5)
-    if initial == "running":
-        return {
-            "server": "already running (no-op)",
-            "socket": _show_socket(sock),
-            "help": ["art-axi server status", "art-axi server stop"],
-        }
-    if initial == "busy":
-        return {
-            "server": "already running (busy)",
-            "socket": _show_socket(sock),
-            "help": ["art-axi server status", "art-axi server stop"],
-        }
-    cli_path = find_art_cli(ctx.art_dir, env=os.environ)
-    if cli_path is None:
-        raise Failure(
-            "ART-cli not found; pass --art-dir or set ART_DIR",
-            [
-                "set ART_DIR to your ART build/install folder",
-                "or pass --art-dir <folder> to `art-axi server start`",
-            ],
-            "art_not_found",
-        )
+    wait_s = ctx.timeout if ctx.timeout is not None else DEFAULT_START_TIMEOUT
+    deadline = time.monotonic() + max(0.1, wait_s)
     try:
         sock.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         raise Failure(f"cannot create socket directory {shown(sock.parent)}: {e}", code="server_failed") from e
 
-    # servermode.cc requires --socket PATH before --server.
-    cmd = [str(cli_path), "--socket", str(sock), "--server"]
     try:
-        proc = _spawn_detached(cmd, _server_env(cli_path))
-    except OSError as e:
-        raise Failure(f"cannot start {shown(cli_path)}: {e}", code="server_failed") from e
-
-    wait_s = ctx.timeout if ctx.timeout is not None else DEFAULT_START_TIMEOUT
-    deadline = time.monotonic() + max(0.1, wait_s)
-    try:
-        while time.monotonic() < deadline:
-            rc = proc.poll()
-            if rc is not None:
-                _reap_child(proc)
-                if ServerBackend.probe(sock, timeout=0.5) in ("running", "busy"):
-                    return {
-                        "server": "already running (no-op)",
-                        "socket": _show_socket(sock),
-                        "help": ["art-axi server status", "art-axi server stop"],
-                    }
-                raise Failure(
-                    f"ART-cli --server exited early with status {rc}",
-                    ["verify your ART build with `ART-cli --server -V`"],
-                    "server_failed",
-                )
-            if ServerBackend.probe(sock, timeout=0.5) == "running":
-                if proc.poll() is not None:
-                    _reap_child(proc)
-                    return {
-                        "server": "already running (no-op)",
-                        "socket": _show_socket(sock),
-                        "help": ["art-axi server status", "art-axi server stop"],
-                    }
+        lock_ctx = server_socket_lock(sock, timeout=max(0.0, deadline - time.monotonic()))
+        with lock_ctx:
+            initial = ServerBackend.probe(sock, timeout=0.5)
+            if initial == "running":
                 return {
-                    "server": "started",
-                    "pid": proc.pid,
+                    "server": "already running (no-op)",
                     "socket": _show_socket(sock),
                     "help": ["art-axi server status", "art-axi server stop"],
                 }
-            time.sleep(_POLL_INTERVAL)
-    except BaseException:
-        _reap_child(proc)
-        raise
+            if initial == "busy":
+                return {
+                    "server": "already running (busy)",
+                    "socket": _show_socket(sock),
+                    "help": ["art-axi server status", "art-axi server stop"],
+                }
+            cli_path = find_art_cli(ctx.art_dir, env=os.environ)
+            if cli_path is None:
+                raise Failure(
+                    "ART-cli not found; pass --art-dir or set ART_DIR",
+                    [
+                        "set ART_DIR to your ART build/install folder",
+                        "or pass --art-dir <folder> to `art-axi server start`",
+                    ],
+                    "art_not_found",
+                )
 
-    _reap_child(proc)
-    if ServerBackend.probe(sock, timeout=0.5) in ("running", "busy"):
-        return {
-            "server": "already running (no-op)",
-            "socket": _show_socket(sock),
-            "help": ["art-axi server status", "art-axi server stop"],
-        }
-    raise Failure(
-        f"ART-cli --server did not respond on {_show_socket(sock)} within {wait_s:g}s",
-        ["retry with --timeout <seconds>"],
-        "timeout",
-    )
+            # servermode.cc requires --socket PATH before --server.
+            cmd = [str(cli_path), "--socket", str(sock), "--server"]
+            try:
+                proc = _spawn_detached(cmd, _server_env(cli_path))
+            except OSError as e:
+                raise Failure(f"cannot start {shown(cli_path)}: {e}", code="server_failed") from e
+
+            try:
+                while time.monotonic() < deadline:
+                    rc = proc.poll()
+                    if rc is not None:
+                        _reap_child(proc)
+                        if ServerBackend.probe(sock, timeout=0.5) in ("running", "busy"):
+                            return {
+                                "server": "already running (no-op)",
+                                "socket": _show_socket(sock),
+                                "help": ["art-axi server status", "art-axi server stop"],
+                            }
+                        raise Failure(
+                            f"ART-cli --server exited early with status {rc}",
+                            ["verify your ART build with `ART-cli --server -V`"],
+                            "server_failed",
+                        )
+                    probe_s = min(0.5, max(0.05, deadline - time.monotonic()))
+                    if ServerBackend.probe(sock, timeout=probe_s) == "running":
+                        if proc.poll() is not None:
+                            _reap_child(proc)
+                            return {
+                                "server": "already running (no-op)",
+                                "socket": _show_socket(sock),
+                                "help": ["art-axi server status", "art-axi server stop"],
+                            }
+                        return {
+                            "server": "started",
+                            "pid": proc.pid,
+                            "socket": _show_socket(sock),
+                            "help": ["art-axi server status", "art-axi server stop"],
+                        }
+                    time.sleep(_POLL_INTERVAL)
+            except BaseException:
+                _reap_child(proc)
+                raise
+
+            _reap_child(proc)
+            if ServerBackend.probe(sock, timeout=0.5) in ("running", "busy"):
+                return {
+                    "server": "already running (no-op)",
+                    "socket": _show_socket(sock),
+                    "help": ["art-axi server status", "art-axi server stop"],
+                }
+            raise Failure(
+                f"ART-cli --server did not respond on {_show_socket(sock)} within {wait_s:g}s",
+                ["retry with --timeout <seconds>"],
+                "timeout",
+            )
+    except BackendTimeout as e:
+        raise Failure(
+            f"ART-cli --server did not respond on {_show_socket(sock)} within {wait_s:g}s",
+            ["retry with --timeout <seconds>", "check `art-axi server status`"],
+            "timeout",
+        ) from e
+    except BackendError as e:
+        raise Failure(f"cannot lock ART server socket {_show_socket(sock)}: {e}", code="server_failed") from e
 
 
 def _run_stop(ctx: Context, sock: Path) -> dict[str, Any]:

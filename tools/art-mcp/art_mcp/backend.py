@@ -657,6 +657,162 @@ class _DeadlineSocket:
         self._sock.close()
 
 
+# -- Cross-process lock on <socket_path>.lock ------------------------------
+
+_LOCK_POLL_INTERVAL = 0.01
+_socket_lock_local = threading.local()
+
+if sys.platform == "win32":
+    import msvcrt as _msvcrt
+
+    _WIN_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+    _WIN_LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+    _WIN_ERROR_LOCK_VIOLATION = 33
+    _WIN_ERROR_IO_PENDING = 997
+
+    class _WinOverlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        ]
+
+    _k32_lock = threading.Lock()
+    _k32_dll: Any = None
+
+    def _get_kernel32() -> Any:
+        global _k32_dll
+        with _k32_lock:
+            if _k32_dll is not None:
+                return _k32_dll
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.LockFileEx.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(_WinOverlapped),
+            ]
+            k32.LockFileEx.restype = ctypes.c_int
+            k32.UnlockFileEx.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(_WinOverlapped),
+            ]
+            k32.UnlockFileEx.restype = ctypes.c_int
+            _k32_dll = k32
+            return k32
+
+    def _try_lock_file(fd: int) -> bool:
+        k32 = _get_kernel32()
+        handle = ctypes.c_void_p(_msvcrt.get_osfhandle(fd))
+        ov = _WinOverlapped()
+        flags = _WIN_LOCKFILE_EXCLUSIVE_LOCK | _WIN_LOCKFILE_FAIL_IMMEDIATELY
+        if k32.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(ov)):
+            return True
+        err = ctypes.get_last_error()
+        if err in (_WIN_ERROR_LOCK_VIOLATION, _WIN_ERROR_IO_PENDING):
+            return False
+        raise ctypes.WinError(err)
+
+    def _unlock_file(fd: int) -> None:
+        k32 = _get_kernel32()
+        handle = ctypes.c_void_p(_msvcrt.get_osfhandle(fd))
+        ov = _WinOverlapped()
+        k32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(ov))
+
+else:
+    import errno as _errno
+    import fcntl as _fcntl
+
+    def _try_lock_file(fd: int) -> bool:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        except OSError as e:
+            if e.errno in (_errno.EACCES, _errno.EAGAIN, _errno.EWOULDBLOCK):
+                return False
+            raise
+
+    def _unlock_file(fd: int) -> None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+
+
+def _socket_lock_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+@contextmanager
+def server_socket_lock(
+    socket_path: Path | str,
+    *,
+    timeout: float | None = None,
+) -> Iterator[None]:
+    """Acquire a cross-process exclusive lock on ``<socket_path>.lock``.
+
+    Reentrant within the same thread; serializes independent threads and
+    processes sharing an ``ART-cli --server`` socket. Raises ``BackendTimeout``
+    if the lock cannot be acquired within ``timeout`` seconds, or
+    ``BackendError`` if the lock file cannot be opened or locked.
+    """
+    sock = Path(socket_path)
+    lock_path = sock.with_name(sock.name + ".lock")
+    key = _socket_lock_key(lock_path)
+    depths: dict[str, int] = _socket_lock_local.__dict__.setdefault("depths", {})
+    if depths.get(key, 0) > 0:
+        depths[key] += 1
+        try:
+            yield
+        finally:
+            depths[key] -= 1
+        return
+
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "a+b")
+    except OSError as e:
+        raise BackendError(f"cannot open ART server lock {lock_path}: {e}") from e
+
+    deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+    acquired = False
+    try:
+        fd = handle.fileno()
+        while True:
+            try:
+                if _try_lock_file(fd):
+                    acquired = True
+                    break
+            except OSError as e:
+                raise BackendError(f"cannot lock ART server lock {lock_path}: {e}") from e
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise BackendTimeout(f"timeout waiting for ART server lock {lock_path}")
+                time.sleep(min(_LOCK_POLL_INTERVAL, rem))
+            else:
+                time.sleep(_LOCK_POLL_INTERVAL)
+
+        depths[key] = 1
+        try:
+            yield
+        finally:
+            depths[key] = 0
+    finally:
+        if acquired:
+            try:
+                _unlock_file(handle.fileno())
+            except OSError:
+                pass
+        handle.close()
+
+
 # -- Windows Winsock2 AF_UNIX fallback (CPython on Windows omits socket.AF_UNIX) --
 
 _WINSOCK_AF_UNIX = 1
@@ -664,9 +820,28 @@ _WINSOCK_SOCK_STREAM = 1
 _WINSOCK_SOL_SOCKET = 0xFFFF
 _WINSOCK_SO_SNDTIMEO = 0x1005
 _WINSOCK_SO_RCVTIMEO = 0x1006
+_WINSOCK_SO_ERROR = 0x1007
+_WINSOCK_FIONBIO = 0x8004667E
+_WINSOCK_WSAEWOULDBLOCK = 10035
+_WINSOCK_WSAEINPROGRESS = 10036
 _WINSOCK_WSAETIMEDOUT = 10060
 _WINSOCK_WSAECONNREFUSED = 10061
 _WINSOCK_CHUNK = 0x100000
+
+
+class _WinFdSet(ctypes.Structure):
+    _fields_ = [
+        ("fd_count", ctypes.c_uint),
+        ("fd_array", ctypes.c_size_t * 1),
+    ]
+
+
+class _WinTimeval(ctypes.Structure):
+    _fields_ = [
+        ("tv_sec", ctypes.c_long),
+        ("tv_usec", ctypes.c_long),
+    ]
+
 
 _ws2_lock = threading.Lock()
 _ws2_dll: Any = None
@@ -685,8 +860,26 @@ def _get_ws2() -> Any:
         ws2.socket.restype = sock_t
         ws2.connect.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int]
         ws2.connect.restype = ctypes.c_int
+        ws2.ioctlsocket.argtypes = [sock_t, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        ws2.ioctlsocket.restype = ctypes.c_int
+        ws2.select.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(_WinFdSet),
+            ctypes.POINTER(_WinFdSet),
+            ctypes.POINTER(_WinFdSet),
+            ctypes.POINTER(_WinTimeval),
+        ]
+        ws2.select.restype = ctypes.c_int
         ws2.setsockopt.argtypes = [sock_t, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
         ws2.setsockopt.restype = ctypes.c_int
+        ws2.getsockopt.argtypes = [
+            sock_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        ws2.getsockopt.restype = ctypes.c_int
         ws2.send.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         ws2.send.restype = ctypes.c_int
         ws2.recv.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
@@ -731,16 +924,74 @@ class _WinUnixStream:
             self._set_timeout_ms(_WINSOCK_SO_SNDTIMEO, ms)
             addr = struct.pack(f"<H{_AF_UNIX_PATH_MAX}s", _WINSOCK_AF_UNIX, raw)
             addr_buf = ctypes.create_string_buffer(addr, len(addr))
-            if ws2.connect(fd, addr_buf, len(addr)) != 0:
-                err = ws2.WSAGetLastError()
-                if err == _WINSOCK_WSAETIMEDOUT:
-                    raise TimeoutError(f"timed out connecting to {path}")
-                if err == _WINSOCK_WSAECONNREFUSED:
-                    raise ConnectionRefusedError(err, f"connect({path}) failed (WSA {err})")
-                raise OSError(err, f"connect({path}) failed (WSA {err})")
+            if deadline is not None:
+                self._connect_with_deadline(path, addr_buf, len(addr))
+            elif ws2.connect(fd, addr_buf, len(addr)) != 0:
+                self._raise_connect_error(path, ws2.WSAGetLastError())
         except BaseException:
             self.close()
             raise
+
+    @staticmethod
+    def _raise_connect_error(path: Path, err: int) -> NoReturn:
+        if err == _WINSOCK_WSAETIMEDOUT:
+            raise TimeoutError(f"timed out connecting to {path}")
+        if err == _WINSOCK_WSAECONNREFUSED:
+            raise ConnectionRefusedError(err, f"connect({path}) failed (WSA {err})")
+        raise OSError(err, f"connect({path}) failed (WSA {err})")
+
+    def _set_nonblocking(self, enabled: bool) -> None:
+        mode = ctypes.c_uint32(1 if enabled else 0)
+        rc = self._ws2.ioctlsocket(self._fd, _WINSOCK_FIONBIO, ctypes.byref(mode))
+        if rc != 0:
+            err = self._ws2.WSAGetLastError()
+            raise OSError(err, f"ioctlsocket(FIONBIO={int(enabled)}) failed (WSA {err})")
+
+    def _connect_with_deadline(self, path: Path, addr_buf: Any, addr_len: int) -> None:
+        assert self._deadline is not None
+        self._set_nonblocking(True)
+        rc = self._ws2.connect(self._fd, addr_buf, addr_len)
+        if rc != 0:
+            err = self._ws2.WSAGetLastError()
+            if err not in (_WINSOCK_WSAEWOULDBLOCK, _WINSOCK_WSAEINPROGRESS):
+                self._raise_connect_error(path, err)
+            rem = self._deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"timed out connecting to {path}")
+            sec = min(int(rem), 0x7FFFFFFF)
+            usec = int((rem - int(rem)) * 1_000_000) if sec < 0x7FFFFFFF else 0
+            if sec == 0 and usec == 0:
+                usec = 1
+            writefds = _WinFdSet(1, (self._fd,))
+            exceptfds = _WinFdSet(1, (self._fd,))
+            tv = _WinTimeval(sec, usec)
+            ready = self._ws2.select(
+                0, None, ctypes.byref(writefds), ctypes.byref(exceptfds), ctypes.byref(tv)
+            )
+            if ready == 0:
+                raise TimeoutError(f"timed out connecting to {path}")
+            if ready < 0:
+                sel_err = self._ws2.WSAGetLastError()
+                raise OSError(sel_err, f"select(connect {path}) failed (WSA {sel_err})")
+            so_err = ctypes.c_int(0)
+            so_err_len = ctypes.c_int(ctypes.sizeof(so_err))
+            if (
+                self._ws2.getsockopt(
+                    self._fd,
+                    _WINSOCK_SOL_SOCKET,
+                    _WINSOCK_SO_ERROR,
+                    ctypes.byref(so_err),
+                    ctypes.byref(so_err_len),
+                )
+                != 0
+            ):
+                g_err = self._ws2.WSAGetLastError()
+                raise OSError(g_err, f"getsockopt(SO_ERROR) failed (WSA {g_err})")
+            if so_err.value != 0:
+                self._raise_connect_error(path, so_err.value)
+            if writefds.fd_count == 0:
+                raise OSError(f"connect({path}) failed")
+        self._set_nonblocking(False)
 
     def _remaining_ms(self, op: str) -> int:
         if self._deadline is None:
@@ -878,7 +1129,7 @@ class ServerBackend:
         (missing socket or connection refused)."""
         try:
             client = cls(socket_path, timeout=timeout, env=env)
-            reply = client.run("ping")
+            reply = client._raw_exec("ping", ())
             return "running" if reply.get("result") == "pong" else "stopped"
         except BackendTimeout:
             return "busy"
@@ -901,7 +1152,8 @@ class ServerBackend:
         with self._lock:
             if self._closed:
                 raise BackendError("backend is closed")
-            yield _ServerSessionHandle(self)
+            with server_socket_lock(self.socket_path, timeout=self.timeout):
+                yield _ServerSessionHandle(self)
 
     def run(self, verb: str, *args: Any) -> dict[str, Any]:
         with self.session() as eng:

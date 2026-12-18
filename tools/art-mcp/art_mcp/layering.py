@@ -19,14 +19,26 @@ DRC_LEGACY_GROUP = "FattalToneMapping"
 DRC_RENAME_VERSION = 1046
 """The profile version that renamed ``FattalToneMapping`` to
 ``DynamicRangeCompression``."""
-FILM_OLD_KEYS = (
+FILM_POWER_LAW_KEYS = (
     "RedRatio", "GreenExponent", "BlueRatio", "RedBase", "GreenBase", "BlueBase",
-    "RefInput", "RefOutput", "ColorSpace", "BackCompat",
+    "RefInput", "RefOutput", "BackCompat",
 )  # fmt: skip
+"""Power-law-only Film Negative keys (never used by NamiColor)."""
+FILM_OLD_KEYS = (*FILM_POWER_LAW_KEYS, "ColorSpace")
 """Film Negative keys of the processing methods before ``Method`` existed
 (``kFilmNegativeOldKeys`` in procparams.cc)."""
+FILM_NEW_KEYS = (
+    "FilmType", "InputGamma", "NamiColorInputGain", "NamiColorMasterGain",
+    "NamiColorMasterShift", "NamiColorFitBase", "NamiColorFitBaseAnchor",
+    "NamiColorBlack", "NamiColorGain", "NamiColorShift", "TransmissionFloor",
+    "Flare", "MatrixPreset", "Matrix", "MatrixBasis", "CalibrationNote",
+    "CineonReferenceWhite",
+)  # fmt: skip
+"""Fork-only Film Negative keys (NamiColor, Matrix, Flare, etc.) absent from
+official upstream ART profiles."""
 FILM_METHOD_VERSION = 1046
-"""The profile version that introduced ``[Film Negative] Method``."""
+"""The profile version that renamed ``FattalToneMapping`` to
+``DynamicRangeCompression`` (official upstream 1046/1047 still omit ``Method``)."""
 
 
 def _drc_group_for(profile: KeyFile) -> str:
@@ -73,15 +85,17 @@ def overlay(base: KeyFile, *layers: KeyFile) -> KeyFile:
 
 
 def film_method_missing(layer: KeyFile) -> bool:
-    """Whether ``layer`` is a pre-``Method`` (or versionless) partial that
-    still carries old Film Negative keys: ART reads it as power_law, which the
-    base's own ``Method`` must not override
+    """Whether ``layer`` is an upstream/pre-``Method`` (or versionless) profile
+    that carries Power-law Film Negative keys and no fork-only keys: ART reads
+    it as ``power_law``, which the base's own ``Method`` must not override
     (``filmNegativeMissingMethodSelectsPowerLaw``)."""
     film = layer.get(FILM_NEGATIVE, {})
-    if "Method" in film or not any(key in film for key in FILM_OLD_KEYS):
+    if "Method" in film or any(key in film for key in FILM_NEW_KEYS):
         return False
     version = layer.get("Version", {}).get("Version")
     try:
-        return version is None or int(version) < FILM_METHOD_VERSION
+        is_legacy_version = version is None or int(version) < FILM_METHOD_VERSION
     except ValueError:
-        return True
+        is_legacy_version = True
+    keys = FILM_OLD_KEYS if is_legacy_version else FILM_POWER_LAW_KEYS
+    return any(key in film for key in keys)

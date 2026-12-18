@@ -46,12 +46,47 @@ def test_old_film_keys_without_a_method_select_power_law():
         assert merged["Film Negative"]["Method"] == "power_law"
 
 
-def test_a_method_or_a_newer_version_keeps_the_film_method():
+def test_a_method_or_fork_keys_keep_the_film_method():
     with_method = overlay(BASE, {"Film Negative": {"RedRatio": "1.3", "Method": "namicolor"}})
-    newer = overlay(BASE, {"Version": {"Version": "1046"}, "Film Negative": {"RedRatio": "1.3"}})
     no_old_keys = overlay(BASE, {"Film Negative": {"Enabled": "true"}})
+    color_space_only = overlay(BASE, {"Version": {"Version": "1047"}, "Film Negative": {"ColorSpace": "0"}})
+    with_nami = overlay(
+        BASE,
+        {"Version": {"Version": "1047"}, "Film Negative": {"RedRatio": "1.3", "NamiColorMasterGain": "0.1"}},
+    )
+    with_matrix = overlay(
+        BASE,
+        {"Version": {"Version": "1047"}, "Film Negative": {"RedRatio": "1.3", "MatrixPreset": "identity"}},
+    )
+    with_flare = overlay(
+        BASE,
+        {"Version": {"Version": "1047"}, "Film Negative": {"RedRatio": "1.3", "Flare": "0.01;0.01;0.01"}},
+    )
 
-    assert [m["Film Negative"]["Method"] for m in (with_method, newer, no_old_keys)] == ["namicolor"] * 3
+    assert [
+        m["Film Negative"]["Method"]
+        for m in (with_method, no_old_keys, color_space_only, with_nami, with_matrix, with_flare)
+    ] == ["namicolor"] * 6
+
+
+def test_official_upstream_1046_and_1047_power_law_preset_overrides_namicolor():
+    for version in ("1046", "1047"):
+        upstream_preset = {
+            "Version": {"AppVersion": "1.26", "Version": version},
+            "Film Negative": {
+                "Enabled": "true",
+                "RedRatio": "1.36",
+                "GreenExponent": "1.5",
+                "BlueRatio": "0.86",
+                "RefInput": "100;80;60",
+                "RefOutput": "2730;2730;2730",
+                "ColorSpace": "0",
+            },
+        }
+        merged = overlay(BASE, upstream_preset)
+
+        assert merged["Film Negative"]["Method"] == "power_law"
+        assert merged["Film Negative"]["RedRatio"] == "1.36"
 
 
 def test_fattal_tone_mapping_partial_canonicalizes_into_dynamic_range_compression():

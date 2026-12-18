@@ -786,3 +786,88 @@ def test_server_start_reaps_child_on_timeout_early_exit_and_race_loss(tmp_path, 
         finally:
             for s in winner:
                 s.stop()
+
+
+def test_server_start_concurrent_calls_serialize_and_never_report_losing_pid(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+
+    from test_backend import _MockAfUnixServer, _short_socket_dir
+
+    from art_mcp.axi import server as axi_server
+
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "c.sock"
+        monkeypatch.setenv("ART_AXI_HOME", str(tmp_path / "state"))
+        monkeypatch.setenv("ART_SERVER_SOCKET", str(sock))
+        monkeypatch.setattr(axi_server, "find_art_cli", lambda *a, **kw: tmp_path / "ART-cli")
+
+        def handler(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
+            if args[0] == "ping":
+                return json.dumps({"ok": True, "result": "pong"}) + "\n", "", 0, False
+            return json.dumps({"ok": True}) + "\n", "", 0, False
+
+        servers: list[_MockAfUnixServer] = []
+        spawn_pids: list[int] = []
+        spawn_lock = threading.Lock()
+
+        class _FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        def slow_spawn(_cmd: list[str], _env: dict[str, str]) -> _FakeProc:
+            with spawn_lock:
+                pid = 60000 + len(spawn_pids) + 1
+                spawn_pids.append(pid)
+            time.sleep(0.15)
+            srv = _MockAfUnixServer(sock, handler)
+            srv.start()
+            servers.append(srv)
+            return _FakeProc(pid)
+
+        monkeypatch.setattr(axi_server, "_spawn_detached", slow_spawn)
+
+        barrier = threading.Barrier(2)
+        results: list[dict[str, object]] = []
+        errors: list[BaseException] = []
+        res_lock = threading.Lock()
+
+        def worker() -> None:
+            try:
+                ctx = core.Context(tmp_path / "state", None, 5.0, socket=str(sock))
+                barrier.wait(timeout=2.0)
+                out = axi_server._run_start(ctx, sock)
+                with res_lock:
+                    results.append(out)
+            except BaseException as exc:  # pragma: no cover
+                with res_lock:
+                    errors.append(exc)
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+
+        try:
+            assert not errors
+            assert len(spawn_pids) == 1
+            assert len(results) == 2
+            started = [r for r in results if r["server"] == "started"]
+            noop = [r for r in results if r["server"] == "already running (no-op)"]
+            assert len(started) == 1 and started[0]["pid"] == spawn_pids[0]
+            assert len(noop) == 1 and "pid" not in noop[0]
+        finally:
+            for s in servers:
+                s.stop()
