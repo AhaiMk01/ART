@@ -53,6 +53,7 @@ from art_mcp.axi.images import (
 )
 from art_mcp.axi.measuring import build_sample, build_stats, run_sample, run_stats
 from art_mcp.axi.output import rows
+from art_mcp.axi.server import build_server, run_server
 from art_mcp.axi.state import default_home
 from art_mcp.axi.viewing import build_compare, build_preview, build_sheet, run_compare, run_preview, run_sheet
 from art_mcp.axi.writing import build_export, build_partial, build_save, run_export, run_partial, run_save
@@ -215,6 +216,18 @@ COMMANDS = {
             ],
             {"--dest": "use --out <arp>", "--verbose": "use --keys"},
         ),
+        Command(
+            "server",
+            "Start, stop, or check a background ART-cli --server for cross-invocation caching.",
+            build_server,
+            run_server,
+            [
+                "art-axi server start",
+                "art-axi server status",
+                "art-axi server stop",
+                "art-axi server start --socket /tmp/art.sock",
+            ],
+        ),
     )  # fmt: skip
 }
 
@@ -266,7 +279,8 @@ def top_help() -> dict[str, Any]:
             [{"name": c.name, "summary": c.summary, "usage": c.usage()} for c in COMMANDS.values()],
             ["name", "summary", "usage"],
         ),
-        "globals": "--art-dir <folder> (ART-cli's folder; default ART_DIR, PATH, newest install), --timeout <s>",
+        "globals": "--art-dir <folder> (ART's folder; default ART_DIR, PATH, newest install), "
+        "--socket <path> (ART-cli --server socket; default ART_SERVER_SOCKET), --timeout <s>",
         "state": "working profiles persist between runs in ART_AXI_HOME (default: per-user state folder)",
         "help": ["art-axi <command> --help"],
     }
@@ -281,7 +295,13 @@ def run(argv: list[str], session_factory: Callable[[Context], Any] | None = None
                 timeout = float(globals_["--timeout"])
             except ValueError:
                 raise UsageError(f"--timeout takes seconds, not {globals_['--timeout']!r}") from None
-        ctx = Context(default_home(), globals_.get("--art-dir"), timeout, session_factory)
+        ctx = Context(
+            default_home(),
+            globals_.get("--art-dir"),
+            timeout,
+            session_factory,
+            socket=globals_.get("--socket"),
+        )
         try:
             if not argv:
                 emit(run_home(ctx))

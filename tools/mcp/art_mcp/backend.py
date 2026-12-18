@@ -1,4 +1,4 @@
-"""In-process libART backend and minimal ``ArtBackend`` protocol.
+"""In-process libART backend, ``ART-cli --server`` socket backend, and minimal ``ArtBackend`` protocol.
 
 All Render/AXI operations talk to ART through ``ArtBackend.run(verb, *args)``
 (returning the JSON ``result`` dict of the command, or ``{}`` when the command
@@ -10,17 +10,27 @@ handles Windows DLL search directories cleanly, discovers ``libART`` and
 ``data_dir`` via ``artdir``, and pools engine instances up to ``max_workers``
 so repeated operations on an image reuse its decoded raw and incremental
 preview state.
+
+``ServerBackend`` talks directly to a running ``ART-cli --server`` over an
+``AF_UNIX`` socket using the ``ART1`` wire protocol from
+``src/engine/remote/wire.cc`` (natively via ``socket.AF_UNIX`` on POSIX and
+Winsock2 ``ws2_32.dll`` on Windows), enabling cross-invocation caching for
+``art-axi`` with zero subprocess overhead per command.
 """
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import importlib
 import importlib.util
+import json
 import os
+import socket
+import struct
 import sys
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +41,11 @@ from art_mcp.concurrency import image_key
 
 ART_ERR_TIMEOUT = 6
 ART_ERR_UNSUPPORTED = 8
+
+WIRE_MAX_REQUEST = 1 << 20
+WIRE_MAX_FRAME = 64 << 20
+_WIRE_MAX_HEADER = 40
+_AF_UNIX_PATH_MAX = 108
 
 
 class BackendError(Exception):
@@ -355,20 +370,9 @@ class LibArtBackend:
             raise BackendError(str(e)) from e
 
         if not result.ok:
-            msg = result.error or f"{verb} failed"
-            low = msg.lower()
-            if "unknown command" in low or "not supported" in low or "unsupported" in low:
-                raise BackendUnsupported(msg)
-            if "timeout" in low:
-                raise BackendTimeout(msg)
-            raise BackendCommandError(verb, msg)
+            _raise_command_error(verb, result.error or f"{verb} failed")
 
-        data = result.data
-        if data is None:
-            return {}
-        if isinstance(data, dict):
-            return data
-        return {"result": data}
+        return _wrap_result_data(result.data)
 
     def close(self) -> None:
         with self._pool_lock:
@@ -376,3 +380,536 @@ class LibArtBackend:
             idle, self._idle = self._idle, []
         for slot in idle:
             self._close_engine(slot.engine)
+
+
+def _raise_command_error(verb: str, msg: str) -> None:
+    low = msg.lower()
+    if "unknown command" in low or "not supported" in low or "unsupported" in low:
+        raise BackendUnsupported(msg)
+    if "timeout" in low:
+        raise BackendTimeout(msg)
+    raise BackendCommandError(verb, msg)
+
+
+def _wrap_result_data(data: Any) -> dict[str, Any]:
+    if data is None:
+        return {}
+    if isinstance(data, dict):
+        return data
+    return {"result": data}
+
+
+def default_server_socket(env: Mapping[str, str] = os.environ, *, system: str | None = None) -> Path:
+    """Default ``ART-cli --server`` Unix domain socket path, matching
+    ``art::engine::remote::ipc::defaultSocketPath`` in ``unix_socket.cc`` verbatim.
+
+    Order of precedence:
+    - ``$ART_SERVER_SOCKET`` if non-empty.
+    - Windows: ``%TEMP%`` (else ``%TMP%``) + ``ART-<USERNAME or 'user'>/server.sock``.
+    - POSIX: ``$XDG_RUNTIME_DIR/ART/server.sock`` if ``$XDG_RUNTIME_DIR`` starts
+      with ``/``, else ``<$TMPDIR or /tmp>/ART-<$USER or euid>/server.sock``.
+    """
+    override = env.get("ART_SERVER_SOCKET")
+    if override:
+        return Path(override)
+
+    host = system or artdir.host_system()
+    if host == "windows":
+        tmp = env.get("TEMP") or env.get("TMP")
+        if not tmp:
+            raise BackendError("no temporary directory (TEMP) for the socket; use --socket or ART_SERVER_SOCKET")
+        t = tmp
+        while len(t) > 1 and t[-1] in ("\\", "/"):
+            t = t[:-1]
+        user = env.get("USERNAME") or "user"
+        return Path(t) / f"ART-{user}" / "server.sock"
+
+    xdg = env.get("XDG_RUNTIME_DIR", "")
+    if xdg.startswith("/"):
+        return Path(xdg) / "ART" / "server.sock"
+
+    tmp = env.get("TMPDIR") or "/tmp"
+    t = tmp
+    while len(t) > 1 and t.endswith("/"):
+        t = t[:-1]
+    user = env.get("USER") or (str(os.geteuid()) if hasattr(os, "geteuid") else "user")
+    return Path(t) / f"ART-{user}" / "server.sock"
+
+
+def encode_wire_request(args: Sequence[str], cwd: str = "") -> bytes:
+    """Encode an ``ART1`` wire request matching ``wire::writeRequest`` in ``wire.cc``."""
+    parts = [cwd, "0", *(str(a) for a in args)]
+    chunks: list[bytes] = []
+    for item in parts:
+        encoded = item.encode("utf-8")
+        if b"\x00" in encoded:
+            raise BackendError("wire request argument contains NUL byte")
+        chunks.append(encoded + b"\x00")
+    payload = b"".join(chunks)
+    if len(payload) > WIRE_MAX_REQUEST:
+        raise BackendError(f"wire request too large ({len(payload)} bytes > {WIRE_MAX_REQUEST})")
+    header = f"ART1 {len(payload)}\n".encode("ascii")
+    return header + payload
+
+
+def _parse_wire_header(line: bytes) -> tuple[str, int]:
+    if len(line) < 3 or line[1] != 0x20:  # ' '
+        raise BackendError("protocol error")
+    kind = chr(line[0])
+    num = line[2:]
+    if not num or len(num) > 12 or not (num.isascii() and num.isdigit()):
+        raise BackendError("protocol error")
+    return kind, int(num)
+
+
+class _StreamReader:
+    """Buffered byte reader over a ``recv(n) -> bytes`` stream."""
+
+    def __init__(self, recv: Callable[[int], bytes]) -> None:
+        self._recv = recv
+        self._buf = bytearray()
+        self._pos = 0
+
+    def read_line(self, max_len: int = _WIRE_MAX_HEADER) -> bytes:
+        while True:
+            end = min(len(self._buf), self._pos + max_len + 1)
+            nl = self._buf.find(b"\n", self._pos, end)
+            if nl != -1:
+                line = bytes(self._buf[self._pos : nl])
+                self._pos = nl + 1
+                return line
+            if len(self._buf) - self._pos >= max_len:
+                raise BackendError("protocol error")
+            if self._pos > 0:
+                del self._buf[: self._pos]
+                self._pos = 0
+            chunk = self._recv(4096)
+            if not chunk:
+                raise BackendError("the connection to the server was lost")
+            self._buf.extend(chunk)
+
+    def read_exact(self, n: int) -> bytes:
+        if n == 0:
+            return b""
+        parts: list[bytes] = []
+        avail = len(self._buf) - self._pos
+        if avail >= n:
+            out = bytes(self._buf[self._pos : self._pos + n])
+            self._pos += n
+            return out
+        if avail > 0:
+            parts.append(bytes(self._buf[self._pos :]))
+            n -= avail
+        self._buf.clear()
+        self._pos = 0
+        while n > 0:
+            chunk = self._recv(min(n, 65536))
+            if not chunk:
+                raise BackendError("the connection to the server was lost")
+            parts.append(chunk)
+            n -= len(chunk)
+        return b"".join(parts)
+
+
+def read_wire_response(recv: Callable[[int], bytes]) -> tuple[bytes, bytes, int]:
+    """Read framed ``O`` / ``E`` / ``X`` response matching ``wire::readResponse``."""
+    reader = _StreamReader(recv)
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    while True:
+        line = reader.read_line(_WIRE_MAX_HEADER)
+        if not line:
+            raise BackendError("the connection to the server was lost")
+        kind, n = _parse_wire_header(line)
+        if kind == "X":
+            return b"".join(out_chunks), b"".join(err_chunks), n
+        if kind not in ("O", "E") or n > WIRE_MAX_FRAME:
+            raise BackendError("protocol error")
+        data = reader.read_exact(n)
+        if kind == "O":
+            out_chunks.append(data)
+        else:
+            err_chunks.append(data)
+
+
+class _UnixStream(Protocol):
+    def sendall(self, data: bytes) -> None: ...
+    def recv(self, n: int) -> bytes: ...
+    def close(self) -> None: ...
+
+
+# -- Windows Winsock2 AF_UNIX fallback (CPython on Windows omits socket.AF_UNIX) --
+
+_WINSOCK_AF_UNIX = 1
+_WINSOCK_SOCK_STREAM = 1
+_WINSOCK_SOL_SOCKET = 0xFFFF
+_WINSOCK_SO_SNDTIMEO = 0x1005
+_WINSOCK_SO_RCVTIMEO = 0x1006
+_WINSOCK_WSAETIMEDOUT = 10060
+_WINSOCK_CHUNK = 0x100000
+
+_ws2_lock = threading.Lock()
+_ws2_dll: Any = None
+
+
+def _get_ws2() -> Any:
+    global _ws2_dll
+    with _ws2_lock:
+        if _ws2_dll is not None:
+            return _ws2_dll
+        ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+        sock_t = ctypes.c_size_t
+        ws2.WSAStartup.argtypes = [ctypes.c_uint16, ctypes.c_void_p]
+        ws2.WSAStartup.restype = ctypes.c_int
+        ws2.socket.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        ws2.socket.restype = sock_t
+        ws2.connect.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int]
+        ws2.connect.restype = ctypes.c_int
+        ws2.setsockopt.argtypes = [sock_t, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        ws2.setsockopt.restype = ctypes.c_int
+        ws2.send.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        ws2.send.restype = ctypes.c_int
+        ws2.recv.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        ws2.recv.restype = ctypes.c_int
+        ws2.closesocket.argtypes = [sock_t]
+        ws2.closesocket.restype = ctypes.c_int
+        ws2.WSAGetLastError.argtypes = []
+        ws2.WSAGetLastError.restype = ctypes.c_int
+
+        wsa_data = ctypes.create_string_buffer(512)
+        rc = ws2.WSAStartup(0x0202, wsa_data)
+        if rc != 0:
+            raise OSError(rc, f"WSAStartup failed ({rc})")
+        _ws2_dll = ws2
+        return ws2
+
+
+class _WinUnixStream:
+    """Direct Winsock2 ``AF_UNIX`` stream client matching ``unix_socket.cc``."""
+
+    def __init__(self, path: Path, timeout: float | None) -> None:
+        raw = os.fsencode(str(path))
+        if not raw or len(raw) >= _AF_UNIX_PATH_MAX:
+            raise BackendError(
+                f"socket path too long (at most {_AF_UNIX_PATH_MAX - 1} bytes; "
+                f"use --socket or ART_SERVER_SOCKET): {path}"
+            )
+        ws2 = _get_ws2()
+        invalid = ctypes.c_size_t(-1).value
+        fd = ws2.socket(_WINSOCK_AF_UNIX, _WINSOCK_SOCK_STREAM, 0)
+        if fd == invalid:
+            err = ws2.WSAGetLastError()
+            raise OSError(err, f"socket(AF_UNIX) failed (WSA {err})")
+        self._ws2 = ws2
+        self._fd = fd
+        self._closed = False
+        try:
+            self._set_timeout(timeout)
+            addr = struct.pack(f"<H{_AF_UNIX_PATH_MAX}s", _WINSOCK_AF_UNIX, raw)
+            addr_buf = ctypes.create_string_buffer(addr, len(addr))
+            if ws2.connect(fd, addr_buf, len(addr)) != 0:
+                err = ws2.WSAGetLastError()
+                if err == _WINSOCK_WSAETIMEDOUT:
+                    raise TimeoutError(f"timed out connecting to {path}")
+                raise OSError(err, f"connect({path}) failed (WSA {err})")
+        except BaseException:
+            self.close()
+            raise
+
+    def _set_timeout(self, timeout: float | None) -> None:
+        ms = 0 if timeout is None else max(1, int(timeout * 1000))
+        val = ctypes.c_uint32(ms)
+        for opt in (_WINSOCK_SO_RCVTIMEO, _WINSOCK_SO_SNDTIMEO):
+            self._ws2.setsockopt(self._fd, _WINSOCK_SOL_SOCKET, opt, ctypes.byref(val), ctypes.sizeof(val))
+
+    def sendall(self, data: bytes) -> None:
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            chunk = bytes(view[offset : offset + _WINSOCK_CHUNK])
+            buf = ctypes.create_string_buffer(chunk, len(chunk))
+            sent = self._ws2.send(self._fd, buf, len(chunk), 0)
+            if sent <= 0:
+                err = self._ws2.WSAGetLastError()
+                if err == _WINSOCK_WSAETIMEDOUT:
+                    raise TimeoutError("socket send timed out")
+                raise OSError(err, f"socket send failed (WSA {err})")
+            offset += sent
+
+    def recv(self, n: int) -> bytes:
+        size = max(1, min(n, _WINSOCK_CHUNK))
+        buf = ctypes.create_string_buffer(size)
+        got = self._ws2.recv(self._fd, buf, size, 0)
+        if got == 0:
+            return b""
+        if got < 0:
+            err = self._ws2.WSAGetLastError()
+            if err == _WINSOCK_WSAETIMEDOUT:
+                raise TimeoutError("socket recv timed out")
+            raise OSError(err, f"socket recv failed (WSA {err})")
+        return buf.raw[:got]
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._ws2.closesocket(self._fd)
+
+
+def _connect_af_unix(path: Path, timeout: float | None) -> _UnixStream:
+    """Open an ``AF_UNIX`` stream connection to ``path`` on POSIX or Windows."""
+    if hasattr(socket, "AF_UNIX"):
+        raw = os.fsencode(str(path))
+        if not raw or len(raw) >= _AF_UNIX_PATH_MAX:
+            raise BackendError(
+                f"socket path too long (at most {_AF_UNIX_PATH_MAX - 1} bytes; "
+                f"use --socket or ART_SERVER_SOCKET): {path}"
+            )
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(str(path))
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+    if sys.platform == "win32":
+        return _WinUnixStream(path, timeout)
+    raise BackendUnsupported("AF_UNIX sockets are not supported on this platform")
+
+
+class _ServerSessionHandle:
+    """Exclusive handle inside ``ServerBackend.session``."""
+
+    def __init__(self, parent: ServerBackend) -> None:
+        self._parent = parent
+        self.max_workers = parent.max_workers
+
+    def run(self, verb: str, *args: Any) -> dict[str, Any]:
+        return self._parent._exec(verb, args)
+
+    @contextmanager
+    def session(self, image: Path | None = None) -> Iterator[ArtBackend]:
+        yield self
+
+    def close(self) -> None:
+        pass
+
+
+class ServerBackend:
+    """``ArtBackend`` client speaking the ``ART1`` wire protocol directly to a
+    running ``ART-cli --server`` over ``AF_UNIX`` (zero subprocess overhead)."""
+
+    max_workers: int = 1
+
+    def __init__(
+        self,
+        socket_path: Path | str | None = None,
+        *,
+        timeout: float | None = 120.0,
+        config_dir: Path | None = None,
+        cwd: str | None = None,
+        env: Mapping[str, str] = os.environ,
+    ) -> None:
+        self.socket_path = Path(socket_path) if socket_path is not None else default_server_socket(env)
+        self.timeout = timeout
+        self.config_dir = config_dir
+        self._cwd = cwd
+        self._lock = threading.Lock()
+        self._opened_sig: FileSig | None = None
+        self._applied_key: str | None = None
+        self._closed = False
+
+    @classmethod
+    def is_running(
+        cls,
+        socket_path: Path | str | None = None,
+        *,
+        timeout: float = 1.0,
+        env: Mapping[str, str] = os.environ,
+    ) -> bool:
+        """Quick ``ping`` check against an ``ART-cli --server`` socket."""
+        try:
+            client = cls(socket_path, timeout=timeout, env=env)
+            reply = client.run("ping")
+            return reply.get("result") == "pong"
+        except BackendError:
+            return False
+
+    @contextmanager
+    def session(self, image: Path | None = None) -> Iterator[ArtBackend]:
+        with self._lock:
+            if self._closed:
+                raise BackendError("backend is closed")
+            yield _ServerSessionHandle(self)
+
+    def run(self, verb: str, *args: Any) -> dict[str, Any]:
+        with self.session() as eng:
+            return eng.run(verb, *args)
+
+    def _exec(self, verb: str, args: tuple[Any, ...]) -> dict[str, Any]:
+        if verb == "open" and len(args) == 1:
+            target = Path(args[0])
+            sig = _file_sig(target)
+            if sig is not None and self._opened_sig == sig:
+                return {}
+            if sig is not None and self._opened_sig is None:
+                # Cross-invocation cache check: if ART-cli --server already has this
+                # exact image decoded and open, skip re-opening it.
+                try:
+                    files_reply = self._raw_exec("get-files", ())
+                except (BackendCommandError, BackendUnsupported):
+                    files_reply = {}
+                files = files_reply.get("result")
+                if isinstance(files, list) and len(files) == 1 and isinstance(files[0], str):
+                    if image_key(Path(files[0]).resolve()) == sig[0]:
+                        self._opened_sig = sig
+                        self._applied_key = None
+                        return {}
+            try:
+                res = self._raw_exec(verb, args)
+            except BaseException:
+                self._opened_sig = None
+                self._applied_key = None
+                raise
+            self._opened_sig = sig
+            self._applied_key = None
+            return res
+
+        if verb == "apply" and args:
+            cache_key: str | None = None
+            if len(args) == 1:
+                target_str = str(args[0])
+                if target_str in (":default", ":neutral"):
+                    cache_key = target_str
+                else:
+                    cache_key = _file_digest(Path(target_str))
+            if cache_key is not None and self._applied_key == cache_key:
+                return {}
+            try:
+                res = self._raw_exec(verb, args)
+            except BaseException:
+                self._applied_key = None
+                raise
+            self._applied_key = cache_key
+            return res
+
+        if verb == "quit":
+            self._opened_sig = None
+            self._applied_key = None
+            return self._raw_exec(verb, args)
+
+        return self._raw_exec(verb, args)
+
+    def _raw_exec(self, verb: str, args: tuple[Any, ...]) -> dict[str, Any]:
+        cwd = self._cwd if self._cwd is not None else os.getcwd()
+        req = encode_wire_request([verb, *(str(a) for a in args)], cwd=cwd)
+        try:
+            stream = _connect_af_unix(self.socket_path, self.timeout)
+        except TimeoutError as e:
+            raise BackendTimeout(f"timeout connecting to ART server at {self.socket_path}: {e}") from e
+        except OSError as e:
+            raise BackendError(f"cannot reach ART server at {self.socket_path}: {e}") from e
+
+        try:
+            stream.sendall(req)
+            out_bytes, err_bytes, status = read_wire_response(stream.recv)
+        except TimeoutError as e:
+            raise BackendTimeout(f"timeout waiting for ART server ({verb}): {e}") from e
+        except BackendError:
+            raise
+        except OSError as e:
+            raise BackendError(f"connection to ART server failed ({verb}): {e}") from e
+        finally:
+            stream.close()
+
+        out_text = out_bytes.decode("utf-8", errors="replace").strip()
+        err_text = err_bytes.decode("utf-8", errors="replace").strip()
+        reply: Any = None
+        if out_text:
+            try:
+                reply = json.loads(out_text)
+            except ValueError as e:
+                if status != 0:
+                    _raise_command_error(verb, err_text or out_text)
+                raise BackendError(f"invalid JSON reply from ART server ({verb}): {e}") from e
+
+        if isinstance(reply, dict):
+            if reply.get("ok") is False:
+                msg = reply.get("error") or err_text or f"{verb} failed"
+                _raise_command_error(verb, str(msg))
+            if status != 0:
+                _raise_command_error(verb, str(reply.get("error") or err_text or f"{verb} failed (exit {status})"))
+            return _wrap_result_data(reply.get("result"))
+
+        if status != 0:
+            _raise_command_error(verb, err_text or out_text or f"{verb} failed (exit {status})")
+        return {}
+
+    def close(self) -> None:
+        # Does not shut down the external ART-cli --server; only closes this handle.
+        with self._lock:
+            self._closed = True
+
+
+def find_art_cli(
+    art_dir: str | Path | None = None,
+    *,
+    env: Mapping[str, str] = os.environ,
+    system: str | None = None,
+) -> Path | None:
+    """Locate the ``ART-cli`` executable (installed layout, PATH, or CMake build tree)."""
+    host = system or artdir.host_system()
+    program_files = artdir.windows_install_root(env) if host == "windows" else None
+    flag = str(art_dir) if art_dir is not None else None
+    folder = artdir.find_art_dir(flag, env, program_files, system=host)
+
+    candidates: list[Path] = []
+    if folder is not None:
+        candidates.extend([folder, folder / "bin", folder / "src" / "gui", folder.parent / "gui"])
+    lib_path = artdir.locate_libart(folder, env, program_files, system=host)
+    if lib_path is not None:
+        candidates.extend([lib_path.parent, lib_path.parent.parent / "gui", lib_path.parent.parent / "bin"])
+    for entry in env.get("PATH", "").split(os.pathsep):
+        if entry:
+            candidates.append(Path(entry))
+    if program_files is not None and program_files.is_dir():
+        for install in sorted(program_files.iterdir(), reverse=True):
+            if install.is_dir():
+                candidates.append(install)
+    candidates.extend(artdir.standard_dirs(host, env))
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = os.path.normcase(os.path.normpath(str(candidate)))
+        if key in seen:
+            continue
+        seen.add(key)
+        found = artdir.find_cli(candidate, host)
+        if found is not None:
+            return found
+    return None
+
+
+def connect_or_inprocess(
+    art_dir: str | Path | None = None,
+    *,
+    socket_path: Path | str | None = None,
+    prefer_server: bool = True,
+    env: Mapping[str, str] = os.environ,
+    max_workers: int = 2,
+    timeout: float | None = 120.0,
+) -> ArtBackend:
+    """Connect to a running ``ART-cli --server`` when available (and ``prefer_server``
+    is true), otherwise fall back cleanly to in-process ``LibArtBackend``."""
+    if prefer_server:
+        try:
+            sock = Path(socket_path) if socket_path is not None else default_server_socket(env)
+        except BackendError:
+            sock = None
+        if sock is not None and ServerBackend.is_running(sock, env=env):
+            program_files = artdir.windows_install_root(env)
+            flag = str(art_dir) if art_dir is not None else None
+            folder = artdir.find_art_dir(flag, env, program_files)
+            config_dir = artdir.user_config_dir(env, art_dir=folder)
+            return ServerBackend(sock, timeout=timeout, config_dir=config_dir, env=env)
+    return LibArtBackend.from_art_dir(art_dir, env=env, max_workers=max_workers)

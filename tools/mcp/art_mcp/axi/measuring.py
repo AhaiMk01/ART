@@ -82,7 +82,11 @@ def scratch_session(session: Any, paths: list[str]) -> Any:
         with session.image(path) as wp:
             store.put(copy.deepcopy(wp))
     return RenderSession(
-        session.backend, session.config_dir, session.previews, session.exiftool, session.inline_previews, store=store
+        session.backend,
+        session.config_dir,
+        session.previews,
+        inline_previews=session.inline_previews,
+        store=store,
     )
 
 

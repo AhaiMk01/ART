@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,6 +28,12 @@ from art_mcp.backend import (
     BackendTimeout,
     BackendUnsupported,
     LibArtBackend,
+    ServerBackend,
+    connect_or_inprocess,
+    default_server_socket,
+    encode_wire_request,
+    find_art_cli,
+    read_wire_response,
 )
 from art_mcp.frame import Rect, region_rect
 from art_mcp.render.errors import RenderError
@@ -283,3 +297,352 @@ def test_artdir_discovers_libart_and_data_dir(tmp_path):
 
     assert artdir.find_libart(prefix / "bin", "linux") == so
     assert artdir.find_data_dir(prefix / "bin", {}, lib_path=so, system="linux") == share
+
+
+# -- Mock AF_UNIX ART-cli --server for unit tests (POSIX + Windows Winsock2) --
+
+
+def _short_socket_dir() -> tempfile.TemporaryDirectory[str]:
+    """Temp directory short enough that ``<dir>/s.sock`` fits in AF_UNIX's 107-byte sun_path."""
+    base: str | None = None
+    probe = tempfile.gettempdir()
+    if len(os.fsencode(os.path.join(probe, "a12345678", "s.sock"))) >= 104:
+        if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+            candidate = os.path.join(os.environ["LOCALAPPDATA"], "Temp")
+            if os.path.isdir(candidate):
+                base = candidate
+        elif os.path.isdir("/tmp"):
+            base = "/tmp"
+    return tempfile.TemporaryDirectory(prefix="a", dir=base)
+
+
+class _MockAfUnixServer:
+    """Minimal ``ART1`` wire-protocol server over real ``AF_UNIX`` sockets."""
+
+    def __init__(self, socket_path: Path, handler: Any) -> None:
+        self.socket_path = socket_path
+        self._handler = handler
+        self._stop = threading.Event()
+        self.requests: list[tuple[str, list[str]]] = []
+        self._thread: threading.Thread | None = None
+        self._srv_sock: Any = None
+        self._ws2: Any = None
+
+    def start(self) -> None:
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.socket_path.exists():
+            self.socket_path.unlink()
+        if hasattr(socket, "AF_UNIX"):
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(self.socket_path))
+            srv.listen(8)
+            srv.settimeout(0.05)
+            self._srv_sock = srv
+        else:
+            assert sys.platform == "win32"
+            ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+            sock_t = ctypes.c_size_t
+            ws2.WSAStartup.argtypes = [ctypes.c_uint16, ctypes.c_void_p]
+            ws2.WSAStartup.restype = ctypes.c_int
+            ws2.socket.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            ws2.socket.restype = sock_t
+            ws2.bind.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int]
+            ws2.bind.restype = ctypes.c_int
+            ws2.listen.argtypes = [sock_t, ctypes.c_int]
+            ws2.listen.restype = ctypes.c_int
+            ws2.accept.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_void_p]
+            ws2.accept.restype = sock_t
+            ws2.recv.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            ws2.recv.restype = ctypes.c_int
+            ws2.send.argtypes = [sock_t, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            ws2.send.restype = ctypes.c_int
+            ws2.closesocket.argtypes = [sock_t]
+            ws2.closesocket.restype = ctypes.c_int
+            ws2.setsockopt.argtypes = [sock_t, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            ws2.setsockopt.restype = ctypes.c_int
+            ws2.WSAStartup(0x0202, ctypes.create_string_buffer(512))
+            fd = ws2.socket(1, 1, 0)
+            assert fd != ctypes.c_size_t(-1).value
+            raw = os.fsencode(str(self.socket_path))
+            assert 0 < len(raw) < 108, f"socket path too long ({len(raw)} bytes): {self.socket_path}"
+            addr = struct.pack("<H108s", 1, raw)
+            assert ws2.bind(fd, ctypes.create_string_buffer(addr, len(addr)), len(addr)) == 0
+            assert ws2.listen(fd, 8) == 0
+            self._ws2 = ws2
+            self._srv_sock = fd
+
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread.start()
+
+    def _serve_loop(self) -> None:
+        if hasattr(socket, "AF_UNIX"):
+            while not self._stop.is_set():
+                try:
+                    conn, _ = self._srv_sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    self._handle_conn(conn.recv, conn.sendall)
+        else:
+            invalid = ctypes.c_size_t(-1).value
+            while not self._stop.is_set():
+                conn = self._ws2.accept(self._srv_sock, None, None)
+                if conn == invalid:
+                    break
+                try:
+                    def _recv(n: int, c: int = conn) -> bytes:
+                        buf = ctypes.create_string_buffer(n)
+                        got = self._ws2.recv(c, buf, n, 0)
+                        return b"" if got <= 0 else buf.raw[:got]
+
+                    def _send(data: bytes, c: int = conn) -> None:
+                        buf = ctypes.create_string_buffer(data, len(data))
+                        self._ws2.send(c, buf, len(data), 0)
+
+                    self._handle_conn(_recv, _send)
+                finally:
+                    self._ws2.closesocket(conn)
+
+    def _handle_conn(self, recv: Any, sendall: Any) -> None:
+        buf = bytearray()
+        while b"\n" not in buf:
+            chunk = recv(4096)
+            if not chunk:
+                return
+            buf.extend(chunk)
+        nl = buf.index(b"\n")
+        head = bytes(buf[:nl]).decode("ascii")
+        assert head.startswith("ART1 ")
+        size = int(head.split(" ", 1)[1])
+        body = bytearray(buf[nl + 1 :])
+        while len(body) < size:
+            chunk = recv(size - len(body))
+            if not chunk:
+                return
+            body.extend(chunk)
+        fields = bytes(body[:size]).split(b"\x00")[:-1]
+        cwd = fields[0].decode("utf-8")
+        args = [f.decode("utf-8") for f in fields[2:]]
+        self.requests.append((cwd, args))
+
+        out, err, status, stop_after = self._handler(cwd, args)
+        frames = bytearray()
+        if out:
+            raw_out = out.encode("utf-8")
+            frames.extend(f"O {len(raw_out)}\n".encode("ascii") + raw_out)
+        if err:
+            raw_err = err.encode("utf-8")
+            frames.extend(f"E {len(raw_err)}\n".encode("ascii") + raw_err)
+        frames.extend(f"X {status}\n".encode("ascii"))
+        sendall(bytes(frames))
+        if stop_after:
+            self._stop.set()
+            self._close_listener()
+
+    def _close_listener(self) -> None:
+        srv, self._srv_sock = self._srv_sock, None
+        if srv is None:
+            return
+        if hasattr(socket, "AF_UNIX"):
+            try:
+                srv.close()
+            except OSError:
+                pass
+        else:
+            self._ws2.closesocket(srv)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._close_listener()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        try:
+            self.socket_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def test_default_server_socket_matches_unix_socket_cc():
+    assert default_server_socket({"ART_SERVER_SOCKET": "/custom/s.sock"}, system="linux") == Path("/custom/s.sock")
+    assert default_server_socket({"ART_SERVER_SOCKET": r"C:\x\s.sock"}, system="windows") == Path(r"C:\x\s.sock")
+
+    # Windows: TEMP -> TMP, strip trailing slashes, USERNAME -> "user"
+    assert default_server_socket(
+        {"TEMP": "C:/Users/alice/Temp/", "USERNAME": "alice"}, system="windows"
+    ) == Path("C:/Users/alice/Temp") / "ART-alice" / "server.sock"
+    assert default_server_socket(
+        {"TMP": "C:/Temp\\\\"}, system="windows"
+    ) == Path("C:/Temp") / "ART-user" / "server.sock"
+    with pytest.raises(BackendError, match="TEMP"):
+        default_server_socket({}, system="windows")
+
+    # POSIX: XDG_RUNTIME_DIR (absolute only) -> TMPDIR -> /tmp
+    assert default_server_socket(
+        {"XDG_RUNTIME_DIR": "/run/user/1000", "USER": "bob"}, system="linux"
+    ) == Path("/run/user/1000/ART/server.sock")
+    assert default_server_socket(
+        {"XDG_RUNTIME_DIR": "relative", "TMPDIR": "/var/tmp///", "USER": "bob"}, system="linux"
+    ) == Path("/var/tmp/ART-bob/server.sock")
+    assert default_server_socket({"USER": "carol"}, system="macos") == Path("/tmp/ART-carol/server.sock")
+
+
+def test_wire_request_and_response_framing():
+    raw = encode_wire_request(["apply", "--merge", "Exposure", "my file\nname.arp"], cwd="/work/dir")
+    header, payload = raw.split(b"\n", 1)
+    assert header == f"ART1 {len(payload)}".encode("ascii")
+    assert payload == b"/work/dir\x000\x00apply\x00--merge\x00Exposure\x00my file\nname.arp\x00"
+
+    with pytest.raises(BackendError, match="NUL"):
+        encode_wire_request(["open", "bad\x00name"])
+
+    # Chunked 1-byte reads over O + E + X frames
+    stream = bytearray(b'O 11\n{"ok":true}' b"E 5\nwarn\n" b"X 0\n")
+
+    def recv_one(n: int) -> bytes:
+        if not stream:
+            return b""
+        b = bytes(stream[:1])
+        del stream[:1]
+        return b
+
+    out, err, status = read_wire_response(recv_one)
+    assert out == b'{"ok":true}'
+    assert err == b"warn\n"
+    assert status == 0
+
+    with pytest.raises(BackendError, match="protocol error"):
+        read_wire_response(lambda n: b"Z 1\n")
+
+    with pytest.raises(BackendError, match="lost"):
+        read_wire_response(lambda n: b"")
+
+
+def test_server_backend_roundtrip_caching_and_errors(tmp_path):
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "s.sock"
+        state: dict[str, Any] = {"opened": None, "next_error": None}
+
+        def handler(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
+            verb = args[0]
+            if state["next_error"] is not None:
+                msg = state["next_error"]
+                state["next_error"] = None
+                return json.dumps({"ok": False, "error": msg}) + "\n", f"ART: error: {msg}\n", 1, False
+            if verb == "ping":
+                return json.dumps({"ok": True, "result": "pong"}) + "\n", "", 0, False
+            if verb == "get-version":
+                return json.dumps({"ok": True, "result": {"version": "1.26.server"}}) + "\n", "", 0, False
+            if verb == "get-files":
+                files = [state["opened"]] if state["opened"] else []
+                return json.dumps({"ok": True, "result": files}) + "\n", "", 0, False
+            if verb == "open":
+                state["opened"] = args[1]
+                return json.dumps({"ok": True}) + "\n", "", 0, False
+            if verb == "apply":
+                return json.dumps({"ok": True}) + "\n", "", 0, False
+            if verb == "get-info":
+                info = {"full_width": 4000, "full_height": 3000}
+                return json.dumps({"ok": True, "result": info}) + "\n", "", 0, False
+            if verb == "quit":
+                return json.dumps({"ok": True}) + "\n", "", 0, True
+            return json.dumps({"ok": False, "error": f"unknown command: {verb}"}) + "\n", "", 1, False
+
+        assert not ServerBackend.is_running(sock)
+        srv = _MockAfUnixServer(sock, handler)
+        srv.start()
+        try:
+            assert ServerBackend.is_running(sock)
+            backend = ServerBackend(sock, timeout=5.0)
+            assert isinstance(backend, ArtBackend)
+            assert backend.max_workers == 1
+            assert backend.run("get-version") == {"version": "1.26.server"}
+
+            img = tmp_path / "photo.arw"
+            img.write_bytes(b"raw-v1")
+            arp = tmp_path / "p.arp"
+            arp.write_text("[Exposure]\nCompensation=0\n", encoding="utf-8")
+
+            with backend.session(img) as eng:
+                assert eng.run("open", str(img)) == {}
+                assert eng.run("apply", str(arp)) == {}
+                assert eng.run("get-info") == {"full_width": 4000, "full_height": 3000}
+                # Same-instance repeat skips open & apply.
+                assert eng.run("open", str(img)) == {}
+                assert eng.run("apply", str(arp)) == {}
+
+            verbs = [args[0] for _, args in srv.requests]
+            assert verbs.count("open") == 1
+            assert verbs.count("apply") == 1
+
+            # Cross-invocation caching: a brand-new ServerBackend sees `img` already open via get-files!
+            backend2 = ServerBackend(sock, timeout=5.0)
+            with backend2.session(img) as eng:
+                assert eng.run("open", str(img)) == {}
+                assert eng.run("get-info") == {"full_width": 4000, "full_height": 3000}
+            verbs_after = [args[0] for _, args in srv.requests]
+            assert verbs_after.count("open") == 1
+
+            # Error mapping
+            with pytest.raises(BackendUnsupported):
+                backend.run("bogus-verb")
+            state["next_error"] = "timeout while rendering"
+            with pytest.raises(BackendTimeout):
+                backend.run("get-info")
+            state["next_error"] = "cannot load image"
+            with pytest.raises(BackendCommandError, match="cannot load image"):
+                backend.run("get-info")
+
+            backend.close()
+            with pytest.raises(BackendError, match="closed"):
+                backend.run("ping")
+
+            # Quit stops the mock server cleanly
+            backend2.run("quit")
+        finally:
+            srv.stop()
+        assert not ServerBackend.is_running(sock)
+
+
+def test_connect_or_inprocess_prefers_running_server_and_falls_back(monkeypatch):
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "a.sock"
+        sentinel = LibArtBackend(engine_factory=_StubEngine, max_workers=1)
+        monkeypatch.setattr(LibArtBackend, "from_art_dir", classmethod(lambda cls, *a, **kw: sentinel))
+
+        # No server running -> falls back to LibArtBackend
+        got = connect_or_inprocess(socket_path=sock, env={})
+        assert got is sentinel
+
+        # Running server -> returns ServerBackend
+        def handler(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
+            if args[0] == "ping":
+                return json.dumps({"ok": True, "result": "pong"}) + "\n", "", 0, False
+            return json.dumps({"ok": True}) + "\n", "", 0, False
+
+        srv = _MockAfUnixServer(sock, handler)
+        srv.start()
+        try:
+            got_srv = connect_or_inprocess(socket_path=sock, env={})
+            assert isinstance(got_srv, ServerBackend)
+            assert got_srv.socket_path == sock
+            # prefer_server=False still forces in-process
+            assert connect_or_inprocess(socket_path=sock, prefer_server=False, env={}) is sentinel
+        finally:
+            srv.stop()
+
+
+def test_find_art_cli_discovers_cmake_build_and_install_layouts(tmp_path):
+    build = tmp_path / "build"
+    gui_dir = build / "src" / "gui"
+    gui_dir.mkdir(parents=True)
+    cli_exe = gui_dir / "ART-cli.exe"
+    cli_exe.write_bytes(b"")
+    assert find_art_cli(build, env={}, system="windows") == cli_exe
+
+    linux_bin = tmp_path / "prefix" / "bin"
+    linux_bin.mkdir(parents=True)
+    linux_cli = linux_bin / "ART-cli"
+    linux_cli.write_bytes(b"")
+    assert find_art_cli(tmp_path / "prefix", env={}, system="linux") == linux_cli

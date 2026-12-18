@@ -19,7 +19,7 @@ from art_mcp.render.errors import RenderError
 
 DESCRIPTION = "Edit and render raw images with ART headlessly"
 
-GLOBAL_FLAGS = ("--art-dir", "--timeout")
+GLOBAL_FLAGS = ("--art-dir", "--timeout", "--socket")
 """Flags every command takes (with a value), before or after the command."""
 
 EXIT_OK = 0
@@ -58,42 +58,47 @@ class Context:
     art_dir: str | None
     timeout: float | None
     session_factory: Callable[["Context"], Any] | None = None
-    """Builds the session instead of finding art-cli (tests)."""
+    """Builds the session instead of connecting to ART (tests)."""
+    socket: str | None = None
     _session: Any = None
 
     def store(self) -> DiskStore:
         return DiskStore(self.home)
 
     def session(self) -> Any:
-        """The Render session over the state folder; loads libART first."""
+        """The Render session over the state folder; connects to a running
+        ``ART-cli --server`` when available, else loads in-process libART."""
         if self._session is None and self.session_factory is not None:
             self._session = self.session_factory(self)
         if self._session is None:
-            from art_mcp.backend import LibArtBackend
-            from art_mcp.metadata import Exiftool
+            from art_mcp.backend import connect_or_inprocess
             from art_mcp.render.session import RenderSession
 
             program_files = artdir.windows_install_root(os.environ)
             folder = artdir.find_art_dir(self.art_dir, os.environ, program_files)
             try:
-                backend = LibArtBackend.from_art_dir(self.art_dir, env=os.environ)
+                backend = connect_or_inprocess(
+                    self.art_dir,
+                    socket_path=self.socket,
+                    env=os.environ,
+                    timeout=self.timeout if self.timeout is not None else 120.0,
+                )
             except FileNotFoundError as e:
                 raise Failure(
                     str(e),
                     [
+                        "start a server with `art-axi server start`, or",
                         "set ART_DIR (or ART_LIBRARY + ART_DATA_DIR) to your ART build/install",
                         "or pass --art-dir <folder> to any command",
                     ],
                     "art_not_found",
                 ) from e
-            exiftool = artdir.locate_exiftool(folder, os.environ, program_files)
             previews = StatePreviews(self.home / "previews")
             previews.sweep()
             self._session = RenderSession(
                 backend,
-                backend.config_dir or artdir.user_config_dir(os.environ, art_dir=folder),
+                getattr(backend, "config_dir", None) or artdir.user_config_dir(os.environ, art_dir=folder),
                 previews,
-                Exiftool((str(exiftool),)) if exiftool else None,
                 inline_previews=False,
                 store=self.store(),
                 locks=FileImageLocks(self.home / "locks"),
@@ -125,10 +130,10 @@ ERROR_HELP = {
     "conflict": ["art-axi save {path} --on-conflict merge", "art-axi save {path} --on-conflict overwrite"],
     "exists": ["add --overwrite, or choose another --out"],
     "unknown_key": ["art-axi profile {path} --all  (lists every [Group] Key)"],
-    "unsupported": ["point ART_DIR (or --art-dir) at an ART build with spot sampling (art-cli -x)"],
+    "unsupported": ["point ART_DIR (or --art-dir) at an ART build with ServerCore support"],
     "timeout": ["retry with --timeout <seconds>"],
     "open_in_editor": ["close the image in ART's editor, then retry"],
-    "metadata_unavailable": ["install exiftool, or put it beside ART-cli or on PATH"],
+    "metadata_unavailable": ["point ART_DIR (or --art-dir) at an ART build with get-metadata support"],
     "out_of_range": [],
 }
 

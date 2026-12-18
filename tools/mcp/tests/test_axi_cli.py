@@ -33,7 +33,8 @@ def axi(tmp_path, monkeypatch, capsys, backend):
 
     def factory(ctx):
         return RenderSession(
-            backend, config, StatePreviews(ctx.home / "previews"), None, False,
+            backend, config, StatePreviews(ctx.home / "previews"),
+            inline_previews=False,
             store=DiskStore(ctx.home), locks=FileImageLocks(ctx.home / "locks"),
             open_editor_files=lambda: [],
         )  # fmt: skip
@@ -544,3 +545,106 @@ def test_preset_lists_what_it_changed(axi, tmp_path):
 
     assert code == 0, out
     assert "changed[" in out and "Exposure/Compensation,0,1" in out
+
+
+def test_server_status_and_stop_when_stopped(axi):
+    from test_backend import _short_socket_dir
+
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "m.sock"
+        code, out = axi("server", "status", "--socket", sock)
+        assert code == 0, out
+        assert "server: stopped" in out
+        assert "art-axi server start" in out
+
+        code, out = axi("server", "stop", "--socket", sock)
+        assert code == 0, out
+        assert "not running (no-op)" in out
+
+
+def test_server_start_status_stop_lifecycle(tmp_path, monkeypatch, capsys):
+    import json
+
+    from test_backend import _MockAfUnixServer, _short_socket_dir
+
+    from art_mcp.axi import server as axi_server
+    from art_mcp.backend import ServerBackend
+
+    with _short_socket_dir() as sock_dir:
+        sock = Path(sock_dir) / "l.sock"
+        monkeypatch.setenv("ART_AXI_HOME", str(tmp_path / "state"))
+        monkeypatch.setenv("ART_SERVER_SOCKET", str(sock))
+
+        opened_file = str((tmp_path / "IMG_1.ARW").resolve())
+        servers: list[_MockAfUnixServer] = []
+
+        def handler(_cwd: str, args: list[str]) -> tuple[str, str, int, bool]:
+            verb = args[0]
+            if verb == "ping":
+                return json.dumps({"ok": True, "result": "pong"}) + "\n", "", 0, False
+            if verb == "get-version":
+                return json.dumps({"ok": True, "result": {"version": "1.26.mock"}}) + "\n", "", 0, False
+            if verb == "get-files":
+                return json.dumps({"ok": True, "result": [opened_file]}) + "\n", "", 0, False
+            if verb == "quit":
+                return json.dumps({"ok": True}) + "\n", "", 0, True
+            return json.dumps({"ok": True}) + "\n", "", 0, False
+
+        class _FakeProc:
+            pid = 42424
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                for s in servers:
+                    s.stop()
+
+        def fake_spawn(cmd: list[str], env: dict[str, str]) -> _FakeProc:
+            # Verify servermode.cc ordering: --socket PATH before --server
+            assert "--socket" in cmd and "--server" in cmd
+            assert cmd.index("--socket") < cmd.index("--server")
+            srv = _MockAfUnixServer(sock, handler)
+            srv.start()
+            servers.append(srv)
+            return _FakeProc()
+
+        monkeypatch.setattr(axi_server, "find_art_cli", lambda *a, **kw: tmp_path / "ART-cli")
+        monkeypatch.setattr(axi_server, "_spawn_detached", fake_spawn)
+
+        try:
+            code = cli.run(["server", "start"])
+            out = capsys.readouterr().out
+            assert code == 0, out
+            assert "server: started" in out and "pid: 42424" in out
+
+            # Idempotent second start
+            code = cli.run(["server", "start"])
+            out = capsys.readouterr().out
+            assert code == 0, out
+            assert "already running (no-op)" in out
+
+            # Status reports version and open file
+            code = cli.run(["server", "status"])
+            out = capsys.readouterr().out
+            assert code == 0, out
+            assert "server: running" in out and "version: 1.26.mock" in out and "IMG_1.ARW" in out
+
+            # Context.session() auto-connects to the running server
+            ctx = core.Context(tmp_path / "state", None, None, socket=str(sock))
+            try:
+                sess = ctx.session()
+                assert isinstance(sess.backend, ServerBackend)
+                assert sess.backend.socket_path == sock
+            finally:
+                ctx.close()
+
+            # Stop shuts it down cleanly via quit
+            code = cli.run(["server", "stop"])
+            out = capsys.readouterr().out
+            assert code == 0, out
+            assert "server: stopped" in out
+            assert not ServerBackend.is_running(sock)
+        finally:
+            for s in servers:
+                s.stop()

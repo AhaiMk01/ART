@@ -93,8 +93,8 @@ def run_open(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
 
 
 def frame_size(session: Any, path: str) -> str | None:
-    """``"<w>x<h>"`` of the frame --spot and --mark address (measured with
-    art-cli the first time, about a second), or None if that fails."""
+    """``"<w>x<h>"`` of the frame --spot and --mark address (measured via ART
+    the first time), or None if that fails."""
     try:
         with session.image(path) as wp:
             frame = session.whole_frame(wp)
@@ -181,7 +181,7 @@ def unsaved_values(store: DiskStore, path: str) -> dict[tuple[str, str], str | N
 
 def build_inspect(p: Parser) -> None:
     add_paths(p, "open images (up to 100)")
-    p.add_argument("--tags", type=names, metavar="TAG,TAG", help="extra exiftool tags, e.g. Software")
+    p.add_argument("--tags", type=names, metavar="TAG,TAG", help="extra metadata tags, e.g. Software")
     p.add_argument("--frame", action="store_true", help="measure the frame size for several images (~1 s each)")
 
 
