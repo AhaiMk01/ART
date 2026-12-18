@@ -121,6 +121,12 @@ public:
         std::function<void(bool, const Glib::ustring &, int, int)> done) override;
     bool getSpotWB(int x, int y, int w, int h,
                    art::engine::remote::SpotWB &out) override;
+    bool sampleSpots(const art::engine::SpotRequest &req,
+                     art::engine::SpotResult &res,
+                     Glib::ustring &err) override;
+    bool stageStats(const art::engine::StageStatsRequest &req,
+                    art::engine::StageStatsResult &res,
+                    Glib::ustring &err) override;
     std::vector<art::engine::remote::HistoryEntryInfo>
     getHistoryEntries() override;
     int getHistoryIndex() override;

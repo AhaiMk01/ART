@@ -660,6 +660,147 @@ void cmd_get_spot_wb(Context &c, Args &a)
 }
 
 
+void cmd_sample_spots(Context &c, Args &a)
+{
+    const char *usage =
+        "usage: sample-spots SIZE SPACE X1 Y1 [X2 Y2 ...] [--stage source|converted]";
+    SpotRequest req;
+    Glib::ustring stage_val;
+    if (take_option(a, "--stage", stage_val)) {
+        if (stage_val == "source") {
+            req.stage = SpotStage::SOURCE;
+        } else if (stage_val == "converted") {
+            req.stage = SpotStage::CONVERTED;
+        } else {
+            throw std::runtime_error(
+                "invalid --stage (expected source or converted): " + stage_val);
+        }
+    }
+    for (auto &x : a) {
+        if (x.compare(0, 2, "--") == 0) {
+            throw std::runtime_error("unknown option: " + x);
+        }
+    }
+    if (a.size() < 4 || (a.size() - 2) % 2 != 0) {
+        throw std::runtime_error(usage);
+    }
+    if (!parse_int(a[0], req.size) || req.size < 1) {
+        throw std::runtime_error("SIZE must be an integer >= 1");
+    }
+    if (a[1] == "working") {
+        req.space = SpotSpace::WORKING;
+    } else if (a[1] == "camera" || a[1] == "input") {
+        req.space = SpotSpace::INPUT;
+    } else {
+        throw std::runtime_error(
+            "invalid SPACE (expected working or camera): " + a[1]);
+    }
+    const size_t n_spots = (a.size() - 2) / 2;
+    if (n_spots > 64) {
+        throw std::runtime_error("too many spots (at most 64)");
+    }
+    req.pos.reserve(n_spots);
+    for (size_t i = 2; i + 1 < a.size(); i += 2) {
+        int x = 0, y = 0;
+        if (!parse_int(a[i], x) || !parse_int(a[i + 1], y)) {
+            throw std::runtime_error("spot coordinates must be integers");
+        }
+        req.pos.emplace_back(x, y);
+    }
+
+    auto reply = c.reply;
+    with_target(c, [reply, req](CommandTarget &t) {
+        SpotResult res;
+        Glib::ustring err;
+        if (!t.sampleSpots(req, res, err)) {
+            throw std::runtime_error(
+                err.empty() ? std::string("cannot sample spots") : err.raw());
+        }
+        reply->ok(json::Value::raw(spotResultJson(res)));
+    });
+}
+
+
+void cmd_stage_stats(Context &c, Args &a)
+{
+    const char *usage =
+        "usage: stage-stats [--stage converted] [--bins N] [--maxsize N] "
+        "[--region X0,Y0,X1,Y1] [--preview OUT.jpg]";
+    StageStatsRequest req;
+    Glib::ustring stage_val, bins_val, maxsize_val, region_val, preview_val;
+    if (take_option(a, "--stage", stage_val)) {
+        if (stage_val == "converted") {
+            req.stage = SpotStage::CONVERTED;
+        } else {
+            throw std::runtime_error(
+                "invalid --stage (expected converted): " + stage_val);
+        }
+    }
+    if (take_option(a, "--bins", bins_val)) {
+        if (!parse_int(bins_val, req.bins) || req.bins < 2 ||
+            req.bins > 1024) {
+            throw std::runtime_error(
+                "--bins must be an integer from 2 to 1024");
+        }
+    }
+    if (take_option(a, "--maxsize", maxsize_val)) {
+        if (!parse_int(maxsize_val, req.maxsize) || req.maxsize < 0) {
+            throw std::runtime_error("--maxsize must be an integer >= 0");
+        }
+    }
+    if (take_option(a, "--region", region_val)) {
+        Args parts = Glib::Regex::split_simple(",", region_val);
+        if (parts.size() != 4) {
+            throw std::runtime_error(
+                "invalid --region (expected X0,Y0,X1,Y1)");
+        }
+        double v[4];
+        for (int i = 0; i < 4; ++i) {
+            if (!parse_double(parts[i], v[i]) || !std::isfinite(v[i]) ||
+                v[i] < 0.0 || v[i] > 1.0) {
+                throw std::runtime_error(
+                    "--region must be four fractions from 0 to 1");
+            }
+        }
+        if (!(v[0] < v[2] && v[1] < v[3])) {
+            throw std::runtime_error(
+                "--region needs x0 < x1 and y0 < y1");
+        }
+        req.hasRegion = true;
+        req.x0 = v[0];
+        req.y0 = v[1];
+        req.x1 = v[2];
+        req.y1 = v[3];
+    }
+    if (take_option(a, "--preview", preview_val)) {
+        if (preview_val.empty()) {
+            throw std::runtime_error("--preview path must not be empty");
+        }
+        req.imagePath = abspath(preview_val, c.cwd).raw();
+    }
+    for (auto &x : a) {
+        if (x.compare(0, 2, "--") == 0) {
+            throw std::runtime_error("unknown option: " + x);
+        }
+    }
+    if (!a.empty()) {
+        throw std::runtime_error(usage);
+    }
+
+    auto reply = c.reply;
+    with_target(c, [reply, req](CommandTarget &t) {
+        StageStatsResult res;
+        Glib::ustring err;
+        if (!t.stageStats(req, res, err)) {
+            throw std::runtime_error(
+                err.empty() ? std::string("cannot compute stage statistics")
+                            : err.raw());
+        }
+        reply->ok(json::Value::raw(stageStatsJson(res)));
+    });
+}
+
+
 // the parameters of a LUT (a CTL script, or an OCIO/JSON LUT): what a client
 // needs to build the controls that Film Simulation shows for it
 const char *clut_param_type(CLUTParamType t)
@@ -1048,6 +1189,8 @@ void registerActiveImageVerbs(Dispatcher &d)
     d.add("preview", cmd_preview);
     d.add("thumbnail", cmd_thumbnail);
     d.add("get-spot-wb", cmd_get_spot_wb);
+    d.add("sample-spots", cmd_sample_spots);
+    d.add("stage-stats", cmd_stage_stats);
     d.add("get-clut-params", cmd_get_clut_params);
     d.add("export", cmd_export);
     d.add("get-version", cmd_get_version);

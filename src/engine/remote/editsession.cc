@@ -659,6 +659,77 @@ bool EditSession::getSpotWB(int x, int y, int w, int h,
 }
 
 
+bool EditSession::sampleSpots(const eng::SpotRequest &req, eng::SpotResult &res,
+                              Glib::ustring &err)
+{
+    if (!ipc_) {
+        err = "no image is open in the editor";
+        return false;
+    }
+    res = eng::SpotResult();
+    auto *coord = static_cast<eng::ImProcCoordinator *>(ipc_.get());
+    switch (coord->sampleSpots(req, res)) {
+    case eng::SpotStatus::OK:
+        return true;
+    case eng::SpotStatus::NOT_READY:
+        err = "image is not ready";
+        return false;
+    case eng::SpotStatus::OUT_OF_FRAME:
+    case eng::SpotStatus::FAILED:
+    default:
+        err = res.error.empty() ? Glib::ustring("cannot sample spots")
+                                : Glib::ustring(res.error);
+        return false;
+    }
+}
+
+
+bool EditSession::stageStats(const eng::StageStatsRequest &req,
+                             eng::StageStatsResult &res, Glib::ustring &err)
+{
+    if (!ipc_) {
+        err = "no image is open in the editor";
+        return false;
+    }
+    if (!req.imagePath.empty()) {
+        const Glib::ustring dir = Glib::path_get_dirname(req.imagePath);
+        if (!Glib::file_test(dir, Glib::FILE_TEST_IS_DIR)) {
+            err = "no such directory: " + dir;
+            return false;
+        }
+    }
+    pp::ProcParams params;
+    ipc_->getParams(&params);
+
+    int load_err = 0;
+    eng::InitialImage *ii =
+        eng::InitialImage::load(fname_, is_raw_, &load_err, nullptr);
+    if (!ii) {
+        err = "cannot load the image: " + fname_;
+        return false;
+    }
+    auto *job = eng::ProcessingJob::create(ii, params, false);
+    if (!job) {
+        ii->decreaseRef();
+        err = "impossible to create the processing job";
+        return false;
+    }
+    int errorCode = 0;
+    const bool ok = eng::stageStats(job, req, res, errorCode);
+    eng::ProcessingJob::destroy(job);
+    ii->decreaseRef();
+    if (!ok) {
+        if (!res.error.empty()) {
+            err = res.error;
+        } else {
+            err = "failure in stage statistics: " + fname_;
+        }
+        return false;
+    }
+    return true;
+}
+
+
 std::vector<art::engine::remote::HistoryEntryInfo> EditSession::getHistoryEntries()
 {
     std::vector<art::engine::remote::HistoryEntryInfo> ret;

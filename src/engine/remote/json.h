@@ -58,6 +58,11 @@ public:
 
     static Value array() { return Value(cJSON_CreateArray()); }
     static Value object() { return Value(cJSON_CreateObject()); }
+    // pre-formatted compact UTF-8 JSON
+    static Value raw(const std::string &s)
+    {
+        return Value(cJSON_CreateRaw(s.c_str()));
+    }
 
     // append to an array
     Value &push(Value v)

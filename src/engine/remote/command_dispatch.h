@@ -19,6 +19,7 @@
 #pragma once
 
 #include "../procparams.h"
+#include "../rtengine.h"
 #include "remote_reply.h"
 #include <functional>
 #include <glibmm/ustring.h>
@@ -126,6 +127,28 @@ public:
     // coordinates, neutral. The current parameters are not changed.
     virtual bool getSpotWB(int x, int y, int w, int h, SpotWB &out) = 0;
 
+    // Sample `size x size` squares in the active image (current parameters,
+    // unsaved edits included). On failure returns false and sets `err`.
+    virtual bool sampleSpots(const SpotRequest &req, SpotResult &res,
+                             Glib::ustring &err)
+    {
+        (void)req;
+        (void)res;
+        err = "sample-spots is not available in this mode";
+        return false;
+    }
+
+    // Whole-image statistics of a pipeline stage (current parameters, unsaved
+    // edits included). On failure returns false and sets `err`.
+    virtual bool stageStats(const StageStatsRequest &req, StageStatsResult &res,
+                            Glib::ustring &err)
+    {
+        (void)req;
+        (void)res;
+        err = "stage-stats is not available in this mode";
+        return false;
+    }
+
     virtual std::vector<HistoryEntryInfo> getHistoryEntries() = 0;
     // index of the selected history row, -1 if none (e.g. a snapshot is active)
     virtual int getHistoryIndex() = 0;
@@ -201,9 +224,9 @@ private:
 
 // the commands that operate on the active image: apply, get-params, get-info,
 // get-history, undo, redo, history-goto, get-snapshots, snapshot-add,
-// snapshot-activate, snapshot-overwrite, snapshot-remove, preview, get-spot-wb
-// (and get-clut-params, thumbnail, get-version and get-config, which need no
-// image)
+// snapshot-activate, snapshot-overwrite, snapshot-remove, preview, get-spot-wb,
+// sample-spots, stage-stats (and get-clut-params, thumbnail, get-version and
+// get-config, which need no image)
 void registerActiveImageVerbs(Dispatcher &d);
 
 
