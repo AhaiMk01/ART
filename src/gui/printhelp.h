@@ -47,6 +47,8 @@ inline void ART_print_cmd_help(std::ostream &out)
         << "    apply :neutral | :default    Apply the neutral profile, or the default profile of the\n"
         << "                                 preferences (possibly a dynamic one), replacing all the parameters\n"
         << "    get-params                   Print the current parameters (.arp text) of the visible editor image\n"
+        << "    get-default-params           Print ART's default parameters (.arp text) for the visible editor image\n"
+        << "    save                         Save the current parameters of the visible editor image to its sidecar\n"
         << "    get-info                     Print size, camera and exposure information of the visible editor image\n"
         << "    get-metadata [--makernotes | --no-makernotes] [--edits | --no-edits]\n"
         << "                                 Print the metadata of the visible editor image (as the metadata panel\n"
@@ -63,6 +65,8 @@ inline void ART_print_cmd_help(std::ostream &out)
            "editor, the visible one first\n"
         << "    get-spot-wb X Y W H          Print the white balance (temperature, tint, multipliers) that makes\n"
         << "                                 the rectangle (full-image coordinates) of the visible editor image neutral\n"
+        << "    sample-spots SIZE SPACE X1 Y1 ... [--stage source|converted]\n"
+        << "                                 Sample size x size squares of the visible editor image (SPACE: working|camera|input)\n"
         << "    get-clut-params FILE         Print the parameters of a LUT or CTL script (JSON)\n"
         << "    get-version                  Print the ART version and the build information (JSON; needs no open image)\n"
         << "    get-config                   Print the mode, data, configuration and cache directories (JSON; needs no open image)\n"
@@ -80,7 +84,9 @@ inline void ART_print_cmd_help(std::ostream &out)
         << "                                 not written at once; the queue names the file and decides what to\n"
         << "                                 do with an existing one, so --overwrite is an error); the format is\n"
         << "                                 that of OUTFILE unless --format is given\n"
-        << "    export --list-formats        Print the output formats\n";
+        << "    export --list-formats        Print the output formats\n"
+        << "    queue-start                  Start the batch export queue\n"
+        << "    queue-status                 Print the batch export queue state and entries (JSON)\n";
 }
 
 
@@ -113,8 +119,6 @@ inline void ART_print_help(std::ostream &out, const char *progname, bool gui)
 #endif
         out << "  -v Print version number and exit\n";
         out << "  -N Force opening a new app instance\n";
-        out << "  --live-control Let the ART MCP Live server control this "
-               "editor\n";
         out << "  -s Simple editor mode\n";
         out << "  -S <file> Start with session from file\n"
             << "  -Sc Clear the session\n"

@@ -1,149 +1,128 @@
-"""A stand-in for ART's control channel: a loopback TCP server speaking the
-JSON-lines protocol, with its discovery file in a temp config folder."""
+"""In-process fake for ``GuiCmdBackend`` speaking official ``ART --cmd`` verbs."""
 
-import json
+from __future__ import annotations
+
 import os
-import socket
-import struct
-import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from art_mcp import keyfile
+from art_mcp.live.backend import ArtNotRunning, GuiCmdError, GuiCmdTimeout
 
-Reply = Callable[[dict[str, Any]], bytes | None]
-"""Given a request, the raw bytes to send back (None: send nothing)."""
-
-
-def answer(result: Any) -> Reply:
-    return lambda req: (json.dumps({"id": req.get("id"), "ok": True, "result": result}) + "\n").encode()
+Handler = Callable[[list[str], float | None], Any]
+"""Given the verb's CLI arguments and optional timeout, return the JSON ``result``
+(or raise ``ArtNotRunning`` / ``GuiCmdTimeout`` / ``GuiCmdError``)."""
 
 
-def fail(code: str, message: str) -> Reply:
-    return lambda req: (
-        json.dumps({"id": req.get("id"), "ok": False, "error": {"code": code, "message": message}}) + "\n"
-    ).encode()
+def answer(result: Any) -> Handler:
+    return lambda _args, _timeout: result
 
 
-def write_preview(jpeg: bytes, *, width: int, height: int) -> Reply:
-    """Like ART's preview op: writes `jpeg` to the requested output path."""
+def fail(code: str, message: str) -> Handler:
+    def _raise(_args: list[str], _timeout: float | None) -> Any:
+        raise GuiCmdError(code, message)
 
-    def reply(req: dict[str, Any]) -> bytes:
-        output = req["args"]["output"]
+    return _raise
+
+
+def write_preview(jpeg: bytes, *, width: int, height: int) -> Handler:
+    """Like ``ART --cmd preview OUTFILE [--scale F]``: writes ``jpeg`` to OUTFILE."""
+
+    def _reply(args: list[str], _timeout: float | None) -> dict[str, Any]:
+        output = args[0]
         Path(output).write_bytes(jpeg)
-        return answer({"path": output, "width": width, "height": height})(req)
+        return {"file": output, "width": width, "height": height}
 
-    return reply
+    return _reply
 
 
-class FakeArt:
-    def __init__(self, config_dir: Path, token: str = "s3cret", pid: int | None = None) -> None:
-        self.config_dir = config_dir
-        self.token = token
-        self.ops: dict[str, Reply] = {
-            "status": answer({"version": "1.26.test", "images": []}),
+class FakeGuiBackend:
+    """Test double implementing ``LiveBackend`` for official ``ART --cmd``."""
+
+    def __init__(self, *, running: bool = True, timeout: float = 30.0) -> None:
+        self.running = running
+        self.timeout = timeout
+        self.calls: list[tuple[str, ...]] = []
+        self.verbs: dict[str, Handler] = {
+            "get-version": answer({"version": "1.26.test"}),
+            "get-files": answer([]),
         }
-        self.received: list[bytes] = []
-        self.rejected = 0
-        self.reset_on_reject = False
-        """Close a refused connection with a TCP reset, as Windows may."""
-        self._sock = socket.create_server(("127.0.0.1", 0))
-        self.port = self._sock.getsockname()[1]
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
-        self.write_discovery(pid if pid is not None else os.getpid())
 
-    def write_discovery(self, pid: int, token: str | None = None) -> None:
-        self.config_dir.mkdir(parents=True, exist_ok=True)
-        (self.config_dir / "live-control.json").write_text(
-            json.dumps({"port": self.port, "token": token or self.token, "pid": pid, "version": "1.26.test"})
-        )
+    def run(self, *args: Any, timeout: float | None = None) -> Any:
+        argv = tuple(str(a) for a in args)
+        self.calls.append(argv)
+        if not self.running:
+            raise ArtNotRunning("ART is not running (no running instance); start ART first")
+        verb, rest = argv[0], list(argv[1:])
+        handler = self.verbs.get(verb)
+        if handler is None:
+            raise GuiCmdError("unsupported", f"unknown command: {verb}")
+        return handler(rest, timeout)
 
-    def close(self) -> None:
-        self._stop.set()
-        self._sock.close()
-        self._thread.join(timeout=5)
-
-    def _serve(self) -> None:
-        while not self._stop.is_set():
-            try:
-                conn, _ = self._sock.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
-
-    def _handle(self, conn: socket.socket) -> None:
-        try:
-            self._converse(conn)
-        except OSError:
-            pass  # the client gave up (e.g. after its timeout): nothing to do
-
-    def _converse(self, conn: socket.socket) -> None:
-        with conn, conn.makefile("rb") as lines:
-            first = lines.readline()
-            self.received.append(first)
-            try:
-                ok = json.loads(first).get("token") == self.token
-            except ValueError:
-                ok = False
-            if not ok:
-                self.rejected += 1
-                if self.reset_on_reject:
-                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                return  # like ART: close on a wrong token
-            for line in lines:
-                self.received.append(line)
-                req = json.loads(line)
-                reply = self.ops.get(req["op"], fail("unknown_op", f"unknown op: {req['op']}"))(req)
-                if isinstance(reply, list):  # trickle: one chunk every 0.3 s
-                    for chunk in reply:
-                        time.sleep(0.3)
-                        conn.sendall(chunk)
-                elif reply is not None:
-                    conn.sendall(reply)
+    def calls_for(self, verb: str) -> list[list[str]]:
+        return [list(c[1:]) for c in self.calls if c and c[0] == verb]
 
 
 class FakeEditor:
-    """Images open in a fake ART's editor, each with a processing profile and
-    a History, behind the ops that read and change them (status, get_profile,
-    apply_profile, undo, redo, open, save_sidecar) and the export queue's
-    (queue_add, queue_start, queue_status)."""
+    """Images open in a fake ART editor behind official ``ART --cmd`` verbs."""
 
-    def __init__(self, art: FakeArt) -> None:
-        self.art = art
+    def __init__(self, backend: FakeGuiBackend) -> None:
+        self.backend = backend
         self.images: dict[str, dict[str, Any]] = {}
+        self.order: list[str] = []
+        """Keys in ``self.images``; index 0 is the active editor tab."""
         self.applied: list[dict[str, str]] = []
-        """The args of every apply_profile received."""
+        """Each ``apply`` received: ``{"path", "label", "profile"}``."""
         self.saved: list[str] = []
         self.loadable: set[str] = set()
-        """Paths `open` can open; they are listed `open_delay` s later."""
         self.open_delay = 0.0
+        """Simulated load time (raises ``GuiCmdTimeout`` if > call timeout)."""
         self.queue: list[dict[str, Any]] = []
-        """The export queue's entries: what the Queue tab would show, and under
-        "args" what queue_add received."""
         self.queue_running = False
         self.auto_start = False
-        art.ops.update({
-            "status": self._status,
-            "get_profile": self._get_profile,
-            "apply_profile": self._apply,
-            "undo": lambda req: self._step(req, -1),
-            "redo": lambda req: self._step(req, +1),
+        backend.verbs.update({
+            "get-version": answer({"version": "1.26.test"}),
+            "get-files": self._get_files,
+            "get-info": self._get_info,
+            "get-params": self._get_params,
+            "get-default-params": self._get_default_params,
+            "get-history": self._get_history,
+            "apply": self._apply,
+            "undo": lambda args, t: self._step(-1),
+            "redo": lambda args, t: self._step(+1),
             "open": self._open,
-            "save_sidecar": self._save,
-            "queue_add": self._queue_add,
-            "queue_start": self._queue_start,
-            "queue_status": self._queue_status,
-        })  # fmt: skip
+            "save": self._save,
+            "export": self._export,
+            "queue-start": self._queue_start,
+            "queue-status": self._queue_status,
+        })
 
-    def add(self, path: str, profile: str, width: int | None = 6000, height: int | None = 4000) -> None:
-        self.images[os.path.normcase(path)] = {
-            "path": path, "width": width, "height": height,
-            "history": [("Photo loaded", keyfile.loads(profile))], "position": 0,
-        }  # fmt: skip
+    def add(
+        self,
+        path: str,
+        profile: str,
+        width: int | None = 6000,
+        height: int | None = 4000,
+        *,
+        default_profile: str | None = None,
+    ) -> None:
+        key = os.path.normcase(path)
+        self.images[key] = {
+            "path": path,
+            "width": width,
+            "height": height,
+            "history": [("Photo loaded", keyfile.loads(profile))],
+            "position": 0,
+            "default_profile": default_profile if default_profile is not None else profile,
+        }
+        if key not in self.order:
+            self.order.append(key)
+
+    def _active(self) -> dict[str, Any]:
+        if not self.order:
+            raise GuiCmdError("not_open", "no image is open in the editor")
+        return self.images[self.order[0]]
 
     def profile(self, path: str) -> keyfile.KeyFile:
         image = self.images[os.path.normcase(path)]
@@ -153,89 +132,116 @@ class FakeEditor:
     def labels(self, path: str) -> list[str]:
         return [label for label, _ in self.images[os.path.normcase(path)]["history"]]
 
-    def _image(self, req: dict[str, Any]) -> dict[str, Any] | None:
-        return self.images.get(os.path.normcase(req["args"].get("path", "")))
+    def _get_files(self, _args: list[str], _timeout: float | None) -> list[str]:
+        return [self.images[k]["path"] for k in self.order]
 
-    def _status(self, req: dict[str, Any]) -> bytes | None:
-        images = [
-            {"path": i["path"], "active": n == 0, "width": i["width"], "height": i["height"]}
-            for n, i in enumerate(list(self.images.values()))
+    def _get_info(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
+        image = self._active()
+        info: dict[str, Any] = {"file": image["path"], "is_raw": True}
+        if image["width"] is not None and image["height"] is not None:
+            info["full_width"] = image["width"]
+            info["full_height"] = image["height"]
+        return info
+
+    def _get_params(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
+        image = self._active()
+        return {"params": keyfile.dumps(image["history"][image["position"]][1])}
+
+    def _get_default_params(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
+        image = self._active()
+        return {"params": image["default_profile"]}
+
+    def _get_history(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
+        image = self._active()
+        entries = [
+            {"index": i, "selected": i == image["position"], "text": label, "value": ""}
+            for i, (label, _) in enumerate(image["history"])
         ]
-        return answer({"version": "1.26.test", "images": images})(req)
+        return {"selected": image["position"], "entries": entries}
 
-    def _not_open(self, req: dict[str, Any]) -> bytes | None:
-        return fail("not_open", f"{req['args'].get('path')} is not open in ART")(req)
-
-    def _get_profile(self, req: dict[str, Any]) -> bytes | None:
-        image = self._image(req)
-        if image is None:
-            return self._not_open(req)
-        text = keyfile.dumps(image["history"][image["position"]][1])
-        return answer({"profile": text, "history_position": image["position"]})(req)
-
-    def _apply(self, req: dict[str, Any]) -> bytes | None:
-        image = self._image(req)
-        if image is None:
-            return self._not_open(req)
-        if "Version" in keyfile.loads(req["args"]["profile"]):
-            return fail("bad_request", "[Version] can't be changed by an edit")(req)
-        self.applied.append(req["args"])
+    def _apply(self, args: list[str], _timeout: float | None) -> None:
+        image = self._active()
+        arp_path = Path(args[0])
+        text = arp_path.read_text(encoding="utf-8")
+        label = arp_path.name
+        parsed = keyfile.loads(text)
+        self.applied.append({"path": image["path"], "label": label, "profile": text})
         merged = {g: dict(keys) for g, keys in image["history"][image["position"]][1].items()}
-        for group, keys in keyfile.loads(req["args"]["profile"]).items():
+        for group, keys in parsed.items():
             merged.setdefault(group, {}).update(keys)
         del image["history"][image["position"] + 1 :]
-        image["history"].append((req["args"]["label"], merged))
+        image["history"].append((label, merged))
         image["position"] = len(image["history"]) - 1
-        return answer({"history_position": image["position"]})(req)
 
-    def _step(self, req: dict[str, Any], by: int) -> bytes | None:
-        image = self._image(req)
-        if image is None:
-            return self._not_open(req)
-        image["position"] = min(max(image["position"] + by, 0), len(image["history"]) - 1)
-        return answer({"history_position": image["position"]})(req)
+    def _step(self, by: int) -> dict[str, Any]:
+        image = self._active()
+        target = image["position"] + by
+        if target < 0:
+            raise GuiCmdError("error", "nothing to undo")
+        if target >= len(image["history"]):
+            raise GuiCmdError("error", "nothing to redo")
+        image["position"] = target
+        return {
+            "selected": image["position"],
+            "count": len(image["history"]),
+            "text": image["history"][image["position"]][0],
+            "snapshot": None,
+        }
 
-    def _open(self, req: dict[str, Any]) -> bytes | None:
-        path = req["args"]["path"]
-        if self._image(req) is not None:
-            return answer({"already_open": True})(req)
+    def _open(self, args: list[str], timeout: float | None) -> None:
+        path = args[0]
+        key = os.path.normcase(path)
+        if key in self.images:
+            self.order.remove(key)
+            self.order.insert(0, key)
+            return
         if path not in self.loadable:
-            return fail("not_found", f"{path} does not exist")(req)
+            raise GuiCmdError("not_found", f"no such file: {path}")
+        if timeout is not None and self.open_delay > timeout:
+            raise GuiCmdTimeout(f"ART did not answer `open` within {timeout:g} s")
+        self.add(path, "[Exposure]\nCompensation=0\n")
+        self.order.remove(key)
+        self.order.insert(0, key)
 
-        def load() -> None:
-            time.sleep(self.open_delay)
-            self.add(path, "[Exposure]\nCompensation=0\n")
-
-        threading.Thread(target=load, daemon=True).start()
-        return answer({"already_open": False})(req)
-
-    def _save(self, req: dict[str, Any]) -> bytes | None:
-        image = self._image(req)
-        if image is None:
-            return self._not_open(req)
+    def _save(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
+        image = self._active()
         self.saved.append(image["path"])
-        return answer({"sidecar": image["path"] + ".arp"})(req)
+        return {"file": image["path"] + ".arp"}
 
-    def _queue_add(self, req: dict[str, Any]) -> bytes | None:
-        image = self._image(req)
-        if image is None:
-            return self._not_open(req)
-        args = req["args"]
+    def _export(self, args: list[str], _timeout: float | None) -> dict[str, Any]:
+        image = self._active()
+        outfile = args[0]
+        parsed: dict[str, Any] = {"output": outfile, "argv": list(args)}
+        i = 1
+        while i < len(args):
+            opt = args[i]
+            if opt == "--float":
+                parsed["float"] = True
+                i += 1
+            elif opt in ("--format", "--quality", "--bits", "--profile") and i + 1 < len(args):
+                parsed[opt.lstrip("-")] = args[i + 1]
+                i += 2
+            else:
+                i += 1
         self.queue.append({
-            "path": image["path"], "output": args.get("output"), "state": "queued",
-            "progress": 0.0, "error": None, "args": args,
-        })  # fmt: skip
+            "path": image["path"],
+            "output": outfile,
+            "state": "queued",
+            "progress": 0.0,
+            "error": None,
+            "args": parsed,
+        })
         self.queue_running = self.queue_running or self.auto_start
-        return answer({"queued": len(self.queue), "running": self.queue_running})(req)
+        return {"file": outfile, "format": parsed.get("format", ""), "queued": True}
 
-    def _queue_start(self, req: dict[str, Any]) -> bytes | None:
+    def _queue_start(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
         if self.queue_running:
-            return answer({"running": True, "already_running": True})(req)
+            return {"running": True, "already_running": True}
         if not self.queue:
-            return fail("empty_queue", "the export queue has no entries")(req)
+            raise GuiCmdError("empty_queue", "the export queue has no entries")
         self.queue_running = True
-        return answer({"running": True, "already_running": False})(req)
+        return {"running": True, "already_running": False}
 
-    def _queue_status(self, req: dict[str, Any]) -> bytes | None:
+    def _queue_status(self, _args: list[str], _timeout: float | None) -> dict[str, Any]:
         entries = [{k: v for k, v in entry.items() if k != "args"} for entry in self.queue]
-        return answer({"running": self.queue_running, "auto_start": self.auto_start, "entries": entries})(req)
+        return {"running": self.queue_running, "auto_start": self.auto_start, "entries": entries}

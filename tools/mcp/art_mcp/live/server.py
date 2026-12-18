@@ -1,13 +1,14 @@
 """The Live server: read and change the images open in a running ART editor.
 
-ART must have been started with ``--live-control``; the Live server never
-launches ART.
+Speaks to a running ART GUI via official ``ART --cmd`` (through libART's D-Bus
+GUI backend on POSIX, or ``ART.exe --cmd`` on Windows). Never launches ART.
 """
 
 import argparse
 import base64
 import os
-import time
+import re
+import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,8 +22,9 @@ from pydantic import BaseModel, ConfigDict, RootModel
 from art_mcp import artdir, calllog, keyfile
 from art_mcp.compactschema import CompactToolSchemas
 from art_mcp.filmnegative import Estimate, SamplingUnsupported, estimate_for
+from art_mcp.frame import Rect
 from art_mcp.keyfile import KeyFile
-from art_mcp.live.channel import ArtNotRunning, ChannelError, ChannelTimeout, ControlChannel
+from art_mcp.live.backend import ArtNotRunning, GuiCmdBackend, GuiCmdError, GuiCmdTimeout, LiveBackend
 from art_mcp.marks import Mark, check_marks, mark_file
 from art_mcp.metadata import (
     Exiftool,
@@ -54,13 +56,18 @@ from art_mcp.profile import (
 )
 from art_mcp.profile import Conflict as EditConflict
 from art_mcp.render.adapter import as_tool_errors
-from art_mcp.render.artcli import ArtCli, Rect
-from art_mcp.render.defaults import resolve_default_profile
 from art_mcp.render.errors import render_error
 from art_mcp.render.export_ops import EXPORT_SUFFIXES, output_format, output_name
 from art_mcp.render.export_tools import Format
-from art_mcp.render.preview_ops import FramePreview, check_output, place_output, shown_of
-from art_mcp.render.preview_tools import MAX_PREVIEW_SIZE, PREVIEW_SIZE, Region
+from art_mcp.render.preview_ops import (
+    MAX_PREVIEW_SIZE,
+    PREVIEW_SIZE,
+    FramePreview,
+    Region,
+    check_output,
+    place_output,
+    shown_of,
+)
 from art_mcp.sampling import (
     DEFAULT_SIZE,
     IMAGE_STATS_DOC,
@@ -105,9 +112,6 @@ from art_mcp.schema import (
 )
 from art_mcp.schema import describe_adjustments as schema_description
 
-OPEN_POLL_SECONDS = 0.25
-BUSY_RETRY_SECONDS = 0.25
-
 
 def tool_error(code: str, message: str) -> ToolError:
     """``code`` is art_not_running, timeout, bad_reply, or an error code ART
@@ -122,7 +126,7 @@ class OpenImage(BaseModel):
     width: int | None
     height: int | None
     """The image's size as the editor processes it (before cropping); null
-    until ART has computed its first preview."""
+    for background tabs or until ART has computed its first preview."""
 
 
 class LiveProfile(ProfileView):
@@ -247,7 +251,7 @@ class QueueStatus(BaseModel):
 
 
 TOOL_TITLES = {name: name.replace("_", " ").title() for name in TOOLS} | {"vignetting": "Vignetting Correction"}
-"""How an edit names a curated tool in ART's History (``Agent: ...``)."""
+"""How an edit names a curated tool in ART's History (``Agent - ...``)."""
 
 
 def history_label(adjustments: Adjustments | None, raw_edits: list[RawEdit]) -> str:
@@ -263,6 +267,15 @@ def history_label(adjustments: Adjustments | None, raw_edits: list[RawEdit]) -> 
     return "Agent: " + ", ".join(names)
 
 
+def _safe_arp_name(label: str) -> str:
+    """Turn a history label into a cross-platform ``.arp`` filename."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " - ", label).strip(" .")
+    cleaned = re.sub(r"\s+", " ", cleaned) or "Agent"
+    if not cleaned.lower().endswith(".arp"):
+        cleaned += ".arp"
+    return cleaned
+
+
 class LivePreview(FramePreview):
     # `width`, `height`: the JPEG's size, the editor's preview image shrunk to
     # fit `max_size` (never enlarged, so it can be smaller).
@@ -272,8 +285,7 @@ class LivePreview(FramePreview):
 
 
 ART_PREVIEW_WAIT = 30.0
-"""How long ART waits for its processing to drain before a preview fails
-with `timeout`."""
+"""Extra time allowance while ART waits for its editor processing to drain."""
 
 
 def art_path(path: str) -> str:
@@ -288,10 +300,8 @@ def same_image(a: str, b: str) -> bool:
     return os.path.normcase(art_path(a)) == os.path.normcase(art_path(b))
 
 
-def profile_to_apply(profile: str) -> tuple[Path, str]:
-    """The `.arp` file at ``profile`` and its text as ART's apply_profile
-    takes it: without ``[Version]``, which ART refuses in an edit but a
-    complete profile (a sidecar) has."""
+def profile_to_apply(profile: str) -> tuple[Path, KeyFile]:
+    """The `.arp` file at ``profile`` and its parsed keys without ``[Version]``."""
     layer = Path(profile).resolve()
     if not layer.is_file():
         raise tool_error("not_found", f"profile {layer} does not exist")
@@ -300,37 +310,36 @@ def profile_to_apply(profile: str) -> tuple[Path, str]:
     except (OSError, ValueError) as e:
         raise tool_error("bad_request", f"{layer} is not a processing profile (.arp): {e}") from e
     values.pop(VERSION_GROUP, None)
-    return layer, keyfile.dumps(values)
+    return layer, values
 
 
-def sample_spots_args(
-    path: str, spots: list[tuple[int, int]], size: int, space: str, stage: str = "source"
-) -> dict[str, Any]:
-    """The `sample_spots` op's arguments; the one place that encodes them
-    (`spots` is a list of [x, y] pairs). `stage` is sent only when not the
-    default, so an older ART still answers a source request."""
-    args: dict[str, Any] = {"path": art_path(path), "spots": [[x, y] for x, y in spots], "size": size, "space": space}
+def _merge_profiles(base: KeyFile, overlay: KeyFile) -> KeyFile:
+    merged: KeyFile = {g: dict(keys) for g, keys in base.items()}
+    for group, keys in overlay.items():
+        merged.setdefault(group, {}).update(keys)
+    return merged
+
+
+def sample_spots_cmd(spots: list[tuple[int, int]], size: int, space: str, stage: str = "source") -> list[str]:
+    """Build the ``sample-spots`` CLI argv for ``ART --cmd``."""
+    args = ["sample-spots", str(size), space, *(str(coord) for xy in spots for coord in xy)]
     if stage != "source":
-        args["stage"] = stage
+        args += ["--stage", stage]
     return args
 
 
 def build_server(
-    channel: ControlChannel,
+    backend: LiveBackend,
     *,
     exiftool: Exiftool | None = None,
     open_timeout: float = 60.0,
     previews: PreviewFolder | None = None,
     inline_previews: bool = False,
-    cli: ArtCli | None = None,
 ) -> MCPServer:
-    """``open_timeout``: how long open_image waits for ART to load an image.
-    ``cli``: ART's ``ART-cli``, which resolves ART's default profile for
-    ``get_profile``'s ``changed_only`` (without it that fails with
-    ``unsupported``)."""
+    """``open_timeout``: how long ``open_image`` waits for ART to load an image."""
     preview_folder = previews or PreviewFolder(default_root())
     # ART's default profile per image (art_path, case-folded on Windows),
-    # resolved on first need and kept for the life of the server.
+    # resolved on first need via `get-default-params` and kept for the server's life.
     default_profiles: dict[str, KeyFile] = {}
 
     @asynccontextmanager
@@ -343,53 +352,113 @@ def build_server(
     server = MCPServer(
         "art-live",
         instructions=(
-            "Work with the images open in a running ART editor (started with "
-            "--live-control). Call status to see which images are open."
+            "Work with the images open in a running ART editor (via ART --cmd). "
+            "Call status to see which images are open."
         ),
         lifespan=lifespan,
     )
 
-    def channel_error(e: Exception) -> ToolError:
+    def backend_error(e: Exception) -> ToolError:
         if isinstance(e, ArtNotRunning):
             return tool_error("art_not_running", str(e))
-        if isinstance(e, ChannelTimeout):
+        if isinstance(e, GuiCmdTimeout):
             return tool_error("timeout", str(e))
-        if isinstance(e, ChannelError):
+        if isinstance(e, GuiCmdError):
             return tool_error(e.code, e.message)
         return ToolError(str(e))
 
-    def call(op: str, args: dict[str, Any] | None = None, timeout: float | None = None) -> object:
+    def call(*args: Any, timeout: float | None = None) -> Any:
         try:
-            return channel.request(op, args, timeout=timeout)
-        except (ArtNotRunning, ChannelTimeout, ChannelError) as e:
-            raise channel_error(e) from e
+            return backend.run(*args, timeout=timeout)
+        except (ArtNotRunning, GuiCmdTimeout, GuiCmdError) as e:
+            raise backend_error(e) from e
+
+    def open_files() -> list[str]:
+        result = call("get-files")
+        if not isinstance(result, list) or not all(isinstance(p, str) for p in result):
+            raise tool_error("bad_reply", f"unexpected get-files reply from ART: {result!r:.300}")
+        return result
+
+    def ensure_active(path: str) -> str:
+        """Ensure ``path`` is open in ART and is the active editor tab.
+        Fails with ``not_open`` if ART doesn't have it open."""
+        files = open_files()
+        match = next((f for f in files if same_image(f, path)), None)
+        if match is None:
+            raise tool_error("not_open", f"{path} is not open in ART")
+        if not same_image(files[0], path):
+            call("open", match, timeout=max(backend.timeout, open_timeout))
+        return match
+
+    def active_image_size() -> tuple[int, int] | None:
+        """``(full_width, full_height)`` of the currently active editor image,
+        or None if ART doesn't report valid dimensions yet."""
+        try:
+            info = backend.run("get-info")
+        except GuiCmdError:
+            return None
+        except (ArtNotRunning, GuiCmdTimeout) as e:
+            raise backend_error(e) from e
+        if not isinstance(info, dict):
+            return None
+        w, h = info.get("full_width"), info.get("full_height")
+        if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+            return (w, h)
+        return None
+
+    def get_params_text() -> str:
+        result = call("get-params")
+        if not isinstance(result, dict) or not isinstance(result.get("params"), str):
+            raise tool_error("bad_reply", f"unexpected get-params reply from ART: {result!r:.300}")
+        return result["params"]
+
+    def get_history_position() -> int | None:
+        result = call("get-history")
+        if not isinstance(result, dict) or not isinstance(result.get("selected"), int):
+            raise tool_error("bad_reply", f"unexpected get-history reply from ART: {result!r:.300}")
+        pos: int = result["selected"]
+        return pos if pos >= 0 else None
+
+    def apply_profile_text(text: str, label: str) -> int | None:
+        """Write ``text`` to a temp ``.arp`` file named after ``label``, apply
+        it via ``ART --cmd apply``, and return the resulting History position."""
+        preview_folder.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=preview_folder.root) as tmpdir:
+            arp_path = Path(tmpdir) / _safe_arp_name(label)
+            arp_path.write_text(text, encoding="utf-8")
+            call("apply", str(arp_path))
+        return get_history_position()
 
     @server.tool()
     def status() -> Status:
-        """Whether a control-enabled ART is running, its version, and the
-        images open in its editor (absolute paths and sizes). Fails with
-        art_not_running when there is none."""
-        result = call("status")
-        try:
-            if not isinstance(result, dict):
-                raise TypeError("not an object")
-            return Status.model_validate({"art_version": result["version"], "images": result["images"]})
-        except (KeyError, TypeError, ValueError) as e:
-            raise tool_error("bad_reply", f"unexpected status from ART: {result!r}") from e
+        """Whether a running ART GUI is reachable, its version, and the
+        images open in its editor (absolute paths, active flag, and frame size
+        for the active editor). Fails with art_not_running when none is running."""
+        ver = call("get-version")
+        if not isinstance(ver, dict) or not isinstance(ver.get("version"), str):
+            raise tool_error("bad_reply", f"unexpected get-version reply from ART: {ver!r:.300}")
+        files = open_files()
+        active_size = active_image_size() if files else None
+        images = [
+            OpenImage(
+                path=p,
+                active=(i == 0),
+                width=active_size[0] if i == 0 and active_size else None,
+                height=active_size[1] if i == 0 and active_size else None,
+            )
+            for i, p in enumerate(files)
+        ]
+        return Status(art_version=ver["version"], images=images)
 
     def default_profile(path: str) -> KeyFile:
-        """ART's default profile for an image open in ART, resolved with
-        ART-cli the first time it is asked for."""
-        if cli is None:
-            raise tool_error(
-                "unsupported",
-                "changed_only compares with ART's default profile, which the Live server resolves "
-                "with ART-cli, and none was found: pass --art-dir or set ART_DIR (the folder holding it)",
-            )
+        """ART's default profile for the currently active image, resolved via
+        ``get-default-params`` and cached for the life of the server."""
         key = os.path.normcase(art_path(path))
         if key not in default_profiles:
-            with as_tool_errors():
-                default_profiles[key] = resolve_default_profile(cli, preview_folder, Path(art_path(path)))
+            result = call("get-default-params")
+            if not isinstance(result, dict) or not isinstance(result.get("params"), str):
+                raise tool_error("bad_reply", f"unexpected get-default-params reply from ART: {result!r:.300}")
+            default_profiles[key] = keyfile.loads(result["params"])
         return default_profiles[key]
 
     @server.tool()
@@ -406,24 +475,21 @@ def build_server(
         temperature and the full-frame rectangle of a disabled crop, differ
         from the default's, so they are listed). Fails with not_open if ART
         doesn't have it open."""
-        result = call("get_profile", {"path": art_path(path)})
+        ensure_active(path)
+        profile_text = get_params_text()
+        position = get_history_position()
         try:
-            if not isinstance(result, dict):
-                raise TypeError("not an object")
-            profile = keyfile.loads(result["profile"])
-            position = result["history_position"]
-            if not isinstance(position, int):
-                raise TypeError("history_position is not a number")
-        except (KeyError, TypeError, ValueError) as e:
-            raise tool_error("bad_reply", f"unexpected get_profile reply from ART: {result!r:.300}") from e
+            profile = keyfile.loads(profile_text)
+        except ValueError as e:
+            raise tool_error("bad_reply", f"unexpected get-params text from ART: {e}") from e
         try:
             if groups is not None:
-                check_groups(profile, groups)  # before art-cli is asked for the default
+                check_groups(profile, groups)
             default = default_profile(path) if changed_only else None
             view = read_format(profile, groups=groups, default=default)
         except UnknownKey as e:
             raise tool_error("unknown_key", str(e)) from e
-        return LiveProfile(**view.model_dump(), history_position=position if position >= 0 else None)
+        return LiveProfile(**view.model_dump(), history_position=position)
 
     @server.tool()
     def describe_adjustments() -> AdjustmentsDescription:
@@ -446,45 +512,15 @@ def build_server(
         `crop` and `sample_spots` coordinates are in: use them, not `width`
         and `height`, to size a crop (null until the editor has loaded the
         image). Fails with not_open if ART doesn't have it open."""
-        result = call("status")
-        images = result.get("images", []) if isinstance(result, dict) else []
-        shown = next((i for i in images if isinstance(i, dict) and same_image(str(i.get("path", "")), path)), None)
-        if shown is None:
-            raise tool_error("not_open", f"{path} is not open in ART")
+        ensure_active(path)
+        size = active_image_size()
         try:
             metadata = read_metadata(exiftool, Path(art_path(path)), tags or [])
         except MetadataProblem as e:
             raise tool_error(e.code, e.message) from e
-        w, h = shown.get("width"), shown.get("height")
-        if isinstance(w, int) and isinstance(h, int):
-            metadata.frame_width, metadata.frame_height = w, h
+        if size is not None:
+            metadata.frame_width, metadata.frame_height = size
         return metadata
-
-    def history_position(op: str, result: object) -> int | None:
-        if not isinstance(result, dict) or not isinstance(result.get("history_position"), int):
-            raise tool_error("bad_reply", f"unexpected {op} reply from ART: {result!r:.300}")
-        position: int = result["history_position"]
-        return position if position >= 0 else None
-
-    def open_images() -> list[dict[str, Any]]:
-        result = call("status")
-        images = result.get("images") if isinstance(result, dict) else None
-        if not isinstance(images, list):
-            raise tool_error("bad_reply", f"unexpected status from ART: {result!r:.300}")
-        return [i for i in images if isinstance(i, dict)]
-
-    def get_profile_text(path: str) -> dict[str, Any]:
-        result = call("get_profile", {"path": art_path(path)})
-        if not isinstance(result, dict) or not isinstance(result.get("profile"), str):
-            raise tool_error("bad_reply", f"unexpected get_profile reply from ART: {result!r:.300}")
-        return result
-
-    def image_size(path: str) -> tuple[int, int] | None:
-        for image in open_images():
-            if same_image(str(image.get("path", "")), path):
-                w, h = image.get("width"), image.get("height")
-                return (w, h) if isinstance(w, int) and isinstance(h, int) else None
-        return None
 
     @server.tool()
     def inspect_images(paths: list[str], tags: list[str] | None = None) -> ImagesMetadata:
@@ -498,35 +534,37 @@ def build_server(
         table, a print) the digitising camera, not the original's own exposure; aperture is
         null for a manual lens."""
         check_paths(paths, tool_error)
-        shown = open_images()
+        files = open_files()
+        active_size = active_image_size() if files else None
         targets: list[Path | str] = []
-        sizes: list[tuple[object, object]] = []
+        sizes: list[tuple[int, int] | None] = []
         for path in paths:
-            image = next((i for i in shown if same_image(str(i.get("path", "")), path)), None)
-            if image is None:
+            match = next((f for f in files if same_image(f, path)), None)
+            if match is None:
                 targets.append(f"not_open: {path} is not open in ART")
-                sizes.append((None, None))
+                sizes.append(None)
             else:
                 targets.append(Path(art_path(path)))
-                sizes.append((image.get("width"), image.get("height")))
+                sizes.append(active_size if files and same_image(files[0], path) else None)
         try:
             result = read_items(exiftool, paths, targets, tags or [])
         except MetadataProblem as e:
             raise tool_error(e.code, e.message) from e
-        for item, (w, h) in zip(result.items, sizes, strict=True):
-            if item.metadata is not None and isinstance(w, int) and isinstance(h, int):
-                item.metadata.frame_width, item.metadata.frame_height = w, h
+        for item, size in zip(result.items, sizes, strict=True):
+            if item.metadata is not None and size is not None:
+                item.metadata.frame_width, item.metadata.frame_height = size
         return result
 
     def edit_one(path: str, adjustments: AdjustmentsArg, raw_edits: list[RawEdit] | None, full: bool) -> LiveEditResult:
         """``edit_profile`` of the one image at ``path``."""
-        current = get_profile_text(path)
-        changes = WorkingChanges(keyfile.loads(current["profile"]))
+        ensure_active(path)
+        current_text = get_params_text()
+        changes = WorkingChanges(keyfile.loads(current_text))
         warnings: list[str] = []
         try:
             parsed = parse_adjustments(adjustments) if adjustments else None
             if parsed is not None and parsed.crop is not None:
-                size = image_size(path)
+                size = active_image_size()
                 if size is None:
                     warnings.append("the crop was not checked against the image size: ART hasn't reported it yet")
                 else:
@@ -546,20 +584,14 @@ def build_server(
             raise tool_error("conflict", str(e)) from e
         warnings += edit_warnings(parsed, changes.profile) + outcome.warnings
         partial = changes.partial_profile()
-        partial.pop("Version", None)  # Live applies at ART's current version.
-        # ART applies the partial profile over the profile it holds then: a
-        # change the user made since get_profile stays, unless it is to one
-        # of these keys.
+        partial.pop(VERSION_GROUP, None)
         if not partial:
             # Nothing to change: no empty History entry.
-            position = history_position("get_profile", current)
+            position = get_history_position()
         else:
-            reply = call("apply_profile", {
-                "path": art_path(path),
-                "profile": keyfile.dumps(partial),
-                "label": history_label(parsed, raw_edits or []),
-            })  # fmt: skip
-            position = history_position("apply_profile", reply)
+            # Apply the complete merged profile so untouched keys in modified
+            # groups are preserved (FilePartialProfile can reset omitted keys).
+            position = apply_profile_text(keyfile.dumps(changes.profile), history_label(parsed, raw_edits or []))
         result = edit_result(outcome, changes.profile, parsed, raw_edits or [], warnings, full=full)
         return LiveEditResult(**result.model_dump(), history_position=position)
 
@@ -585,10 +617,9 @@ def build_server(
         it.
 
         The user sees the change at once, as one History entry labelled
-        `Agent: <tools>` that undo reverts (one per image with `paths`, one
-        per item with `items`). Only the changed values are sent, so the
-        user's other settings are left alone. Returns once the History entry
-        exists (the preview may still be processing).
+        `Agent - <tools>` that undo reverts (one per image with `paths`, one
+        per item with `items`). Returns once the History entry exists (the
+        preview may still be processing).
 
         Returns only what changed: `changed` ([Group] -> Key -> new value),
         `implied` (changes you did not ask for, such as that enabling, in the
@@ -624,46 +655,54 @@ def build_server(
                 edited.append(LiveImageEdit(**item.model_dump(), history_position=result.history_position))
         return LiveEditOutput(LiveEditBatch(items=edited, failed=sum(i.error is not None for i in edited)))
 
+    def history_step(verb: str, path: str) -> HistoryStep:
+        ensure_active(path)
+        try:
+            reply = backend.run(verb)
+        except GuiCmdError as e:
+            if f"nothing to {verb}" in e.message.lower():
+                return HistoryStep(history_position=get_history_position())
+            raise backend_error(e) from e
+        except (ArtNotRunning, GuiCmdTimeout) as e:
+            raise backend_error(e) from e
+        if not isinstance(reply, dict) or not isinstance(reply.get("selected"), int):
+            raise tool_error("bad_reply", f"unexpected {verb} reply from ART: {reply!r:.300}")
+        pos: int = reply["selected"]
+        return HistoryStep(history_position=pos if pos >= 0 else None)
+
     @server.tool()
     def undo(path: str) -> HistoryStep:
         """Step back one entry in the History of an image open in ART (as
         the user's Undo does). At the oldest entry nothing changes."""
-        return HistoryStep(history_position=history_position("undo", call("undo", {"path": art_path(path)})))
+        return history_step("undo", path)
 
     @server.tool()
     def redo(path: str) -> HistoryStep:
         """Step forward one entry in the History of an image open in ART (as
         the user's Redo does). At the newest entry nothing changes."""
-        return HistoryStep(history_position=history_position("redo", call("redo", {"path": art_path(path)})))
+        return history_step("redo", path)
 
-    def apply_preset(path: str, layer: Path, text: str) -> None:
+    def apply_preset(layer: Path, values: KeyFile) -> None:
         try:
-            call("apply_profile", {"path": art_path(path), "profile": text, "label": f"Agent: {layer.name}"})
+            current = keyfile.loads(get_params_text())
+            merged = _merge_profiles(current, values)
+            apply_profile_text(keyfile.dumps(merged), f"Agent: {layer.name}")
         except ToolError as e:
             raise ToolError(f"{e} (the image is open; its profile was not changed)") from e
 
-    def open_one(path: str, preset: tuple[Path, str] | None) -> OpenedInEditor:
+    def open_one(path: str, preset: tuple[Path, KeyFile] | None) -> OpenedInEditor:
         """Open the image at ``path`` in ART's editor, wait until it has
-        loaded and apply ``preset`` (``profile_to_apply``) to it."""
-        reply = call("open", {"path": art_path(path)})
-        already = isinstance(reply, dict) and reply.get("already_open") is True
-        deadline = time.monotonic() + open_timeout
-        while True:
-            for image in open_images():
-                listed = str(image.get("path", ""))
-                if same_image(listed, path) and image.get("width") is not None:
-                    if preset is not None:
-                        apply_preset(path, *preset)
-                    return OpenedInEditor(
-                        path=listed, already_open=already, profile_applied=str(preset[0]) if preset else None
-                    )
-            if time.monotonic() >= deadline:
-                raise tool_error(
-                    "timeout",
-                    f"ART did not finish opening {path} within {open_timeout:g} s "
-                    "(it may still be loading; call status to check)",
-                )
-            time.sleep(OPEN_POLL_SECONDS)
+        loaded (handled by ``ART --cmd open``) and apply ``preset`` to it."""
+        before = open_files()
+        already = any(same_image(f, path) for f in before)
+        call("open", art_path(path), timeout=max(backend.timeout, open_timeout))
+        after = open_files()
+        listed = next((f for f in after if same_image(f, path)), art_path(path))
+        if preset is not None:
+            apply_preset(*preset)
+        return OpenedInEditor(
+            path=listed, already_open=already, profile_applied=str(preset[0]) if preset else None
+        )
 
     @server.tool()
     def open_image(path: str | None = None, profile: str | None = None, paths: list[str] | None = None) -> OpenOutput:
@@ -675,7 +714,7 @@ def build_server(
         `profile`: an `.arp` file, a complete profile or a partial one, that
         is applied once the image is loaded, over the profile the editor
         holds (the image's sidecar or ART's default, plus any changes if the
-        image was open already). It is one History entry, `Agent: <file
+        image was open already). It is one History entry, `Agent - <file
         name>`, that undo reverts; the sidecar is not written. The file is
         checked before the image is opened.
 
@@ -708,10 +747,11 @@ def build_server(
     def save_sidecar(path: str) -> SidecarSaved:
         """Save the processing profile of an image open in ART as the
         editor's own save does (to its sidecar file, and ART's cache)."""
-        reply = call("save_sidecar", {"path": art_path(path)})
-        if not isinstance(reply, dict) or not isinstance(reply.get("sidecar"), (str, type(None))):
-            raise tool_error("bad_reply", f"unexpected save_sidecar reply from ART: {reply!r:.300}")
-        return SidecarSaved(saved=True, sidecar=reply["sidecar"])
+        ensure_active(path)
+        reply = call("save")
+        if not isinstance(reply, dict) or "file" not in reply or not isinstance(reply["file"], (str, type(None))):
+            raise tool_error("bad_reply", f"unexpected save reply from ART: {reply!r:.300}")
+        return SidecarSaved(saved=True, sidecar=reply["file"])
 
     @server.tool()
     def queue_export(
@@ -725,60 +765,67 @@ def build_server(
     ) -> QueuedExport:
         """Put an image open in ART into ART's export queue (the Queue tab)
         with its current profile (as get_profile shows it; the sidecar is not
-        saved). With `folder` (and `format`: jpeg, tiff or png; `quality` is
-        for jpeg, `bit_depth` as in export_image) the output is
-        `<folder>/<name><suffix>`, `{stem}` being the image's file name
-        without extension; without them the queue's own folder, template and
-        format apply. An existing file is not replaced: ART names the new one
-        `-1`, `-2`, unless its Preferences overwrite. `profile`: an `.arp`
-        file whose values go over the working profile for this export only.
-        The queue starts by itself if its "auto start" is on, else call
-        queue_start."""
-        args: dict[str, Any] = {"path": art_path(path)}
+        saved), via ``ART --cmd export``. Requires `folder` and `format`
+        (`jpeg`, `tiff`, or `png`; `quality` is for jpeg, `bit_depth` as in
+        export_image) so the output is `<folder>/<name><suffix>`, `{stem}`
+        being the image's file name without extension. An existing file is not
+        replaced: ART names the new one `-1`, `-2`, unless its Preferences
+        overwrite. `profile`: an `.arp` file whose values go over the working
+        profile for this export only. The queue starts by itself if its "auto
+        start" is on, else call queue_start."""
+        cmd: list[str] = ["export"]
         with as_tool_errors():
-            if format is None:
-                if folder is not None or quality is not None or bit_depth is not None:
-                    raise render_error("out_of_range", "folder, quality and bit_depth need a format")
-            else:
-                out = output_format(format, quality, bit_depth, False)
-                args["format"] = EXPORT_SUFFIXES[out.format].lstrip(".")
-                if quality is not None:
-                    args["quality"] = str(quality)
-                if out.bit_depth is not None:
-                    args["bit_depth"] = out.bit_depth
-                if folder is not None:
-                    target = Path(folder).resolve()
-                    if not target.is_dir():
-                        raise render_error("not_found", f"folder {target} does not exist")
-                    args["output"] = str(target / output_name(name, Path(path), EXPORT_SUFFIXES[out.format]))
+            if format is None or folder is None:
+                raise render_error("out_of_range", "folder and format are required")
+            out = output_format(format, quality, bit_depth, False)
+            fmt = EXPORT_SUFFIXES[out.format].lstrip(".")
+            target = Path(folder).resolve()
+            if not target.is_dir():
+                raise render_error("not_found", f"folder {target} does not exist")
+            outfile = target / output_name(name, Path(path), EXPORT_SUFFIXES[out.format])
+            cmd += [str(outfile), "--format", fmt]
+            if quality is not None:
+                cmd += ["--quality", str(quality)]
+            if out.bit_depth is not None:
+                if out.bit_depth == "16f":
+                    cmd += ["--bits", "16", "--float"]
+                else:
+                    cmd += ["--bits", str(out.bit_depth)]
             if profile is not None:
                 layer = Path(profile).resolve()
                 if not layer.is_file():
                     raise render_error("not_found", f"profile {layer} does not exist")
-                args["profile"] = layer.read_text(encoding="utf-8")
-        reply = call("queue_add", args)
-        if not isinstance(reply, dict) or not isinstance(reply.get("queued"), int):
-            raise tool_error("bad_reply", f"unexpected queue_add reply from ART: {reply!r:.300}")
-        return QueuedExport(queued=reply["queued"], running=bool(reply.get("running")))
+                cmd += ["--profile", str(layer)]
+        ensure_active(path)
+        call(*cmd)
+        qstatus = call("queue-status")
+        if not isinstance(qstatus, dict) or not isinstance(qstatus.get("entries"), list):
+            raise tool_error("bad_reply", f"unexpected queue-status reply from ART: {qstatus!r:.300}")
+        return QueuedExport(queued=len(qstatus["entries"]), running=bool(qstatus.get("running")))
 
     @server.tool()
     def queue_start() -> QueueStarted:
         """Start ART's export queue, as its Start switch does. Fails with
         `empty_queue` when there is nothing to export."""
-        reply = call("queue_start")
+        reply = call("queue-start")
         if not isinstance(reply, dict) or not isinstance(reply.get("running"), bool):
-            raise tool_error("bad_reply", f"unexpected queue_start reply from ART: {reply!r:.300}")
+            raise tool_error("bad_reply", f"unexpected queue-start reply from ART: {reply!r:.300}")
         return QueueStarted(running=reply["running"], already_running=bool(reply.get("already_running")))
 
     @server.tool()
     def queue_status() -> QueueStatus:
         """ART's export queue: whether it is running, its "auto start", and
         each entry with its state, progress and error."""
-        reply = call("queue_status")
+        reply = call("queue-status")
         try:
             return QueueStatus.model_validate(reply)
         except ValueError as e:
-            raise tool_error("bad_reply", f"unexpected queue_status reply from ART: {reply!r:.300}") from e
+            raise tool_error("bad_reply", f"unexpected queue-status reply from ART: {reply!r:.300}") from e
+
+    def preview_scale_args(whole: tuple[int, int] | None, max_size: int) -> list[str]:
+        if whole is not None and max(whole) > max_size:
+            return ["--scale", f"{max_size / max(whole):.6g}"]
+        return []
 
     @server.tool()
     def render_preview(
@@ -790,39 +837,43 @@ def build_server(
         marks: list[Mark] | None = None,
     ) -> Annotated[CallToolResult, LivePreview]:
         """The image open in ART's editor as the editor shows it now, as a
-        JPEG (long edge at most `max_size` px, 1 to 2576; the editor's preview
-        is often smaller, and is never enlarged); returns its path. Waits
-        until ART has finished processing the latest edits (fails with
-        timeout after 30 s). The colours are in the monitor colour space
-        ART displays with, not sRGB output. The JPEG is a new file in the
-        server's own temp folder (`art-mcp-<pid>`, removed when the server
-        exits); `output` (an absolute path to a `.jpg`, its folder must exist)
-        writes it there instead and returns that path: `exists` if the file
-        is there, unless `overwrite`. `inline`: true also returns the image
-        itself in the result, which you see without opening the file; false
-        returns the path only. Default: the server's --inline-previews
-        setting, which is off unless the server was started with that flag, so
-        normally you get a path and must open the file to look. `marks` (up to
-        64) [{x, y, size?, label?}] draws a box on the preview at each
-        FRAME-pixel position (the coordinates `sample_spots` and `crop` use;
-        `size`, default 32, is the square `sample_spots` reads), numbered 1..n
-        in request order unless a `label` (at most 4 characters) is given: give
-        it the spots you are about to sample to see where they sit. The preview
-        shows the whole frame, so every mark in the frame is drawn; one outside
-        it is `out_of_range`. The result's `width`, `height` and `shown` {x, y,
-        w, h} (the whole frame) map a pixel: frame_x = shown.x + px * shown.w /
-        width (y alike). Fails with not_open if ART doesn't have the image
-        open."""
+        JPEG (long edge at most `max_size` px, 1 to 2576; never enlarged);
+        returns its path. Waits until ART has finished processing the latest
+        edits. The JPEG is a new file in the server's own temp folder
+        (`art-mcp-<pid>`, removed when the server exits); `output` (an
+        absolute path to a `.jpg`, its folder must exist) writes it there
+        instead and returns that path: `exists` if the file is there, unless
+        `overwrite`. `inline`: true also returns the image itself in the
+        result, which you see without opening the file; false returns the
+        path only. Default: the server's --inline-previews setting, which is
+        off unless the server was started with that flag, so normally you get
+        a path and must open the file to look. `marks` (up to 64) [{x, y,
+        size?, label?}] draws a box on the preview at each FRAME-pixel
+        position (the coordinates `sample_spots` and `crop` use; `size`,
+        default 32, is the square `sample_spots` reads), numbered 1..n in
+        request order unless a `label` (at most 4 characters) is given: give
+        it the spots you are about to sample to see where they sit. The
+        preview shows the whole frame, so every mark in the frame is drawn;
+        one outside it is `out_of_range`. The result's `width`, `height` and
+        `shown` {x, y, w, h} (the whole frame) map a pixel: frame_x =
+        shown.x + px * shown.w / width (y alike). Fails with not_open if ART
+        doesn't have the image open."""
         if not 1 <= max_size <= MAX_PREVIEW_SIZE:
             raise tool_error("out_of_range", f"max_size must be 1 to {MAX_PREVIEW_SIZE}")
         marks = marks or []
         check_marks(marks, None, tool_error)
         with as_tool_errors():
             dest = check_output(output, Path(art_path(path)), overwrite) if output is not None else None
+        ensure_active(path)
+        whole = active_image_size()
+        if marks:
+            if whole is None:
+                raise tool_error("bad_reply", f"ART reports no size for {path} yet, so the marks can't be placed")
+            check_marks(marks, whole, tool_error)
         rendered = preview_folder.new_file("live", ".jpg")
-        args = {"path": art_path(path), "output": str(rendered), "max_size": max_size}
         try:
-            result = call("preview", args, timeout=channel.timeout + ART_PREVIEW_WAIT)
+            cmd = ["preview", str(rendered), *preview_scale_args(whole, max_size)]
+            result = call(*cmd, timeout=backend.timeout + ART_PREVIEW_WAIT)
             try:
                 if not isinstance(result, dict):
                     raise TypeError("not an object")
@@ -832,11 +883,14 @@ def build_server(
                 jpeg = rendered.read_bytes()
             except (KeyError, TypeError, ValueError, OSError) as e:
                 raise tool_error("bad_reply", f"unexpected preview reply from ART: {result!r:.300}") from e
-            whole = image_size(path)
             if whole is not None:
                 preview.shown = shown_of(Rect(0, 0, *whole))
             if marks:
-                preview.warnings = mark_preview(path, rendered, marks)
+                assert whole is not None
+                try:
+                    preview.warnings = mark_file(rendered, marks, Rect(0, 0, *whole))
+                except (ValueError, OSError) as e:
+                    raise tool_error("bad_reply", f"ART's preview is not a readable image: {e}") from e
                 jpeg = rendered.read_bytes()
             if dest is not None:
                 with as_tool_errors():
@@ -852,50 +906,30 @@ def build_server(
             content=content, structured_content=preview.model_dump(mode="json", exclude_defaults=True)
         )
 
-    def mark_preview(path: str, rendered: Path, marks: list[Mark]) -> list[str]:
-        """Draw ``marks`` on the editor's preview ``rendered`` of the image at
-        ``path``, which shows the whole frame; the warnings."""
-        frame = image_size(path)
-        if frame is None:
-            raise tool_error("bad_reply", f"ART reports no size for {path} yet, so the marks can't be placed")
-        check_marks(marks, frame, tool_error)
-        try:
-            return mark_file(rendered, marks, Rect(0, 0, *frame))
-        except (ValueError, OSError) as e:
-            raise tool_error("bad_reply", f"ART's preview is not a readable image: {e}") from e
-
     def fetch_spots(
         path: str, points: list[tuple[int, int]], size: int, space: str, stage: str = "source"
     ) -> SpotSamples:
-        """Sample ``points`` of the open editor's profile (arguments already
-        checked)."""
-        # ART answers busy while the editor is processing instead of waiting:
-        # retry until it settles, as long as a preview would wait.
-        deadline = time.monotonic() + ART_PREVIEW_WAIT
-        while True:
-            try:
-                reply = channel.request("sample_spots", sample_spots_args(path, points, size, space, stage))
-                break
-            except ChannelError as e:
-                if e.code == "unknown_op":
-                    raise tool_error("unsupported", UNSUPPORTED_SPOTS) from e
-                if e.code == "bad_request" and stage != "source":
-                    raise tool_error("unsupported", UNSUPPORTED_STAGE) from e
-                if e.code != "busy":
-                    raise channel_error(e) from e
-                if time.monotonic() >= deadline:
-                    raise tool_error(
-                        "timeout", f"ART's editor stayed busy for {ART_PREVIEW_WAIT:.0f} s; try again"
-                    ) from e
-            except (ArtNotRunning, ChannelTimeout) as e:
-                raise channel_error(e) from e
-            time.sleep(BUSY_RETRY_SECONDS)
+        """Sample ``points`` of the active open editor (arguments already
+        checked and ``path`` already active)."""
+        try:
+            reply = backend.run(
+                *sample_spots_cmd(points, size, space, stage),
+                timeout=backend.timeout + ART_PREVIEW_WAIT,
+            )
+        except GuiCmdError as e:
+            if e.code == "unsupported":
+                raise tool_error("unsupported", UNSUPPORTED_SPOTS) from e
+            if e.code in ("bad_request", "out_of_range") and stage != "source" and "stage" in e.message.lower():
+                raise tool_error("unsupported", UNSUPPORTED_STAGE) from e
+            raise backend_error(e) from e
+        except (ArtNotRunning, GuiCmdTimeout) as e:
+            raise backend_error(e) from e
         try:
             return parse_spots_reply(reply, size, space, stage)
         except StageUnsupported as e:
             raise tool_error("unsupported", UNSUPPORTED_STAGE) from e
         except ValueError as e:
-            raise tool_error("bad_reply", f"unexpected sample_spots reply from ART: {reply!r:.300}") from e
+            raise tool_error("bad_reply", f"unexpected sample-spots reply from ART: {reply!r:.300}") from e
 
     @server.tool(description=SAMPLE_SPOTS_DOC)
     def sample_spots(
@@ -908,10 +942,8 @@ def build_server(
         points = [(s.x, s.y) for s in spots]
         own = [s.size for s in spots]
         check_spots(points, size, space, None, tool_error, stage, own)
-        check_spots(points, size, space, image_size(path), tool_error, stage, own)
-        # ART's op takes at most MAX_SPOTS of one size: ask in runs, one after
-        # the other, each with its own wait for a busy editor; a failing one
-        # fails the call.
+        ensure_active(path)
+        check_spots(points, size, space, active_image_size(), tool_error, stage, own)
         plan = plan_runs([size if v is None else v for v in own])
         parts = []
         for run_size, indices in plan:
@@ -924,8 +956,8 @@ def build_server(
         return merge_planned(plan, parts, len(points), size)
 
     def film_estimate(path: str, adjustments: Adjustments | None, profile: KeyFile) -> Estimate | None:
-        """ART's current Film Negative medians, sampled through the channel
-        from the editor's profile (before the edit), when the edit needs them."""
+        """ART's current Film Negative medians, sampled from the active editor
+        (before the edit), when the edit needs them."""
 
         def fetch(spots: list[tuple[int, int]], size: int, space: str) -> SpotSamples:
             try:
@@ -935,7 +967,7 @@ def build_server(
                     raise SamplingUnsupported(UNSUPPORTED_SPOTS) from e
                 raise
 
-        return estimate_for(adjustments, profile, lambda: image_size(path), fetch)
+        return estimate_for(adjustments, profile, active_image_size, fetch)
 
     def preview_stats(
         path: str,
@@ -949,10 +981,12 @@ def build_server(
     ) -> ImageStats:
         """One image's statistics from the editor's preview (the request is
         already checked)."""
+        ensure_active(path)
+        whole = active_image_size()
         output = preview_folder.new_file("stats", ".png")
         try:
-            args = {"path": art_path(path), "output": str(output), "max_size": max_size}
-            call("preview", args, timeout=channel.timeout + ART_PREVIEW_WAIT)
+            cmd = ["preview", str(output), *preview_scale_args(whole, max_size)]
+            call(*cmd, timeout=backend.timeout + ART_PREVIEW_WAIT)
             try:
                 return compute_stats(output, histogram, region, bins, detail, lum_min, lum_max)
             except RegionTooSmall as e:
@@ -965,8 +999,7 @@ def build_server(
     @server.tool(
         description=(
             "Statistics of the image open in ART's editor as the editor shows it now "
-            "(its preview, saved as an 8-bit PNG; the whole frame, in the monitor colour "
-            "space, never enlarged beyond the editor's preview). "
+            "(its preview, saved as an 8-bit PNG; the whole frame, never enlarged). "
             + IMAGE_STATS_DOC
             + " `stage` converted: Render server only (refused here)."
             + " Waits for ART's processing like render_preview. Fails with not_open if "
@@ -1029,13 +1062,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="art-mcp-live", description=__doc__)
     parser.add_argument(
         "--timeout", type=float, default=30.0, metavar="SECONDS",
-        help="how long to wait for ART to answer a request (default 30)",
+        help="how long to wait for ART to answer a command (default 30)",
     )  # fmt: skip
     parser.add_argument(
         "--art-dir",
-        help="ART's install folder: its ART-cli (resolves ART's default profile for "
-        "get_profile's changed_only) and the settings of a portable (MultiUser=false) "
-        "install (default: ART_DIR, PATH, newest install)",
+        help="ART's install folder: its ART executable and bundled exiftool "
+        "(default: ART_DIR, PATH, newest install)",
     )
     parser.add_argument(
         "--inline-previews",
@@ -1046,14 +1078,12 @@ def main() -> None:
     args = parser.parse_args()
     program_files = artdir.windows_install_root(os.environ)
     art_dir = artdir.find_art_dir(args.art_dir, os.environ, program_files)
-    channel = ControlChannel(artdir.user_config_dir(os.environ, art_dir=art_dir), timeout=args.timeout)
+    backend = GuiCmdBackend(art_dir=art_dir, timeout=args.timeout)
     exiftool_path = artdir.locate_exiftool(art_dir, os.environ, program_files)
-    cli_path = artdir.find_cli(art_dir) if art_dir else None
     sweep_stale()
     build_server(
-        channel,
+        backend,
         exiftool=Exiftool((str(exiftool_path),)) if exiftool_path else None,
         previews=PreviewFolder(default_root()),
         inline_previews=args.inline_previews,
-        cli=ArtCli((str(cli_path),)) if cli_path else None,
     ).run()

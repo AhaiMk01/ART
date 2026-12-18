@@ -92,7 +92,6 @@ bool cmd_mode = false;
 // still start the GUI when no instance is running
 bool cmd_start_ok = false;
 std::vector<Glib::ustring> cmd_args;
-bool liveControl = false; // --live-control
 
 namespace {
 
@@ -178,9 +177,6 @@ int processLineParams(int argc, char **argv)
                         ret = 0;
                     }
                     break;
-                }
-                if (currParam == "--live-control") {
-                    break; // read in main()
                 }
                 if (currParam.substr(0, 5) == "--gtk" ||
                     currParam == "--g-fatal-warnings") {
@@ -400,7 +396,6 @@ public:
     ~RTApplication() override
     {
         if (rtWindow) {
-            rtWindow->setLiveControl(false);
             art::gui::session::save(art::gui::session::filename() + ".last");
             art::gui::session::clear();
             art::gui::Thumbnail::flushPendingWrites();
@@ -445,7 +440,6 @@ private:
             rtWindow = create_rt_window();
             add_window(*rtWindow);
             rtWindow->setApplication(true);
-            rtWindow->initLiveControl(liveControl);
 #ifdef __APPLE__
             add_action("quit", sigc::slot<void>([this]() {
                            GThreadLock lck;
@@ -667,11 +661,6 @@ int main(int argc, char **argv)
     argv2 = "";
 
     process_help_params(argc, argv);
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--live-control") == 0) {
-            liveControl = true;
-        }
-    }
 
     Glib::init(); // called by Gtk::Main, but this may be important for thread
                   // handling, so we call it ourselves now
@@ -910,22 +899,6 @@ int main(int argc, char **argv)
 
         PrivateBusGuard busGuard;
         RTApplication app;
-        if (liveControl) {
-            // run() registers too (a no-op once registered); doing it first
-            // tells whether the command line will go to an ART already
-            // running, which keeps its own control-channel setting.
-            bool forwarded = false;
-            try {
-                forwarded = app.register_application() && app.is_remote();
-            } catch (Glib::Error &) {
-                // run() will report it
-            }
-            if (forwarded) {
-                std::cerr << "--live-control ignored: another ART is running; "
-                             "start with -N"
-                          << std::endl;
-            }
-        }
         ret = app.run(app_argc, app_argv);
         busGuard.stopOnExit(app.isPrimary());
     } else {
@@ -933,12 +906,10 @@ int main(int argc, char **argv)
             Gtk::Main m(&argc, &argv);
             gdk_threads_enter();
             const std::unique_ptr<RTWindow> rtWindow(create_rt_window());
-            rtWindow->initLiveControl(liveControl);
             if (gimpPlugin) {
                 show_gimp_plugin_info_dialog(rtWindow.get());
             }
             m.run(*rtWindow);
-            rtWindow->setLiveControl(false);
             gdk_threads_leave();
 
             if (gimpPlugin && rtWindow->epanel &&

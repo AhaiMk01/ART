@@ -2,13 +2,13 @@
 editor, through an in-process MCP client."""
 
 import json
+from pathlib import Path
 
 import pytest
-from fake_live_art import FakeArt, FakeEditor, fail
+from fake_live_art import FakeEditor, FakeGuiBackend, fail
 from mcp.client.client import Client
 
 from art_mcp import keyfile
-from art_mcp.live.channel import ControlChannel
 from art_mcp.live.server import build_server
 
 pytestmark = pytest.mark.anyio
@@ -50,10 +50,8 @@ def anyio_backend():
 
 
 @pytest.fixture
-def art(tmp_path):
-    fake = FakeArt(tmp_path / "config")
-    yield fake
-    fake.close()
+def art():
+    return FakeGuiBackend()
 
 
 @pytest.fixture
@@ -69,14 +67,14 @@ def image(tmp_path):
 
 
 def live(art, **kwargs):
-    return build_server(ControlChannel(art.config_dir), **kwargs)
+    return build_server(art, **kwargs)
 
 
 def text_of(result):
     return result.content[0].text
 
 
-async def test_edit_sends_only_the_changed_keys_as_one_labelled_entry(art, editor, image):
+async def test_edit_applies_changed_keys_as_one_labelled_entry(art, editor, image):
     async with Client(live(art)) as client:
         result = await client.call_tool("edit_profile", {
             "path": image, "adjustments": {"exposure": {"compensation": 1.0}},
@@ -87,10 +85,11 @@ async def test_edit_sends_only_the_changed_keys_as_one_labelled_entry(art, edito
     assert result.structured_content["history_position"] == 1
     assert len(editor.applied) == 1
     sent = editor.applied[0]
-    assert keyfile.loads(sent["profile"]) == {"Exposure": {"Compensation": "1"}}
-    assert sent["label"] == "Agent: Exposure"
-    assert editor.labels(image) == ["Photo loaded", "Agent: Exposure"]
+    assert keyfile.loads(sent["profile"])["Exposure"]["Compensation"] == "1"
+    assert sent["label"] == "Agent - Exposure.arp"
+    assert editor.labels(image) == ["Photo loaded", "Agent - Exposure.arp"]
     assert editor.profile(image)["Exposure"]["Compensation"] == "1"
+    assert editor.profile(image)["Exposure"]["Black"] == "0"
 
 
 async def test_implied_changes_are_sent_and_reported(art, editor, image):
@@ -105,9 +104,10 @@ async def test_implied_changes_are_sent_and_reported(art, editor, image):
         "White Balance": {"Setting": "CustomTemp"}, "Local Contrast": {"Enabled": "true"},
     }
     sent = keyfile.loads(editor.applied[0]["profile"])
-    assert sent["White Balance"] == {"Temperature": "6500", "Setting": "CustomTemp"}
+    assert sent["White Balance"]["Temperature"] == "6500"
+    assert sent["White Balance"]["Setting"] == "CustomTemp"
     assert sent["Local Contrast"] == {"Contrast": "20", "Enabled": "true"}
-    assert editor.applied[0]["label"] == "Agent: White Balance, Local Contrast"
+    assert editor.applied[0]["label"] == "Agent - White Balance, Local Contrast.arp"
 
 
 async def test_raw_edit_groups_are_named_in_the_label(art, editor, image):
@@ -122,7 +122,7 @@ async def test_raw_edit_groups_are_named_in_the_label(art, editor, image):
         })  # fmt: skip
 
     assert not result.is_error, result.content
-    assert editor.applied[0]["label"] == "Agent: Exposure, Tone Curve"
+    assert editor.applied[0]["label"] == "Agent - Exposure, Tone Curve.arp"
 
 
 @pytest.mark.parametrize(
@@ -157,7 +157,8 @@ async def test_a_crop_inside_the_image_is_accepted(art, editor, image):
         })  # fmt: skip
 
     assert not result.is_error, result.content
-    assert keyfile.loads(editor.applied[0]["profile"])["Crop"] == {"X": "100", "W": "5900", "Enabled": "true"}
+    sent_crop = keyfile.loads(editor.applied[0]["profile"])["Crop"]
+    assert sent_crop["X"] == "100" and sent_crop["W"] == "5900" and sent_crop["Enabled"] == "true"
 
 
 async def test_a_crop_of_an_image_of_unknown_size_is_applied_with_a_warning(art, editor, tmp_path):
@@ -193,21 +194,25 @@ async def test_edit_of_an_image_not_open_is_not_open(art, editor, tmp_path):
     assert result.is_error and "not_open:" in text_of(result)
 
 
-async def test_undo_and_redo_move_through_the_history(art, editor, image):
+async def test_undo_and_redo_move_through_the_history_and_clamp_at_ends(art, editor, image):
     async with Client(live(art)) as client:
         await client.call_tool("edit_profile", {
             "path": image, "adjustments": {"exposure": {"compensation": 1}},
         })  # fmt: skip
         undone = await client.call_tool("undo", {"path": image})
+        at_start = await client.call_tool("undo", {"path": image})
         after_undo = await client.call_tool("get_profile", {"path": image})
         redone = await client.call_tool("redo", {"path": image})
+        at_end = await client.call_tool("redo", {"path": image})
         after_redo = await client.call_tool("get_profile", {"path": image})
 
     assert undone.structured_content == {"history_position": 0}
+    assert at_start.structured_content == {"history_position": 0}
     assert after_undo.structured_content["adjustments"]["exposure"]["compensation"] == 0
     assert redone.structured_content == {"history_position": 1}
+    assert at_end.structured_content == {"history_position": 1}
     assert after_redo.structured_content["adjustments"]["exposure"]["compensation"] == 1
-    assert sum(json.loads(line).get("op") == "undo" for line in art.received) == 1
+    assert len(art.calls_for("undo")) == 2
 
 
 async def test_undo_of_an_image_not_open_is_not_open(art, editor, tmp_path):
@@ -217,10 +222,9 @@ async def test_undo_of_an_image_not_open_is_not_open(art, editor, tmp_path):
     assert result.is_error and "not_open:" in text_of(result)
 
 
-async def test_open_image_waits_until_art_lists_it(art, editor, tmp_path):
+async def test_open_image_opens_via_cmd_open(art, editor, tmp_path):
     path = str(tmp_path / "new.ARW")
     editor.loadable.add(path)
-    editor.open_delay = 0.5
     async with Client(live(art)) as client:
         result = await client.call_tool("open_image", {"path": path})
 
@@ -239,7 +243,6 @@ async def test_open_image_of_an_open_image_says_so(art, editor, image):
 async def test_open_image_with_a_profile_applies_it_once_art_has_loaded_the_image(art, editor, tmp_path):
     path = str(tmp_path / "new.ARW")
     editor.loadable.add(path)
-    editor.open_delay = 0.3
     preset = tmp_path / "roll.arp"
     preset.write_text("[Exposure]\nCompensation=1.5\n")
     async with Client(live(art)) as client:
@@ -248,21 +251,21 @@ async def test_open_image_with_a_profile_applies_it_once_art_has_loaded_the_imag
     assert not result.is_error, result.content
     assert result.structured_content == {"path": path, "already_open": False, "profile_applied": str(preset)}
     assert len(editor.applied) == 1
-    assert keyfile.loads(editor.applied[0]["profile"]) == {"Exposure": {"Compensation": "1.5"}}
-    assert editor.applied[0]["label"] == "Agent: roll.arp"
-    assert editor.labels(path) == ["Photo loaded", "Agent: roll.arp"]  # one History entry: undo reverts it
+    assert keyfile.loads(editor.applied[0]["profile"])["Exposure"]["Compensation"] == "1.5"
+    assert editor.applied[0]["label"] == "Agent - roll.arp"
+    assert editor.labels(path) == ["Photo loaded", "Agent - roll.arp"]
     assert editor.profile(path)["Exposure"]["Compensation"] == "1.5"
 
 
-async def test_a_full_profile_is_applied_without_its_version_group(art, editor, tmp_path):
+async def test_a_full_profile_is_applied_without_overwriting_version_group(art, editor, tmp_path):
     path = str(tmp_path / "new.ARW")
     editor.loadable.add(path)
     full = tmp_path / "full.arp"
-    full.write_text(PROFILE.replace("Compensation=0", "Compensation=-2"))  # a sidecar: [Version] and all
+    full.write_text(PROFILE.replace("Compensation=0", "Compensation=-2"))
     async with Client(live(art)) as client:
         result = await client.call_tool("open_image", {"path": path, "profile": str(full)})
 
-    assert not result.is_error, result.content  # ART refuses an edit with [Version]
+    assert not result.is_error, result.content
     sent = keyfile.loads(editor.applied[0]["profile"])
     assert "Version" not in sent
     assert sent["Exposure"]["Compensation"] == "-2" and sent["White Balance"]["Setting"] == "Camera"
@@ -284,7 +287,7 @@ async def test_a_profile_art_refuses_leaves_the_image_open_and_says_so(art, edit
     editor.loadable.add(path)
     preset = tmp_path / "roll.arp"
     preset.write_text("[Exposure]\nCompensation=1.5\n")
-    art.ops["apply_profile"] = fail("bad_request", "ART could not load these values; nothing was changed")
+    art.verbs["apply"] = fail("bad_request", "cannot load the profile")
     async with Client(live(art)) as client:
         result = await client.call_tool("open_image", {"path": path, "profile": str(preset)})
         status = await client.call_tool("status", {})
@@ -306,7 +309,7 @@ async def test_an_unusable_profile_fails_before_the_image_is_opened(art, editor,
         status = await client.call_tool("status", {})
 
     assert result.is_error and f"{code}:" in text_of(result), text_of(result)
-    assert status.structured_content["images"][0]["path"] != path  # only a.ARW is open
+    assert status.structured_content["images"][0]["path"] != path
     assert editor.applied == []
 
 
@@ -321,6 +324,7 @@ async def test_open_image_gives_up_after_its_timeout(art, editor, tmp_path):
     path = str(tmp_path / "slow.ARW")
     editor.loadable.add(path)
     editor.open_delay = 5
+    art.timeout = 0.5
     async with Client(live(art, open_timeout=0.5)) as client:
         result = await client.call_tool("open_image", {"path": path})
 
@@ -332,17 +336,13 @@ async def test_open_image_gives_up_after_its_timeout(art, editor, tmp_path):
 
 @pytest.fixture
 def newcomers(editor, tmp_path):
-    """Two images ART can open (and takes a moment to load), next to the open `a.ARW`."""
     paths = [str(tmp_path / "new1.ARW"), str(tmp_path / "new2.ARW")]
     editor.loadable.update(paths)
-    editor.open_delay = 0.3
     return paths
 
 
 def opened_in_order(art):
-    return [
-        json.loads(line)["args"]["path"] for line in art.received if json.loads(line).get("op") == "open"
-    ]
+    return [args[0] for args in art.calls_for("open")]
 
 
 async def test_several_images_open_one_after_the_other_each_waited_for_and_one_entry_each(
@@ -359,9 +359,9 @@ async def test_several_images_open_one_after_the_other_each_waited_for_and_one_e
         {"path": newcomers[0], "already_open": False},
         {"path": image, "already_open": True},
         {"path": newcomers[1], "already_open": False},
-    ]  # in request order, `profile_applied` left out when there is none
+    ]
     assert opened_in_order(art) == paths
-    assert {i["path"] for i in status.structured_content["images"]} == set(paths)  # all loaded when it returns
+    assert {i["path"] for i in status.structured_content["images"]} == set(paths)
 
 
 async def test_several_images_get_the_same_profile_each_as_one_history_entry(art, editor, image, newcomers, tmp_path):
@@ -373,11 +373,11 @@ async def test_several_images_get_the_same_profile_each_as_one_history_entry(art
 
     assert not result.is_error, result.content
     assert [i["profile_applied"] for i in result.structured_content["items"]] == [str(preset)] * 3
-    assert [a["label"] for a in editor.applied] == ["Agent: roll.arp"] * 3
+    assert [a["label"] for a in editor.applied] == ["Agent - roll.arp"] * 3
     for path in paths:
-        assert editor.labels(path)[-1] == "Agent: roll.arp"
+        assert editor.labels(path)[-1] == "Agent - roll.arp"
         assert editor.profile(path)["Exposure"]["Compensation"] == "1.5"
-    assert editor.labels(newcomers[0]) == ["Photo loaded", "Agent: roll.arp"]
+    assert editor.labels(newcomers[0]) == ["Photo loaded", "Agent - roll.arp"]
 
 
 async def test_an_image_that_will_not_open_is_its_own_error_and_the_others_still_open(art, editor, newcomers, tmp_path):
@@ -394,6 +394,7 @@ async def test_an_image_that_will_not_open_is_its_own_error_and_the_others_still
 
 async def test_an_image_art_does_not_finish_loading_in_time_is_its_own_timeout(art, editor, newcomers):
     editor.open_delay = 5
+    art.timeout = 0.4
     async with Client(live(art, open_timeout=0.4)) as client:
         result = await client.call_tool("open_image", {"paths": newcomers})
 
@@ -404,7 +405,7 @@ async def test_an_image_art_does_not_finish_loading_in_time_is_its_own_timeout(a
 async def test_a_profile_art_refuses_is_that_images_error_and_the_image_stays_open(art, editor, newcomers, tmp_path):
     preset = tmp_path / "roll.arp"
     preset.write_text("[Exposure]\nCompensation=1.5\n")
-    art.ops["apply_profile"] = fail("bad_request", "ART could not load these values; nothing was changed")
+    art.verbs["apply"] = fail("bad_request", "cannot load the profile")
     async with Client(live(art)) as client:
         result = await client.call_tool("open_image", {"paths": newcomers, "profile": str(preset)})
         status = await client.call_tool("status", {})
@@ -450,7 +451,7 @@ async def test_the_tool_describes_paths_and_its_two_result_shapes_for_open(art, 
         tools = await client.list_tools()
 
     tool = next(t for t in tools.tools if t.name == "open_image")
-    assert not tool.input_schema.get("required")  # one of path, paths: checked by the tool
+    assert not tool.input_schema.get("required")
     assert {"type": "array", "items": {"type": "string"}} in tool.input_schema["properties"]["paths"]["anyOf"]
     assert "`paths`" in tool.description and "50" in tool.description
     assert {"OpenedInEditor", "OpenedBatch", "OpenedItem"} <= tool.output_schema["$defs"].keys()
@@ -484,18 +485,14 @@ async def test_tone_curve_edit_sends_the_curve_keys(art, editor, image):
         })  # fmt: skip
 
     assert not result.is_error, result.content
-    sent = keyfile.loads(editor.applied[0]["profile"])
-    assert sent == {
-        "ToneCurve": {"Curve": "1;0;0;0.25;0.2;1;1;", "CurveMode": "Standard", "Enabled": "true"}
-    }
+    sent = keyfile.loads(editor.applied[0]["profile"])["ToneCurve"]
+    assert sent == {"Curve": "1;0;0;0.25;0.2;1;1;", "CurveMode": "Standard", "Enabled": "true"}
     assert result.structured_content["implied"]["ToneCurve"] == {"Enabled": "true"}
     assert len(result.structured_content["drawn"]["curve1"]) == 9
-    assert editor.applied[0]["label"] == "Agent: Tone Curve"
+    assert editor.applied[0]["label"] == "Agent - Tone Curve.arp"
 
 
-CC_PROFILE = PROFILE + "\n" + (
-    __import__("pathlib").Path(__file__).parent / "data" / "art_default_colorcorrection.arp"
-).read_text()
+CC_PROFILE = PROFILE + "\n" + (Path(__file__).parent / "data" / "art_default_colorcorrection.arp").read_text()
 
 
 async def test_color_correction_regions_are_sent_whole_and_read_back_typed(art, tmp_path):
@@ -521,9 +518,9 @@ async def test_color_correction_regions_are_sent_whole_and_read_back_typed(art, 
     assert "HSLGamma_2" not in result.structured_content["changed"]["ColorCorrection"]
     sent = keyfile.loads(editor.applied[0]["profile"])["ColorCorrection"]
     assert sent["Mode_2"] == "RGB" and sent["AreaMaskType_2"] == "rectangle"
-    assert sent["HSLGamma_2"] == "2.3999999999999999" and sent["AreaMaskShapeBlur_2"] == "0"  # sent whole all the same
-    assert sent["SlopeR_1"] == "1" and sent["HSLGamma_1"] == "2.3999999999999999"  # region 1 whole
-    assert editor.applied[0]["label"] == "Agent: Color Correction"
+    assert sent["HSLGamma_2"] == "2.3999999999999999" and sent["AreaMaskShapeBlur_2"] == "0"
+    assert sent["SlopeR_1"] == "1" and sent["HSLGamma_1"] == "2.3999999999999999"
+    assert editor.applied[0]["label"] == "Agent - Color Correction.arp"
     typed = json.loads(text_of(profile))["adjustments"]["color_correction"]
     assert typed["regions"][0]["b"]["slope"] == 0.9239
     assert typed["regions"][1]["mask"]["shapes"][0]["roundness"] == 100
@@ -568,11 +565,11 @@ async def test_one_edit_goes_to_every_path_each_as_its_own_labelled_history_entr
     assert result.structured_content["failed"] == 0
     assert result.structured_content["items"] == [
         {"path": p, "changed": 1, "implied": {}, "warnings": [], "error": None, "history_position": 1} for p in images
-    ]  # in request order
+    ]
     assert len(editor.applied) == 3
-    assert all(a["label"] == "Agent: Exposure" for a in editor.applied)
+    assert all(a["label"] == "Agent - Exposure.arp" for a in editor.applied)
     for p in images:
-        assert editor.labels(p) == ["Photo loaded", "Agent: Exposure"]
+        assert editor.labels(p) == ["Photo loaded", "Agent - Exposure.arp"]
         assert editor.profile(p)["Exposure"]["Compensation"] == "1"
 
 
@@ -589,7 +586,7 @@ async def test_an_image_that_is_not_open_is_its_own_error_and_the_others_still_c
     assert (missing["implied"], missing["warnings"], missing["history_position"]) == ({}, [], None)
     assert (ok1["error"], ok2["error"], ok1["changed"], ok2["changed"]) == (None, None, 1, 1)
     assert result.structured_content["failed"] == 1
-    assert [a["label"] for a in editor.applied] == ["Agent: Exposure", "Agent: Exposure"]
+    assert [a["label"] for a in editor.applied] == ["Agent - Exposure.arp", "Agent - Exposure.arp"]
 
 
 async def test_an_edit_one_image_refuses_is_its_own_error_and_sends_nothing_for_it(art, editor, images):
@@ -617,8 +614,8 @@ async def test_an_image_that_has_the_values_already_gets_no_history_entry_and_co
 
     first, second = result.structured_content["items"]
     assert (first["changed"], first["history_position"]) == (1, 1)
-    assert (second["changed"], second["history_position"]) == (0, 1)  # the row it was on, no new entry
-    assert editor.labels(images[1]) == ["Photo loaded", "Agent: Exposure"]
+    assert (second["changed"], second["history_position"]) == (0, 1)
+    assert editor.labels(images[1]) == ["Photo loaded", "Agent - Exposure.arp"]
 
 
 async def test_raw_edits_go_to_every_path_too(art, editor, images):
@@ -628,7 +625,7 @@ async def test_raw_edits_go_to_every_path_too(art, editor, images):
         })  # fmt: skip
 
     assert [i["changed"] for i in result.structured_content["items"]] == [1, 1]
-    assert editor.applied[0]["label"] == "Agent: Exposure"
+    assert editor.applied[0]["label"] == "Agent - Exposure.arp"
     assert editor.profile(images[1])["Exposure"]["Black"] == "5"
 
 
@@ -678,19 +675,21 @@ async def test_items_give_each_image_its_own_edit_each_as_its_own_labelled_histo
         ]})  # fmt: skip
 
     assert not result.is_error, result.content
-    assert set(result.structured_content) == {"items", "failed"}  # the shape of the `paths` form
+    assert set(result.structured_content) == {"items", "failed"}
     assert result.structured_content["failed"] == 0
     assert result.structured_content["items"] == [
         {"path": images[0], "changed": 1, "implied": {}, "warnings": [], "error": None, "history_position": 1},
         {"path": images[1], "changed": 2, "implied": {}, "warnings": [], "error": None, "history_position": 1},
         {"path": images[2], "changed": 1, "implied": {"White Balance": {"Setting": "CustomTemp"}}, "warnings": [],
          "error": None, "history_position": 1},
-    ]  # in request order
-    assert [a["label"] for a in editor.applied] == ["Agent: Exposure", "Agent: Exposure", "Agent: White Balance"]
+    ]
+    assert [a["label"] for a in editor.applied] == [
+        "Agent - Exposure.arp", "Agent - Exposure.arp", "Agent - White Balance.arp"
+    ]
     assert editor.profile(images[0])["Exposure"]["Compensation"] == "1"
     assert editor.profile(images[1])["Exposure"] == {"Enabled": "true", "Compensation": "2", "Black": "5"}
     assert editor.profile(images[2])["White Balance"]["Temperature"] == "6500"
-    assert editor.profile(images[0])["Exposure"].get("Black") == "0"  # the others' edits did not reach it
+    assert editor.profile(images[0])["Exposure"].get("Black") == "0"
 
 
 async def test_two_items_for_one_image_are_each_a_history_entry_in_request_order(art, editor, images):
@@ -702,7 +701,7 @@ async def test_two_items_for_one_image_are_each_a_history_entry_in_request_order
 
     items = result.structured_content["items"]
     assert [(i["changed"], i["history_position"]) for i in items] == [(1, 1), (1, 1), (1, 2), (0, 2)]
-    assert editor.labels(images[0]) == ["Photo loaded", "Agent: Exposure", "Agent: Exposure"]  # none for the no-op
+    assert editor.labels(images[0]) == ["Photo loaded", "Agent - Exposure.arp", "Agent - Exposure.arp"]
     assert editor.profile(images[0])["Exposure"]["Compensation"] == "2"
     assert len(editor.applied) == 3
 
@@ -713,7 +712,7 @@ async def test_an_item_that_fails_is_its_own_error_and_the_others_still_change(a
         result = await client.call_tool("edit_profile", {"items": [
             exposure_item(images[0], 1.0),
             exposure_item(gone, 1.0),
-            {"path": images[2], "adjustments": {"crop": {"x": 100, "y": 100, "w": 5900, "h": 3900}}},  # 3000x2000
+            {"path": images[2], "adjustments": {"crop": {"x": 100, "y": 100, "w": 5900, "h": 3900}}},
             exposure_item(images[1], 99),
             {"path": images[1], "raw_edits": [{"group": "Exposure", "key": "Nope", "value": "5"}]},
             exposure_item(images[1], 3.0),
@@ -727,7 +726,7 @@ async def test_an_item_that_fails_is_its_own_error_and_the_others_still_change(a
     assert no_key["error"].startswith("unknown_key:") and "[Exposure] Nope" in no_key["error"]
     assert (ok["error"], last["error"], ok["changed"], last["changed"]) == (None, None, 1, 1)
     assert result.structured_content["failed"] == 4
-    assert [a["label"] for a in editor.applied] == ["Agent: Exposure", "Agent: Exposure"]
+    assert [a["label"] for a in editor.applied] == ["Agent - Exposure.arp", "Agent - Exposure.arp"]
 
 
 @pytest.mark.parametrize(

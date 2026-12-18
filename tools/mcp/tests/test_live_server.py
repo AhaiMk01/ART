@@ -3,10 +3,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from fake_live_art import FakeArt, answer, fail
+from fake_live_art import FakeEditor, FakeGuiBackend, answer, fail
 from mcp.client.client import Client
 
-from art_mcp.live.channel import ControlChannel
 from art_mcp.live.server import build_server
 from art_mcp.metadata import Exiftool
 
@@ -19,67 +18,8 @@ def anyio_backend():
 
 
 @pytest.fixture
-def art(tmp_path):
-    fake = FakeArt(tmp_path / "config")
-    yield fake
-    fake.close()
-
-
-async def test_status_lists_the_images_open_in_the_editor(art):
-    art.ops["status"] = answer({
-        "version": "1.26.test",
-        "images": [
-            {"path": "C:/photos/a.ARW", "active": True, "width": 6000, "height": 4000},
-            {"path": "C:/photos/b.ARW", "active": False, "width": None, "height": None},
-        ],
-    })  # fmt: skip
-
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("status", {})
-
-    assert not result.is_error, result.content
-    assert result.structured_content == {
-        "art_version": "1.26.test",
-        "images": [
-            {"path": "C:/photos/a.ARW", "active": True, "width": 6000, "height": 4000},
-            {"path": "C:/photos/b.ARW", "active": False, "width": None, "height": None},
-        ],
-    }
-
-
-async def test_status_without_art_is_art_not_running_with_a_hint(tmp_path):
-    async with Client(build_server(ControlChannel(tmp_path))) as client:
-        result = await client.call_tool("status", {})
-
-    assert result.is_error
-    text = result.content[0].text
-    assert "art_not_running:" in text and "--live-control" in text
-
-
-async def test_status_with_a_dead_art_is_art_not_running(art):
-    channel = ControlChannel(art.config_dir, is_alive=lambda pid: False)
-    async with Client(build_server(channel)) as client:
-        result = await client.call_tool("status", {})
-
-    assert result.is_error and "art_not_running:" in result.content[0].text
-
-
-async def test_error_from_art_keeps_its_code(art):
-    art.ops["status"] = fail("internal", "boom")
-
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("status", {})
-
-    assert result.is_error and result.content[0].text.endswith("internal: boom")
-
-
-async def test_malformed_status_is_bad_reply(art):
-    art.ops["status"] = answer({"images": "nope"})
-
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("status", {})
-
-    assert result.is_error and "bad_reply:" in result.content[0].text
+def art():
+    return FakeGuiBackend()
 
 
 SAMPLE_ARP = """[Version]
@@ -96,11 +36,59 @@ Enabled=false
 """
 
 
+async def test_status_lists_the_images_open_in_the_editor(art):
+    art.verbs["get-version"] = answer({"version": "1.26.test"})
+    art.verbs["get-files"] = answer(["C:/photos/a.ARW", "C:/photos/b.ARW"])
+    art.verbs["get-info"] = answer({"full_width": 6000, "full_height": 4000})
+
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("status", {})
+
+    assert not result.is_error, result.content
+    assert result.structured_content == {
+        "art_version": "1.26.test",
+        "images": [
+            {"path": "C:/photos/a.ARW", "active": True, "width": 6000, "height": 4000},
+            {"path": "C:/photos/b.ARW", "active": False, "width": None, "height": None},
+        ],
+    }
+
+
+async def test_status_without_art_is_art_not_running_with_a_hint():
+    async with Client(build_server(FakeGuiBackend(running=False))) as client:
+        result = await client.call_tool("status", {})
+
+    assert result.is_error
+    text = result.content[0].text
+    assert "art_not_running:" in text and "start ART" in text
+
+
+async def test_error_from_art_keeps_its_code(art):
+    art.verbs["get-version"] = fail("internal", "boom")
+
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("status", {})
+
+    assert result.is_error and result.content[0].text.endswith("internal: boom")
+
+
+async def test_malformed_status_is_bad_reply(art):
+    art.verbs["get-version"] = answer({"version": "1.26.test"})
+    art.verbs["get-files"] = answer("nope")
+
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("status", {})
+
+    assert result.is_error and "bad_reply:" in result.content[0].text
+
+
 async def test_get_profile_returns_the_read_format_and_history_position(art, tmp_path):
     image = tmp_path / "a.ARW"
-    art.ops["get_profile"] = answer({"profile": SAMPLE_ARP, "history_position": 3})
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-params"] = answer({"params": SAMPLE_ARP})
+    art.verbs["get-history"] = answer({"selected": 3, "entries": []})
 
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
+    async with Client(build_server(art)) as client:
         result = await client.call_tool("get_profile", {"path": str(image)})
 
     assert not result.is_error, result.content
@@ -110,21 +98,33 @@ async def test_get_profile_returns_the_read_format_and_history_position(art, tmp
     assert profile["adjustments"]["exposure"]["compensation"] == 0.7
     assert profile["adjustments"]["tone_curve"]["enabled"] is False
     assert "ToneCurve" not in profile["raw"]
-    sent = json.loads(art.received[-1])
-    assert sent["op"] == "get_profile" and sent["args"] == {"path": str(image)}
+
+
+async def test_get_profile_changed_only_uses_get_default_params(art, tmp_path):
+    image = str(tmp_path / "a.ARW")
+    default_arp = SAMPLE_ARP.replace("Compensation=0.7", "Compensation=0")
+    editor = FakeEditor(art)
+    editor.add(image, SAMPLE_ARP, default_profile=default_arp)
+
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("get_profile", {"path": image, "changed_only": True})
+
+    assert not result.is_error, result.content
+    assert result.structured_content["adjustments"] == {"exposure": {"compensation": 0.7}}
+    assert art.calls_for("get-default-params") == [[]]
 
 
 async def test_get_profile_of_an_image_not_open_in_art_is_not_open(art, tmp_path):
-    art.ops["get_profile"] = fail("not_open", "C:/x.ARW is not open in ART")
+    art.verbs["get-files"] = answer([])
 
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
+    async with Client(build_server(art)) as client:
         result = await client.call_tool("get_profile", {"path": str(tmp_path / "x.ARW")})
 
-    assert result.is_error and "not_open" in result.content[0].text
+    assert result.is_error and "not_open:" in result.content[0].text
 
 
 async def test_describe_adjustments_is_the_shared_schema(art):
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
+    async with Client(build_server(art)) as client:
         result = await client.call_tool("describe_adjustments", {})
 
     assert not result.is_error, result.content
@@ -133,15 +133,15 @@ async def test_describe_adjustments_is_the_shared_schema(art):
 
 def live_with_exiftool(art):
     fake = Path(__file__).with_name("fake_exiftool.py")
-    return build_server(ControlChannel(art.config_dir), exiftool=Exiftool((sys.executable, str(fake))))
+    return build_server(art, exiftool=Exiftool((sys.executable, str(fake))))
 
 
 async def test_inspect_image_reads_metadata_of_an_image_open_in_art(art, tmp_path):
     image = tmp_path / "a.ARW"
     image.write_bytes(b"raw")
     image.with_name("a.ARW.exif.json").write_text(json.dumps({"Make": "SONY", "Model": "ILCE-7M3"}))
-    art.ops["status"] = answer({"version": "t", "images": [
-        {"path": str(image), "active": True, "width": None, "height": None}]})  # fmt: skip
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-info"] = answer({"file": str(image)})
 
     async with Client(live_with_exiftool(art)) as client:
         result = await client.call_tool("inspect_image", {"path": str(image)})
@@ -149,16 +149,16 @@ async def test_inspect_image_reads_metadata_of_an_image_open_in_art(art, tmp_pat
 
     assert not result.is_error, result.content
     assert (result.structured_content["make"], result.structured_content["model"]) == ("SONY", "ILCE-7M3")
-    assert other.is_error and "not_open" in other.content[0].text
+    assert other.is_error and "not_open:" in other.content[0].text
 
 
 async def test_inspect_reports_the_editors_frame_next_to_the_recorded_size(art, tmp_path):
-    """The size crop coordinates are in is what the editor's status reports, not the file's."""
+    """The size crop coordinates are in is what the editor's get-info reports, not the file's."""
     image = tmp_path / "a.ARW"
     image.write_bytes(b"raw")
     image.with_name("a.ARW.exif.json").write_text(json.dumps({"ImageWidth": 6048, "ImageHeight": 4024}))
-    art.ops["status"] = answer({"version": "t", "images": [
-        {"path": str(image), "active": True, "width": 6016, "height": 4016}]})  # fmt: skip
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-info"] = answer({"file": str(image), "full_width": 6016, "full_height": 4016})
 
     async with Client(live_with_exiftool(art)) as client:
         result = await client.call_tool("inspect_image", {"path": str(image)})
@@ -173,8 +173,8 @@ async def test_inspect_frame_is_null_until_the_editor_knows_the_size(art, tmp_pa
     image = tmp_path / "a.ARW"
     image.write_bytes(b"raw")
     image.with_name("a.ARW.exif.json").write_text(json.dumps({"ImageWidth": 6048, "ImageHeight": 4024}))
-    art.ops["status"] = answer({"version": "t", "images": [
-        {"path": str(image), "active": True, "width": None, "height": None}]})  # fmt: skip
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-info"] = answer({"file": str(image)})
 
     async with Client(live_with_exiftool(art)) as client:
         result = await client.call_tool("inspect_image", {"path": str(image)})
@@ -184,40 +184,74 @@ async def test_inspect_frame_is_null_until_the_editor_knows_the_size(art, tmp_pa
 
 
 async def test_no_selected_history_row_is_null(art, tmp_path):
-    art.ops["get_profile"] = answer({"profile": SAMPLE_ARP, "history_position": -1})
+    image = tmp_path / "a.ARW"
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-params"] = answer({"params": SAMPLE_ARP})
+    art.verbs["get-history"] = answer({"selected": -1, "entries": []})
 
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("get_profile", {"path": str(tmp_path / "a.ARW")})
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("get_profile", {"path": str(image)})
 
     assert result.structured_content["history_position"] is None
 
 
-async def test_a_get_profile_reply_without_a_profile_is_bad_reply(art, tmp_path):
-    art.ops["get_profile"] = answer({"history_position": 0})
+async def test_a_get_params_reply_without_params_is_bad_reply(art, tmp_path):
+    image = tmp_path / "a.ARW"
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-params"] = answer({})
+    art.verbs["get-history"] = answer({"selected": 0, "entries": []})
 
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
-        result = await client.call_tool("get_profile", {"path": str(tmp_path / "a.ARW")})
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("get_profile", {"path": str(image)})
 
-    assert result.is_error and "bad_reply" in result.content[0].text
+    assert result.is_error and "bad_reply:" in result.content[0].text
 
 
 async def test_relative_paths_are_made_absolute_but_links_are_not_resolved(art, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    art.ops["get_profile"] = answer({"profile": SAMPLE_ARP, "history_position": 0})
+    image = tmp_path / "a.ARW"
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-params"] = answer({"params": SAMPLE_ARP})
+    art.verbs["get-history"] = answer({"selected": 0, "entries": []})
 
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
-        await client.call_tool("get_profile", {"path": "a.ARW"})
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("get_profile", {"path": "a.ARW"})
 
-    assert json.loads(art.received[-1])["args"] == {"path": str(tmp_path / "a.ARW")}
+    assert not result.is_error, result.content
 
 
 async def test_inspect_without_exiftool_is_metadata_unavailable(art, tmp_path):
     image = tmp_path / "a.ARW"
     image.write_bytes(b"raw")
-    art.ops["status"] = answer({"version": "t", "images": [
-        {"path": str(image), "active": True, "width": None, "height": None}]})  # fmt: skip
+    art.verbs["get-files"] = answer([str(image)])
+    art.verbs["get-info"] = answer({"file": str(image)})
 
-    async with Client(build_server(ControlChannel(art.config_dir))) as client:
+    async with Client(build_server(art)) as client:
         result = await client.call_tool("inspect_image", {"path": str(image)})
 
     assert result.is_error and "metadata_unavailable" in result.content[0].text
+
+
+async def test_sample_spots_calls_official_verb_and_parses_result(art, tmp_path):
+    image = str(tmp_path / "a.ARW")
+    editor = FakeEditor(art)
+    editor.add(image, SAMPLE_ARP, width=6000, height=4000)
+    art.verbs["sample-spots"] = answer({
+        "stage": "source",
+        "unit": "linear",
+        "width": 6000,
+        "height": 4000,
+        "spots": [{
+            "x": 100, "y": 200,
+            "avg": [1000.0, 900.0, 800.0], "max": [1100.0, 950.0, 850.0], "sd": [10.0, 9.0, 8.0],
+        }],
+    })
+
+    async with Client(build_server(art)) as client:
+        result = await client.call_tool("sample_spots", {
+            "path": image, "spots": [{"x": 100, "y": 200}], "size": 32, "space": "working",
+        })
+
+    assert not result.is_error, result.content
+    assert art.calls_for("sample-spots") == [["32", "working", "100", "200"]]
+    assert result.structured_content["spots"][0]["x"] == 100

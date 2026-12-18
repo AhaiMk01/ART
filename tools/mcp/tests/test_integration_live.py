@@ -1,6 +1,6 @@
-"""End-to-end against a real ART started with --live-control and an image
-open in its editor. Skipped unless ART_MCP_LIVE_E2E=1; set
-ART_MCP_LIVE_EXPECT to an image path to also check that it is listed."""
+"""End-to-end against a real running ART with an image open in its editor.
+Skipped unless ART_MCP_LIVE_E2E=1; set ART_MCP_LIVE_EXPECT to an image path to
+also check that it is listed."""
 
 import os
 from pathlib import Path
@@ -10,8 +10,11 @@ import pytest
 from mcp.client.client import Client
 
 from art_mcp import artdir
-from art_mcp.live.channel import ControlChannel
+from art_mcp.live.backend import GuiCmdBackend
 from art_mcp.live.server import build_server
+
+PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ART"
+ART_DIR = artdir.find_art_dir(None, os.environ, PROGRAM_FILES)
 
 pytestmark = [
     pytest.mark.anyio,
@@ -25,7 +28,7 @@ def anyio_backend():
 
 
 async def test_status_of_the_running_art():
-    channel = ControlChannel(artdir.user_config_dir(os.environ))
+    channel = GuiCmdBackend(art_dir=ART_DIR)
     async with Client(build_server(channel)) as client:
         result = await client.call_tool("status", {})
 
@@ -43,7 +46,7 @@ async def test_get_profile_of_the_expected_open_image():
     expected = os.environ.get("ART_MCP_LIVE_EXPECT")
     if not expected:
         pytest.skip("ART_MCP_LIVE_EXPECT not set")
-    channel = ControlChannel(artdir.user_config_dir(os.environ))
+    channel = GuiCmdBackend(art_dir=ART_DIR)
     async with Client(build_server(channel)) as client:
         result = await client.call_tool("get_profile", {"path": expected})
         missing = await client.call_tool("get_profile", {"path": expected + ".not-open"})
@@ -59,7 +62,7 @@ async def test_queue_exports_the_expected_open_image(tmp_path):
     expected = os.environ.get("ART_MCP_LIVE_EXPECT")
     if not expected:
         pytest.skip("ART_MCP_LIVE_EXPECT not set")
-    channel = ControlChannel(artdir.user_config_dir(os.environ))
+    channel = GuiCmdBackend(art_dir=ART_DIR)
     output = tmp_path / f"{Path(expected).stem}.jpg"
     async with Client(build_server(channel)) as client:
         queued = await client.call_tool(
@@ -88,8 +91,8 @@ async def test_a_failed_queue_entry_does_not_stop_the_others(tmp_path):
     blocker = tmp_path / "blocker"
     blocker.write_text("a file, so nothing can be created under it")
     good = tmp_path / f"{Path(expected).stem}.jpg"
-    channel = ControlChannel(artdir.user_config_dir(os.environ))
-    channel.request("queue_add", {"path": expected, "output": str(blocker / "x" / "y.jpg"), "format": "jpg"})
+    channel = GuiCmdBackend(art_dir=ART_DIR)
+    channel.run("export", str(blocker / "x" / "y.jpg"), "--format", "jpg")
     async with Client(build_server(channel)) as client:
         await client.call_tool("queue_export", {"path": expected, "folder": str(tmp_path), "format": "jpeg"})
         await client.call_tool("queue_start", {})

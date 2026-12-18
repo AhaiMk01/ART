@@ -1,23 +1,21 @@
 """render_preview(marks=...) on the Live server: the editor's preview always shows the whole frame, whose size
-comes from the editor's status."""
+comes from the editor's get-info."""
 
 import base64
 import io
-import json
 from pathlib import Path
 
 import pytest
-from fake_live_art import FakeArt, FakeEditor, fail, write_preview
+from fake_live_art import FakeEditor, FakeGuiBackend, answer, write_preview
 from mcp.client.client import Client
 from PIL import Image
 from test_marks import square
 from test_render_marks import assert_boxed
 
-from art_mcp.live.channel import ControlChannel
+from art_mcp.frame import Rect
 from art_mcp.live.server import build_server
 from art_mcp.marks import Mark
 from art_mcp.preview import PreviewFolder
-from art_mcp.render.artcli import Rect
 
 pytestmark = pytest.mark.anyio
 
@@ -31,10 +29,8 @@ def anyio_backend():
 
 
 @pytest.fixture
-def art(tmp_path):
-    fake = FakeArt(tmp_path / "config")
-    yield fake
-    fake.close()
+def art():
+    return FakeGuiBackend()
 
 
 @pytest.fixture
@@ -45,10 +41,6 @@ def previews(tmp_path):
 @pytest.fixture
 def image(tmp_path):
     return tmp_path / "a.ARW"
-
-
-def requests(art, op):
-    return [json.loads(line) for line in art.received[1:] if json.loads(line).get("op") == op]
 
 
 def jpeg(size):
@@ -63,7 +55,7 @@ def open_in_editor(art, image, width=6000, height=4000):
 
 
 def serve(art, previews, **options):
-    return build_server(ControlChannel(art.config_dir), previews=previews, **options)
+    return build_server(art, previews=previews, **options)
 
 
 def picture(result):
@@ -73,7 +65,7 @@ def picture(result):
 
 async def test_a_mark_is_drawn_where_its_frame_pixels_are_in_the_editors_preview(art, previews, image):
     open_in_editor(art, image)
-    art.ops["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
+    art.verbs["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool(
@@ -88,7 +80,7 @@ async def test_a_mark_is_drawn_where_its_frame_pixels_are_in_the_editors_preview
 
 async def test_a_preview_smaller_than_asked_for_scales_the_marks_with_it(art, previews, image):
     open_in_editor(art, image)
-    art.ops["preview"] = write_preview(jpeg((300, 200)), width=300, height=200)
+    art.verbs["preview"] = write_preview(jpeg((300, 200)), width=300, height=200)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool(
@@ -102,7 +94,7 @@ async def test_a_preview_smaller_than_asked_for_scales_the_marks_with_it(art, pr
 
 async def test_the_frame_is_the_editors_not_a_guess_from_the_preview(art, previews, image):
     open_in_editor(art, image, width=6016, height=4016)
-    art.ops["preview"] = write_preview(jpeg((1024, 684)), width=1024, height=684)
+    art.verbs["preview"] = write_preview(jpeg((1024, 684)), width=1024, height=684)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool("render_preview", {"path": str(image), "marks": [{"x": 3008, "y": 2008}]})
@@ -114,7 +106,7 @@ async def test_the_frame_is_the_editors_not_a_guess_from_the_preview(art, previe
 
 async def test_a_preview_of_another_shape_than_the_frame_is_warned_about(art, previews, image):
     open_in_editor(art, image)
-    art.ops["preview"] = write_preview(jpeg((600, 300)), width=600, height=300)
+    art.verbs["preview"] = write_preview(jpeg((600, 300)), width=600, height=300)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool("render_preview", {"path": str(image), "marks": [{"x": 3000, "y": 2000}]})
@@ -133,24 +125,24 @@ async def test_a_preview_of_another_shape_than_the_frame_is_warned_about(art, pr
 )
 async def test_marks_that_are_wrong_in_themselves_are_refused_before_ART_is_asked(art, previews, image, marks, word):
     open_in_editor(art, image)
-    art.ops["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
+    art.verbs["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool("render_preview", {"path": str(image), "marks": marks})
 
     assert result.is_error and "out_of_range:" in result.content[0].text and word in result.content[0].text
-    assert not requests(art, "preview")
+    assert not art.calls_for("preview")
 
 
 async def test_a_mark_outside_the_frame_is_out_of_range_and_leaves_no_file(art, previews, image):
     open_in_editor(art, image)
-    art.ops["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
+    art.verbs["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool(
             "render_preview", {"path": str(image), "marks": [{"x": 10, "y": 10}, {"x": 6000, "y": 10}]}
         )
-        left = list(previews.root.iterdir())
+        left = list(previews.root.iterdir()) if previews.root.exists() else []
 
     assert result.is_error and "out_of_range:" in result.content[0].text
     assert "mark 2" in result.content[0].text and "6000 x 4000" in result.content[0].text
@@ -159,18 +151,18 @@ async def test_a_mark_outside_the_frame_is_out_of_range_and_leaves_no_file(art, 
 
 async def test_without_a_frame_size_from_the_editor_the_marks_cannot_be_placed(art, previews, image):
     open_in_editor(art, image, width=None, height=None)
-    art.ops["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
+    art.verbs["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool("render_preview", {"path": str(image), "marks": [{"x": 10, "y": 10}]})
-        left = list(previews.root.iterdir())
+        left = list(previews.root.iterdir()) if previews.root.exists() else []
 
     assert result.is_error and "bad_reply:" in result.content[0].text and "size" in result.content[0].text
     assert left == []
 
 
 async def test_an_image_ART_does_not_have_open_is_not_open(art, previews, image):
-    art.ops["preview"] = fail("not_open", "a.ARW is not open in ART")
+    art.verbs["get-files"] = answer([])
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool("render_preview", {"path": str(image), "marks": [{"x": 10, "y": 10}]})
@@ -181,7 +173,7 @@ async def test_an_image_ART_does_not_have_open_is_not_open(art, previews, image)
 
 async def test_a_preview_that_is_not_an_image_is_bad_reply_and_leaves_nothing(art, previews, image):
     open_in_editor(art, image)
-    art.ops["preview"] = write_preview(b"\xff\xd8not a jpeg\xff\xd9", width=600, height=400)
+    art.verbs["preview"] = write_preview(b"\xff\xd8not a jpeg\xff\xd9", width=600, height=400)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool("render_preview", {"path": str(image), "marks": [{"x": 10, "y": 10}]})
@@ -193,7 +185,7 @@ async def test_a_preview_that_is_not_an_image_is_bad_reply_and_leaves_nothing(ar
 
 async def test_marks_go_into_the_file_at_output_and_the_inline_image(art, previews, image, tmp_path):
     open_in_editor(art, image)
-    art.ops["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
+    art.verbs["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
     out = tmp_path / "work" / "look.jpg"
     out.parent.mkdir()
 
@@ -215,7 +207,7 @@ async def test_marks_go_into_the_file_at_output_and_the_inline_image(art, previe
 
 async def test_extra_fields_of_a_mark_are_ignored(art, previews, image):
     open_in_editor(art, image)
-    art.ops["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
+    art.verbs["preview"] = write_preview(jpeg((600, 400)), width=600, height=400)
     candidate = {"x": 3000, "y": 2000, "level": 120, "saturation": 0.01, "flatness": 0.02, "why": "flat, neutral"}
 
     async with Client(serve(art, previews)) as client:
@@ -227,7 +219,8 @@ async def test_extra_fields_of_a_mark_are_ignored(art, previews, image):
 
 
 async def test_a_preview_without_marks_is_not_decoded_or_changed(art, previews, image):
-    art.ops["preview"] = write_preview(b"\xff\xd8not decoded\xff\xd9", width=600, height=400)
+    open_in_editor(art, image, width=None, height=None)
+    art.verbs["preview"] = write_preview(b"\xff\xd8not decoded\xff\xd9", width=600, height=400)
 
     async with Client(serve(art, previews)) as client:
         result = await client.call_tool("render_preview", {"path": str(image)})

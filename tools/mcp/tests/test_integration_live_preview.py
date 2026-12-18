@@ -1,19 +1,22 @@
-"""End-to-end render_preview against a real ART started with --live-control.
-Skipped unless ART_MCP_LIVE_E2E=1 and ART_MCP_LIVE_EXPECT names an image open
-in its editor."""
+"""End-to-end render_preview against a real running ART. Skipped unless
+ART_MCP_LIVE_E2E=1 and ART_MCP_LIVE_EXPECT names an image open in its editor."""
 
 import base64
 import io
 import os
+from pathlib import Path
 
 import pytest
 from mcp.client.client import Client
 from PIL import Image, ImageStat
 
 from art_mcp import artdir
-from art_mcp.live.channel import ControlChannel
+from art_mcp.live.backend import GuiCmdBackend
 from art_mcp.live.server import build_server
 from art_mcp.preview import PreviewFolder
+
+PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ART"
+ART_DIR = artdir.find_art_dir(None, os.environ, PROGRAM_FILES)
 
 pytestmark = [
     pytest.mark.anyio,
@@ -30,7 +33,7 @@ async def test_preview_of_the_expected_open_image(tmp_path):
     expected = os.environ.get("ART_MCP_LIVE_EXPECT")
     if not expected:
         pytest.skip("ART_MCP_LIVE_EXPECT not set")
-    channel = ControlChannel(artdir.user_config_dir(os.environ))
+    channel = GuiCmdBackend(art_dir=ART_DIR)
     server = build_server(channel, previews=PreviewFolder(tmp_path / "previews"))
     async with Client(server) as client:
         result = await client.call_tool("render_preview", {"path": expected, "max_size": 300, "inline": True})

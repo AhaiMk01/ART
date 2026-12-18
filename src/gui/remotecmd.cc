@@ -22,6 +22,8 @@
 #include "../engine/imgiomanager.h"
 #include "../engine/remote/command_dispatch.h"
 #include "../utils/pathutils.h"
+#include "batchqueue.h"
+#include "batchqueuepanel.h"
 #include "cachemanager.h"
 #include "editorpanel.h"
 #include "filebrowser.h"
@@ -195,6 +197,25 @@ public:
         out.tint = ct.getGreen();
         ct.getMultipliers(out.red, out.green, out.blue);
         return true;
+    }
+    bool sampleSpots(const art::engine::SpotRequest &req,
+                     art::engine::SpotResult &res,
+                     Glib::ustring &err) override
+    {
+        switch (ep_->sampleSpots(req, res)) {
+        case art::engine::SpotStatus::OK:
+            return true;
+        case art::engine::SpotStatus::OUT_OF_FRAME:
+            err = Glib::ustring::compose(
+                "a spot is outside the %1x%2 frame", res.width, res.height);
+            return false;
+        case art::engine::SpotStatus::FAILED:
+            err = res.error.empty() ? "spot sampling failed" : res.error;
+            return false;
+        default:
+            err = "the editor has no processed image yet";
+            return false;
+        }
     }
 
     std::vector<remote::HistoryEntryInfo> getHistoryEntries() override
@@ -459,9 +480,14 @@ void cmd_open(Ctx &c, Args &a)
     }
     auto reply = c.reply;
     auto win = c.win;
-    // dirBrowser->open() takes the file name relative to the directory
-    win->fpanel->dirBrowser->open(Glib::path_get_dirname(f),
-                                  Glib::path_get_basename(f));
+    auto open_panels = win->getEditorPanels();
+    const bool already_active =
+        !open_panels.empty() && open_panels[0]->getFileName() == f;
+    if (!already_active && !win->selectEditorPanel(f)) {
+        // dirBrowser->open() takes the file name relative to the directory
+        win->fpanel->dirBrowser->open(Glib::path_get_dirname(f),
+                                      Glib::path_get_basename(f));
+    }
     poll_until(
         [reply, win, f]() {
             auto v = win->getEditorPanels();
@@ -473,6 +499,121 @@ void cmd_open(Ctx &c, Args &a)
             return false;
         },
         [reply]() { reply->fail("timeout while opening the file"); }, 60);
+}
+
+void cmd_save(Ctx &c, Args &a)
+{
+    if (!a.empty()) {
+        throw std::runtime_error("usage: save");
+    }
+    auto win = c.win;
+    auto reply = c.reply;
+    if (win->getEditorPanels().empty()) {
+        throw std::runtime_error("no image is open in the editor");
+    }
+    const auto attempt = [reply, win]() -> bool {
+        auto v = win->getEditorPanels();
+        if (v.empty() || !v[0]->isReadyForRemote()) {
+            return false;
+        }
+        EditorPanel *ep = v[0];
+        const auto image = ep->getFileName();
+        if (!Glib::file_test(image, Glib::FILE_TEST_IS_REGULAR)) {
+            reply->fail(image + " no longer exists; nothing was saved");
+            return true;
+        }
+        ep->saveProfile();
+        remote::json::Value r = remote::json::Value::object();
+        if (options.saveParamsFile) {
+            const auto sidecar = options.getParamFile(image);
+            if (!Glib::file_test(sidecar, Glib::FILE_TEST_IS_REGULAR)) {
+                reply->fail("ART did not write " + sidecar);
+                return true;
+            }
+            r.set("file", sidecar);
+        } else {
+            r.set("file", remote::json::Value());
+        }
+        reply->ok(r);
+        return true;
+    };
+    if (!attempt()) {
+        poll_until(attempt,
+                   [reply]() { reply->fail("timeout waiting for the editor"); },
+                   60);
+    }
+}
+
+void cmd_get_default_params(Ctx &c, Args &a)
+{
+    if (!a.empty()) {
+        throw std::runtime_error("usage: get-default-params");
+    }
+    auto reply = c.reply;
+    GuiHost host(c.win);
+    if (!host.current()) {
+        throw std::runtime_error("no image is open in the editor");
+    }
+    host.whenReady(reply, [reply](remote::CommandTarget &t) {
+        auto prof = t.getDefaultProfile();
+        if (!prof) {
+            throw std::runtime_error("cannot load the default profile");
+        }
+        art::engine::procparams::ProcParams pp;
+        prof->applyTo(pp);
+        art::engine::procparams::KeyFile kf;
+        if (pp.save(nullptr, kf, nullptr, "") != 0) {
+            throw std::runtime_error("cannot format the default profile");
+        }
+        reply->ok(remote::json::Value::object().set("params", kf.to_data()));
+    });
+}
+
+void cmd_queue_start(Ctx &c, Args &a)
+{
+    if (!a.empty()) {
+        throw std::runtime_error("usage: queue-start");
+    }
+    auto *panel = c.win->getBatchQueuePanel();
+    bool running = false;
+    panel->getBatchQueue()->entryStatuses(running);
+    const bool already = running;
+    if (!running) {
+        if (!panel->startQueue()) {
+            throw std::runtime_error("empty_queue: the export queue has no entries");
+        }
+        panel->getBatchQueue()->entryStatuses(running);
+    }
+    c.reply->ok(remote::json::Value::object()
+                    .set("running", running)
+                    .set("already_running", already));
+}
+
+void cmd_queue_status(Ctx &c, Args &a)
+{
+    if (!a.empty()) {
+        throw std::runtime_error("usage: queue-status");
+    }
+    auto *panel = c.win->getBatchQueuePanel();
+    bool running = false;
+    remote::json::Value list = remote::json::Value::array();
+    for (const auto &e : panel->getBatchQueue()->entryStatuses(running)) {
+        const char *st = e.state == BatchQueue::EntryStatus::PROCESSING ? "processing"
+                         : e.state == BatchQueue::EntryStatus::FAILED   ? "failed"
+                                                                        : "queued";
+        list.push(remote::json::Value::object()
+                      .set("path", e.path)
+                      .set("output", e.output.empty() ? remote::json::Value()
+                                                      : remote::json::Value(e.output))
+                      .set("state", st)
+                      .set("progress", e.progress)
+                      .set("error", e.error.empty() ? remote::json::Value()
+                                                    : remote::json::Value(e.error)));
+    }
+    c.reply->ok(remote::json::Value::object()
+                    .set("running", running)
+                    .set("auto_start", panel->autoStart())
+                    .set("entries", list));
 }
 
 // GUI-only verbs get the window; the shared ones are registered below
@@ -494,6 +635,10 @@ const remote::Dispatcher &dispatcher()
         d.add("label", gui_verb([](Ctx &c, Args &a) { rate(c, a, false); }));
         d.add("session", gui_verb(cmd_session));
         d.add("open", gui_verb(cmd_open));
+        d.add("save", gui_verb(cmd_save));
+        d.add("get-default-params", gui_verb(cmd_get_default_params));
+        d.add("queue-start", gui_verb(cmd_queue_start));
+        d.add("queue-status", gui_verb(cmd_queue_status));
         d.add("get-files", gui_verb(cmd_get_files));
         remote::registerActiveImageVerbs(d);
         return d;

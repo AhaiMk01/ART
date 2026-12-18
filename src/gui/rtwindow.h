@@ -33,7 +33,6 @@ namespace art { namespace gui {
 
 
 class EditWindow;
-class LiveControl;
 
 class MessageWindow: public Gtk::Window {
 public:
@@ -71,8 +70,6 @@ public:
     bool selectEditorPanel(const std::string &name);
     // write the current params of the editor of `name` (if any) to disk
     void saveEditorProfile(const Glib::ustring &name);
-    // The editor the user is looking at, or nullptr if none has an image.
-    EditorPanel *getActiveEditorPanel();
     // open editor panels, the visible one (if any) first
     std::vector<EditorPanel *> getEditorPanels();
 
@@ -137,16 +134,6 @@ public:
 
     void quit();
 
-    // The control channel (see livecontrol.h). It runs when the Preferences
-    // option is on or ART was started with --live-control ("flag").
-    // initLiveControl is called once at startup; setLiveControl by the
-    // Preferences dialog when the option changes (off stops the channel even
-    // if the flag started it).
-    void initLiveControl(bool flag);
-    void setLiveControl(bool on);
-    unsigned liveControlPort() const; // 0 if not running
-    bool liveControlFailed() const { return live_control_failed_; }
-
 private:
     // void show_info_msg(const Glib::ustring &msg, bool is_error, double
     // duration, size_t padding); bool hide_info_msg(); Gtk::Overlay
@@ -190,8 +177,6 @@ private:
 
     IdleRegister idle_register;
     bool is_application_;
-    std::unique_ptr<LiveControl> live_control_;
-    bool live_control_failed_;
 };
 
 
