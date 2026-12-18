@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pydantic import ValidationError
 
 from art_mcp import keyfile
+from art_mcp import ops as shared_ops
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.preview_ops import MAX_PREVIEW_SIZE, PREVIEW_SIZE, Region
 from art_mcp.render.session import RenderSession
@@ -16,23 +17,16 @@ from art_mcp.sampling import (
     UNSUPPORTED_SPOTS,
     UNSUPPORTED_STAGE,
     ImageStats,
-    RegionTooSmall,
     Spot,
     SpotSamples,
     StageStats,
-    StageUnsupported,
     StatsBatch,
     StatsItem,
     check_spots,
     check_stage_stats,
     check_stats_call,
-    covering,
-    merge_planned,
-    parse_spots_reply,
-    plan_runs,
     stats_detail,
 )
-from art_mcp.sampling import image_stats as compute_stats
 
 STAGE_MAX_SIZE = 16384
 """The largest `max_size` for a pipeline stage (box-downscaled; 0 would be full size)."""
@@ -73,25 +67,15 @@ def sample_in_runs(
     combine them in request order. A failing run fails the whole call with its
     error, naming the spots it covered (the first such run in plan order). Call
     with the image's lock held."""
-    plan = plan_runs(sizes)
-
-    def sample(run: tuple[int, list[int]]) -> SpotSamples:
-        run_size, indices = run
-        return sample_working_profile(session, wp, [points[i] for i in indices], run_size, space, stage)
-
-    if len(plan) == 1:
-        return merge_planned(plan, [sample(plan[0])], len(points), size)
-    with ThreadPoolExecutor(max_workers=session.max_workers) as pool:
-        futures = [pool.submit(sample, run) for run in plan]
-        parts = []
-        for (_, indices), future in zip(plan, futures, strict=True):
-            try:
-                parts.append(future.result())
-            except RenderError as e:
-                for pending in futures:
-                    pending.cancel()
-                raise render_error(e.code, f"{e.message} ({covering(indices, len(points))})") from e
-    return merge_planned(plan, parts, len(points), size)
+    return shared_ops.run_spot_plan(
+        points,
+        list(sizes),
+        size,
+        lambda batch, run_size: sample_working_profile(session, wp, batch, run_size, space, stage),
+        lambda e, label: render_error(e.code, f"{e.message} ({label})") if isinstance(e, RenderError) else e,
+        error_types=(RenderError,),
+        max_workers=session.max_workers,
+    )
 
 
 def sample_working_profile(
@@ -105,7 +89,7 @@ def sample_working_profile(
     """Sample ``points`` (at most ``MAX_SPOTS``) of an open image's working
     profile in one ``sample-spots`` call (call with the image's lock held; the
     request is already checked)."""
-    args: list[str] = [str(size), space, *(str(v) for pt in points for v in pt), "--stage", stage]
+    args = shared_ops.sample_spots_args(points, size, space, stage, always_stage=True)
     with session.backend.session(wp.image) as eng:
         session.apply_profile_text(eng, wp.image, keyfile.dumps(wp.changes.profile))
         try:
@@ -114,12 +98,7 @@ def sample_working_profile(
             if e.code == "unsupported":
                 raise render_error("unsupported", UNSUPPORTED_SPOTS if stage == "source" else UNSUPPORTED_STAGE) from e
             raise
-    try:
-        return parse_spots_reply(reply, size, space, stage)
-    except StageUnsupported as e:
-        raise render_error("unsupported", UNSUPPORTED_STAGE) from e
-    except ValueError as e:
-        raise render_error("render_failed", str(e)) from e
+    return shared_ops.parse_spots_response(reply, size, space, stage, render_error, bad_code="render_failed")
 
 
 def image_stats(
@@ -217,12 +196,9 @@ def render_stats(
                 )
             if not output.is_file():
                 raise render_error("render_failed", f"ART wrote no output to {output}")
-            try:
-                return compute_stats(output, histogram, region, bins, detail, lum_min, lum_max)
-            except RegionTooSmall as e:
-                raise render_error("out_of_range", str(e)) from e
-            except ValueError as e:
-                raise render_error("render_failed", str(e)) from e
+            return shared_ops.compute_preview_stats(
+                output, histogram, region, bins, detail, lum_min, lum_max, render_error
+            )
         finally:
             output.unlink(missing_ok=True)
 

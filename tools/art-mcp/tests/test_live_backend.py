@@ -56,7 +56,11 @@ def make_backend(script, **kw) -> GuiCmdBackend:
 
 
 def test_subprocess_runs_cmd_and_returns_result(fake_art_script):
-    assert make_backend(fake_art_script).run("get-version") == {"version": "1.26.test"}
+    backend = make_backend(fake_art_script)
+    assert backend.run("get-version") == {"version": "1.26.test"}
+    with backend.session() as eng:
+        assert eng.run("get-version") == {"version": "1.26.test"}
+    backend.close()
 
 
 def test_subprocess_preserves_unicode_arguments(fake_art_script):

@@ -6,18 +6,11 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from art_mcp import ops as shared_ops
 from art_mcp.backend import BackendError, BackendTimeout, BackendUnsupported
 from art_mcp.concurrency import image_key
 from art_mcp.frame import Rect
-from art_mcp.metadata import (
-    ImageMetadata,
-    ImagesMetadata,
-    InvalidTag,
-    Metadata,
-    check_paths,
-    check_tags,
-    parse_art_metadata,
-)
+from art_mcp.metadata import ImagesMetadata, Metadata
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.session import RenderSession
 
@@ -44,10 +37,7 @@ def summarize(m: Metadata) -> MetadataSummary:
 
 def read_backend_metadata(session: RenderSession, image: Path, tags: Sequence[str] = ()) -> Metadata:
     """Read metadata via ServerCore ``get-metadata --no-edits`` (+ ``get-info``)."""
-    try:
-        check_tags(tags)
-    except InvalidTag as e:
-        raise render_error("invalid_tag", str(e)) from e
+    tag_list = shared_ops.validate_metadata_tags(tags, render_error)
     try:
         with session.backend.session(image) as eng:
             eng.run("open", str(image))
@@ -62,7 +52,7 @@ def read_backend_metadata(session: RenderSession, image: Path, tags: Sequence[st
         raise render_error("timeout", str(e)) from e
     except BackendError as e:
         raise render_error("metadata_failed", str(e)) from e
-    return parse_art_metadata(meta, info, tags)
+    return shared_ops.build_metadata(meta, info, tag_list, render_error)
 
 
 def inspect_image(session: RenderSession, path: str, tags: list[str] | None = None) -> Metadata:
@@ -91,41 +81,22 @@ def inspect_images(
     one image is that image's ``error`` and the others still come back. Frame
     size is measured with ``frame`` via ``get-info`` (cached), else left null.
     ``on_progress(done, total)`` is called as each frame is measured."""
-    check_paths(paths, render_error)
-    tag_list = tags or []
-    try:
-        check_tags(tag_list)
-    except InvalidTag as e:
-        raise render_error("invalid_tag", str(e)) from e
-
-    targets: list[Path | str] = []
-    for path in paths:
+    def resolve(path: str) -> tuple[str, Path] | str:
         try:
             with session.image(path) as wp:
-                targets.append(wp.image)
+                return image_key(wp.image), wp.image
         except RenderError as e:
-            targets.append(str(e))
+            return str(e)
 
-    cached: dict[str, Metadata | str] = {}
-    items: list[ImageMetadata] = []
-    for path, target in zip(paths, targets, strict=True):
-        if isinstance(target, str):
-            items.append(ImageMetadata(path=path, metadata=None, error=target))
-            continue
-        key = image_key(target)
-        if key not in cached:
-            try:
-                cached[key] = read_backend_metadata(session, target, tag_list)
-            except RenderError as e:
-                if e.code in ("metadata_unavailable", "invalid_tag", "timeout"):
-                    raise
-                cached[key] = str(e)
-        found = cached[key]
-        if isinstance(found, Metadata):
-            items.append(ImageMetadata(path=path, metadata=found.model_copy(deep=True), error=None))
-        else:
-            items.append(ImageMetadata(path=path, metadata=None, error=found))
-    result = ImagesMetadata(items=items, failed=sum(i.error is not None for i in items))
+    result = shared_ops.collect_images_metadata(
+        paths,
+        tags,
+        resolve_target=resolve,
+        read_one=lambda target, tag_list: read_backend_metadata(session, target, tag_list),
+        is_fatal=lambda e: isinstance(e, RenderError) and e.code in ("metadata_unavailable", "invalid_tag", "timeout"),
+        error=render_error,
+        error_types=(RenderError,),
+    )
 
     if frame:
         measured = [(p, i.metadata) for p, i in zip(paths, result.items, strict=True) if i.metadata]

@@ -65,10 +65,8 @@ GUARD_TIMEOUT = 5.0
 def _query_gui_open_files() -> list[str]:
     """Ask a running ART GUI which files it has open via official ``ART --cmd get-files``.
     Returns ``[]`` when no GUI is running or the live backend is unavailable."""
-    try:
-        from art_mcp.live.backend import GuiCmdBackend  # type: ignore[import-not-found]
-    except ImportError:
-        return []
+    from art_mcp.backend import GuiCmdBackend
+
     try:
         files = GuiCmdBackend(timeout=GUARD_TIMEOUT).run("get-files")
     except Exception:

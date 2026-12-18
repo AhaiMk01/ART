@@ -13,24 +13,19 @@ from typing import TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, RootModel
 
+from art_mcp import ops as shared_ops
 from art_mcp.concurrency import image_key
-from art_mcp.filmnegative import Estimate, SamplingUnsupported, estimate_for
+from art_mcp.filmnegative import Estimate
 from art_mcp.metadata import parse_art_metadata
-from art_mcp.profile import Conflict as EditConflict
 from art_mcp.profile import (
     EditBatch,
     EditResult,
     ImageEdit,
     ProfileView,
-    UnknownKey,
     check_batch_paths,
-    check_groups,
     edit_item,
     edit_requests,
-    edit_result,
-    edit_warnings,
     failed_edit,
-    read_format,
     version_warnings,
 )
 from art_mcp.render.errors import RenderError, render_error
@@ -38,15 +33,13 @@ from art_mcp.render.metadata_ops import MetadataSummary, summarize
 from art_mcp.render.sampling_ops import sample_working_profile
 from art_mcp.render.session import OpenSource, ProfileSource, RenderSession
 from art_mcp.render.store import WorkingProfile
-from art_mcp.sampling import OmitNone, SpotSamples
+from art_mcp.sampling import OmitNone
 from art_mcp.schema import (
-    AdjustmentError,
     Adjustments,
     AdjustmentsArg,
     AdjustmentsDescription,
     EditItem,
     RawEdit,
-    parse_adjustments,
 )
 from art_mcp.schema import describe_adjustments as schema_description
 
@@ -223,14 +216,13 @@ def get_profile(
     session: RenderSession, path: str, groups: list[str] | None = None, changed_only: bool = False
 ) -> ProfileView:
     with session.image(path) as wp:
-        profile = wp.changes.profile
-        try:
-            if groups is not None:
-                check_groups(profile, groups)  # before art-cli is asked for the default
-            default = session.default_profile(wp) if changed_only else None
-            return read_format(profile, groups=groups, default=default)
-        except UnknownKey as e:
-            raise render_error("unknown_key", str(e)) from e
+        return shared_ops.build_profile_view(
+            wp.changes.profile,
+            groups,
+            changed_only,
+            lambda: session.default_profile(wp),
+            render_error,
+        )
 
 
 def film_estimate(
@@ -243,15 +235,13 @@ def film_estimate(
         whole = session.whole_frame(wp)
         return whole.w, whole.h
 
-    def fetch(spots: list[tuple[int, int]], size: int, space: str) -> SpotSamples:
-        try:
-            return sample_working_profile(session, wp, spots, size, space)
-        except RenderError as e:
-            if e.code == "unsupported":
-                raise SamplingUnsupported(e.message) from e
-            raise
-
-    return estimate_for(adjustments, wp.changes.profile, frame, fetch)
+    return shared_ops.estimate_film_negative(
+        adjustments,
+        wp.changes.profile,
+        frame,
+        lambda spots, size, space: sample_working_profile(session, wp, spots, size, space),
+        lambda e: e.message if isinstance(e, RenderError) and e.code == "unsupported" else None,
+    )
 
 
 def edit_profile(
@@ -341,20 +331,22 @@ def edit_one(
     full: bool,
 ) -> EditResult:
     with session.image(path) as wp:
-        try:
-            parsed = parse_adjustments(adjustments) if adjustments else None
-            if parsed is not None and parsed.crop is not None:
-                session.check_crop(wp, parsed.crop)
-            outcome = wp.changes.edit(parsed, raw_edits or [], film_estimate(session, wp, parsed))
-        except AdjustmentError as e:
-            raise render_error(e.code, str(e)) from e
-        except UnknownKey as e:
-            raise render_error("unknown_key", str(e)) from e
-        except EditConflict as e:
-            raise render_error("conflict", str(e)) from e
+        def frame() -> tuple[int, int]:
+            whole = session.whole_frame(wp)
+            return whole.w, whole.h
+
+        _, result = shared_ops.apply_profile_edit(
+            wp.changes,
+            adjustments,
+            raw_edits,
+            get_frame_size=frame,
+            get_film_estimate=lambda parsed, _profile: film_estimate(session, wp, parsed),
+            error=render_error,
+            allow_unknown_frame=False,
+            full=full,
+        )
         session.commit(wp)
-        warnings = edit_warnings(parsed, wp.changes.profile) + outcome.warnings
-        return edit_result(outcome, wp.changes.profile, parsed, raw_edits or [], warnings, full=full)
+        return result
 
 
 def describe_adjustments(session: RenderSession) -> AdjustmentsDescription:

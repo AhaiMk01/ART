@@ -10,6 +10,7 @@ from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, ContentBlock, ImageContent, TextContent
+from pydantic import BaseModel
 
 from art_mcp.render.errors import RenderError, render_error
 
@@ -46,3 +47,15 @@ def result_with_images(data: dict[str, Any], images: list[str], inline: bool) ->
 def result_with_image(data: dict[str, Any], image: str | None, inline: bool) -> CallToolResult:
     """``result_with_images`` for one image (None: there is none)."""
     return result_with_images(data, [image] if image else [], inline)
+
+
+def preview_tool_result(preview: BaseModel, jpeg: bytes | Path, inline: bool) -> CallToolResult:
+    """Build a preview tool ``CallToolResult`` with compact JSON text,
+    structured content (excluding defaults), and an optional inline JPEG."""
+    content: list[ContentBlock] = [TextContent(text=preview.model_dump_json(exclude_defaults=True))]
+    if inline:
+        raw = jpeg.read_bytes() if isinstance(jpeg, Path) else jpeg
+        content.append(ImageContent(data=base64.b64encode(raw).decode("ascii"), mime_type="image/jpeg"))
+    return CallToolResult(
+        content=content, structured_content=preview.model_dump(mode="json", exclude_defaults=True)
+    )

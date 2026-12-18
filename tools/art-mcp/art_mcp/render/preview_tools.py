@@ -1,17 +1,16 @@
 """Preview tool: render_preview (adapter over ``preview_ops``)."""
 
-import base64
 from pathlib import Path
 from typing import Annotated
 
 import anyio
 import anyio.from_thread
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.types import CallToolResult, ContentBlock, ImageContent, TextContent
+from mcp.types import CallToolResult
 
 from art_mcp.marks import Mark
 from art_mcp.render import preview_ops as ops
-from art_mcp.render.adapter import as_tool_errors, result_with_images
+from art_mcp.render.adapter import as_tool_errors, preview_tool_result, result_with_images
 from art_mcp.render.preview_ops import MAX_PREVIEW_SIZE, PREVIEW_SIZE, Preview, PreviewOutput, Region
 from art_mcp.render.session import RenderSession
 
@@ -92,19 +91,7 @@ def register(server: MCPServer, session: RenderSession) -> None:
                 return ops.render_preview(session, path, max_size, region, output, overwrite, marks, stage, zoom)
 
         result = await anyio.to_thread.run_sync(render_one)
-        content: list[ContentBlock] = [TextContent(text=result.model_dump_json(exclude_defaults=True))]
-        if show:
-            content.append(
-                ImageContent(
-                    data=base64.b64encode(Path(result.path).read_bytes()).decode("ascii"),
-                    mime_type="image/jpeg",
-                )
-            )
-        # Returning the result object (rather than the model) is what lets a
-        # tool carry content blocks next to its structured output.
-        return CallToolResult(
-            content=content, structured_content=result.model_dump(mode="json", exclude_defaults=True)
-        )
+        return preview_tool_result(result, Path(result.path), show)
 
     async def render_batch(
         ctx: Context,

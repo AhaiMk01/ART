@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from art_mcp import artdir, keyfile, sidecar
+from art_mcp import artdir, keyfile, ops, sidecar
 from art_mcp.backend import ArtBackend, BackendError, BackendTimeout, BackendUnsupported
 from art_mcp.concurrency import ImageLocks, image_key
 from art_mcp.frame import Rect
@@ -101,13 +101,7 @@ class RenderSession:
             raise render_error("render_failed", str(e)) from e
 
     def parse_params(self, reply: dict[str, Any]) -> KeyFile:
-        text = reply.get("params")
-        if not isinstance(text, str):
-            raise render_error("render_failed", "ART returned no profile text from get-params")
-        try:
-            return keyfile.loads(text)
-        except ValueError as e:
-            raise render_error("render_failed", f"ART returned a profile that does not parse: {e}") from e
+        return ops.parse_params_reply(reply, render_error, bad_code="render_failed")
 
     def apply_profile_text(self, eng: ArtBackend, image: Path, profile_text: str) -> None:
         """Open ``image`` and apply ``profile_text`` on an exclusive engine handle."""
@@ -331,9 +325,9 @@ class RenderSession:
             with self.backend.session(wp.image) as eng:
                 self.apply_profile_text(eng, wp.image, keyfile.dumps(profile))
                 info = self.run_on(eng, "get-info")
-            width, height = info.get("full_width"), info.get("full_height")
-            if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+            size = ops.extract_frame_size(info)
+            if size is None:
                 raise render_error("render_failed", f"ART get-info returned invalid frame size: {info!r}")
-            frame = Rect(0, 0, width, height)
+            frame = Rect(0, 0, *size)
             self.store.put_frame(key, frame)
         return frame

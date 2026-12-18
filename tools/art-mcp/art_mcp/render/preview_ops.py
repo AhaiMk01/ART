@@ -10,9 +10,10 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel
 
 from art_mcp import keyfile
+from art_mcp import ops as shared_ops
 from art_mcp.concurrency import image_key
 from art_mcp.frame import Rect, region_rect
-from art_mcp.marks import Mark, check_marks, draw_marks, labels_of, mark_file, save_jpeg
+from art_mcp.marks import Mark, check_marks, draw_marks, labels_of, save_jpeg
 from art_mcp.profile import crop_rect
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.export_ops import move_over
@@ -213,10 +214,10 @@ def render_jpeg(
                     area = Rect(x, y, w, h)
                 else:
                     info = session.run_on(eng, "get-info")
-                    fw, fh = info.get("full_width"), info.get("full_height")
-                    if not isinstance(fw, int) or not isinstance(fh, int) or fw <= 0 or fh <= 0:
+                    size = shared_ops.extract_frame_size(info)
+                    if size is None:
                         raise render_error("render_failed", f"ART get-info returned invalid frame size: {info!r}")
-                    area = Rect(0, 0, fw, fh)
+                    area = Rect(0, 0, *size)
             scale = min(1.0, max_size / max(area.w, area.h))
             reply = session.run_on(
                 eng,
@@ -485,8 +486,4 @@ def mark_rendering(rendered: Path, marks: list[Mark], shown: Rect) -> list[str]:
     """Draw ``marks`` on the rendered preview ``rendered``, which shows the
     ``shown`` area of the frame; its warnings. A rendering that can't be read
     or marked is ``render_failed`` and the file is removed."""
-    try:
-        return mark_file(rendered, marks, shown)
-    except (ValueError, OSError) as e:
-        rendered.unlink(missing_ok=True)
-        raise render_error("render_failed", str(e)) from e
+    return shared_ops.mark_preview_file(rendered, marks, shown, render_error, unlink_on_error=True)

@@ -1,21 +1,20 @@
-"""In-process libART backend, ``ART-cli --server`` socket backend, and minimal ``ArtBackend`` protocol.
+"""Unified ART backends and minimal ``ArtBackend`` / ``LiveBackend`` protocols.
 
-All Render/AXI operations talk to ART through ``ArtBackend.run(verb, *args)``
-(returning the JSON ``result`` dict of the command, or ``{}`` when the command
-returns no data) and ``ArtBackend.session(image)`` (checking out an exclusive
-engine handle for a multi-verb sequence on one image).
+All Render, Live, and AXI operations talk to ART through ``ArtBackend``:
 
-``LibArtBackend`` wraps upstream's ``artlib.Engine(inprocess=True, ...)``,
-handles Windows DLL search directories cleanly, discovers ``libART`` and
-``data_dir`` via ``artdir``, and pools engine instances up to ``max_workers``
-so repeated operations on an image reuse its decoded raw and incremental
-preview state.
-
-``ServerBackend`` talks directly to a running ``ART-cli --server`` over an
-``AF_UNIX`` socket using the ``ART1`` wire protocol from
-``src/engine/remote/wire.cc`` (natively via ``socket.AF_UNIX`` on POSIX and
-Winsock2 ``ws2_32.dll`` on Windows), enabling cross-invocation caching for
-``art-axi`` with zero subprocess overhead per command.
+- ``LibArtBackend`` wraps upstream's ``artlib.Engine(inprocess=True, ...)``,
+  handles Windows DLL search directories cleanly, discovers ``libART`` and
+  ``data_dir`` via ``artdir``, and pools engine instances up to ``max_workers``
+  so repeated operations on an image reuse its decoded raw and incremental
+  preview state.
+- ``ServerBackend`` talks directly to a running ``ART-cli --server`` over an
+  ``AF_UNIX`` socket using the ``ART1`` wire protocol from
+  ``src/engine/remote/wire.cc`` (natively via ``socket.AF_UNIX`` on POSIX and
+  Winsock2 ``ws2_32.dll`` on Windows), enabling cross-invocation caching for
+  ``art-axi`` with zero subprocess overhead per command.
+- ``GuiCmdBackend`` talks to a running ART GUI via official ``ART --cmd``
+  (libART's D-Bus GUI backend on POSIX, or ``ART.exe --cmd`` on Windows) and
+  never launches ART.
 """
 
 from __future__ import annotations
@@ -28,13 +27,14 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, NoReturn, Protocol, runtime_checkable
 
 from art_mcp import artdir
 from art_mcp.concurrency import image_key
@@ -69,15 +69,32 @@ class BackendUnsupported(BackendError):
     """The loaded libART does not support this verb or mode."""
 
 
+class ArtNotRunning(BackendError):
+    """No running ART GUI instance to talk to."""
+
+
+class GuiCmdTimeout(BackendTimeout):
+    """ART accepted the command but did not answer in time."""
+
+
+class GuiCmdError(BackendError):
+    """ART returned an error (or unparseable output)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
 @runtime_checkable
 class ArtBackend(Protocol):
-    """Minimal contract shared by ``LibArtBackend`` and test fakes."""
+    """Minimal contract shared by ``LibArtBackend``, ``ServerBackend``, ``GuiCmdBackend``, and test fakes."""
 
     max_workers: int
 
-    def run(self, verb: str, *args: Any) -> dict[str, Any]:
-        """Run one ServerCore verb and return its JSON ``result`` dict
-        (``{}`` when the reply carries no ``result``)."""
+    def run(self, verb: str, *args: Any) -> Any:
+        """Run one ServerCore verb and return its JSON ``result``
+        (``{}`` or ``None`` when the reply carries no ``result``)."""
         ...
 
     def session(self, image: Path | None = None) -> AbstractContextManager[ArtBackend]:
@@ -88,6 +105,18 @@ class ArtBackend(Protocol):
 
     def close(self) -> None:
         """Release any underlying engine resources."""
+        ...
+
+
+@runtime_checkable
+class LiveBackend(Protocol):
+    """Minimal GUI-command contract shared by ``GuiCmdBackend`` and Live test fakes."""
+
+    timeout: float
+
+    def run(self, *args: Any, timeout: float | None = None) -> Any:
+        """Run one ``ART --cmd`` verb and return its JSON ``result`` (or None
+        when the reply has no ``result``)."""
         ...
 
 
@@ -913,3 +942,234 @@ def connect_or_inprocess(
             config_dir = artdir.user_config_dir(env, art_dir=folder)
             return ServerBackend(sock, timeout=timeout, config_dir=config_dir, env=env)
     return LibArtBackend.from_art_dir(art_dir, env=env, max_workers=max_workers)
+
+
+# -- Live GUI backend (ART --cmd / POSIX libART D-Bus) ----------------------
+
+START_HINT = "start ART first"
+GUI_NAMES: dict[str, tuple[str, ...]] = {
+    "windows": ("ART.exe", "ART"),
+    "macos": ("ART",),
+    "linux": ("ART", "art"),
+}
+_STRUCTURED_CODES = frozenset({
+    "bad_reply",
+    "bad_request",
+    "busy",
+    "empty_queue",
+    "internal",
+    "not_found",
+    "not_open",
+    "out_of_range",
+    "timeout",
+    "unsupported",
+    "write_failed",
+})
+
+
+def find_gui_in_dir(folder: Path, system: str | None = None) -> Path | None:
+    """Return the ART GUI executable inside ``folder``, if present."""
+    for name in GUI_NAMES[system or artdir.host_system()]:
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def find_gui_exe(
+    art_dir: Path | None = None,
+    env: Mapping[str, str] = os.environ,
+    program_files: Path | None = None,
+    *,
+    system: str | None = None,
+) -> Path | None:
+    """Locate the ART GUI executable: ``art_dir``, ``ART_DIR``, ``PATH``, or
+    standard install folders."""
+    sys_name = system or artdir.host_system()
+    roots: list[Path] = []
+    if art_dir is not None:
+        roots.append(art_dir)
+    if env.get("ART_DIR"):
+        roots.append(Path(env["ART_DIR"]))
+    for entry in env.get("PATH", "").split(os.pathsep):
+        if entry:
+            roots.append(Path(entry))
+    pf = program_files if program_files is not None else artdir.windows_install_root(env)
+    if pf is not None and pf.is_dir():
+        installs = [d for d in pf.iterdir() if d.is_dir() and find_gui_in_dir(d, sys_name)]
+        if installs:
+            roots.extend(sorted(installs, key=lambda d: d.name, reverse=True))
+    roots.extend(artdir.standard_dirs(sys_name, env))
+    for folder in roots:
+        found = find_gui_in_dir(folder, sys_name)
+        if found is not None:
+            return found
+    return None
+
+
+def _raise_cmd_error(message: str) -> NoReturn:
+    msg = message.strip() or "command failed"
+    low = msg.lower()
+    if "no running instance" in low:
+        raise ArtNotRunning(f"ART is not running ({msg}); {START_HINT}")
+    prefix, sep, rest = msg.partition(": ")
+    if sep and prefix in _STRUCTURED_CODES:
+        raise GuiCmdError(prefix, rest)
+    if "no image is open" in low or "is not open" in low:
+        raise GuiCmdError("not_open", msg)
+    if "no such file" in low or "no such profile" in low:
+        raise GuiCmdError("not_found", msg)
+    if "timeout" in low:
+        raise GuiCmdError("timeout", msg)
+    if "unknown command" in low or "not available in this mode" in low:
+        raise GuiCmdError("unsupported", msg)
+    if "outside the" in low or "out of bounds" in low or "out of range" in low or low.startswith("invalid "):
+        raise GuiCmdError("out_of_range", msg)
+    raise GuiCmdError("error", msg)
+
+
+def parse_cmd_reply(raw: str, stderr: str = "") -> Any:
+    """Parse one JSON reply line from ``ART --cmd`` / ``artlib.Engine(gui=True)``."""
+    text = raw.strip()
+    doc: Any = None
+    if text:
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            # Tolerate any stray non-JSON log lines printed before the reply.
+            for line in reversed(text.splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        doc = json.loads(line)
+                        break
+                    except ValueError:
+                        continue
+    if not isinstance(doc, dict) or not isinstance(doc.get("ok"), bool):
+        detail = text[:200] or stderr.strip()[:200]
+        raise GuiCmdError("bad_reply", f"unexpected output from ART --cmd: {detail!r}")
+    if doc["ok"] is True:
+        return doc.get("result")
+    error = doc.get("error")
+    if isinstance(error, str):
+        _raise_cmd_error(error)
+    raise GuiCmdError("bad_reply", f"error reply without message: {text[:200]!r}")
+
+
+def _try_load_artlib(library: Path | None = None) -> Any | None:
+    """Load upstream ``artlib`` if available and built with the POSIX GUI backend."""
+    try:
+        mod = load_artlib_module(lib_path=library)
+    except Exception:
+        try:
+            import artlib as mod  # type: ignore[import-not-found,no-redef]
+        except Exception:
+            return None
+    try:
+        if library is not None:
+            mod._api(str(library))
+        if not mod.has_gui_backend():
+            return None
+    except Exception:
+        return None
+    return mod
+
+
+def _resolve_live_hook(name: str, default: Any) -> Any:
+    """Honor monkeypatches applied to ``art_mcp.live.backend.<name>``."""
+    live_mod = sys.modules.get("art_mcp.live.backend")
+    if live_mod is not None:
+        hook = getattr(live_mod, name, default)
+        if hook is not default:
+            return hook
+    return default
+
+
+class GuiCmdBackend:
+    """Speaks official ``ART --cmd`` to a running ART GUI instance, implementing
+    both ``ArtBackend`` and ``LiveBackend``."""
+
+    max_workers: int = 1
+
+    def __init__(
+        self,
+        *,
+        art_dir: Path | None = None,
+        art_exe: Path | None = None,
+        command: tuple[str, ...] | None = None,
+        timeout: float = 30.0,
+        library: Path | None = None,
+        bus: str | None = None,
+        prefer_libart: bool | None = None,
+    ) -> None:
+        self.art_dir = art_dir
+        self.art_exe = art_exe
+        self.command = command
+        self.timeout = timeout
+        self.library = library
+        self.bus = bus
+        self._prefer_libart = (artdir.host_system() != "windows") if prefer_libart is None else prefer_libart
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def session(self, image: Path | None = None) -> Iterator[ArtBackend]:
+        with self._lock:
+            yield self
+
+    def close(self) -> None:
+        # Never shuts down the external ART GUI process.
+        pass
+
+    def run(self, *args: Any, timeout: float | None = None) -> Any:
+        if not args:
+            raise ValueError("no command given")
+        argv = [str(a) for a in args]
+        limit = self.timeout if timeout is None else timeout
+
+        if self.command is None and self._prefer_libart:
+            loader = _resolve_live_hook("_try_load_artlib", _try_load_artlib)
+            mod = loader(self.library)
+            if mod is not None:
+                return self._run_libart(mod, argv, limit)
+        return self._run_subprocess(argv, limit)
+
+    def _run_libart(self, artlib: Any, argv: list[str], limit: float) -> Any:
+        lib_arg = str(self.library) if self.library is not None else None
+        try:
+            with artlib.Engine(gui=True, bus=self.bus, timeout=limit, library=lib_arg) as engine:
+                res = engine.run(*argv)
+        except artlib.ArtError as e:
+            msg = str(getattr(e, "message", e))
+            if "timeout" in msg.lower():
+                raise GuiCmdTimeout(f"ART did not answer `{argv[0]}` within {limit:g} s ({msg})") from None
+            raise ArtNotRunning(f"cannot reach running ART GUI ({msg}); {START_HINT}") from None
+        return parse_cmd_reply(res.out, res.err)
+
+    def _run_subprocess(self, argv: list[str], limit: float) -> Any:
+        if self.command is not None:
+            cmd = [*self.command, "--cmd", *argv]
+        else:
+            finder = _resolve_live_hook("find_gui_exe", find_gui_exe)
+            exe = self.art_exe or finder(self.art_dir)
+            if exe is None:
+                raise ArtNotRunning(
+                    f"ART executable not found; pass --art-dir or set ART_DIR, and {START_HINT}"
+                )
+            cmd = [str(exe), "--cmd", *argv]
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": limit,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(cmd, **kwargs)
+        except subprocess.TimeoutExpired:
+            raise GuiCmdTimeout(f"ART did not answer `{argv[0]}` within {limit:g} s") from None
+        except OSError as e:
+            raise ArtNotRunning(f"cannot run `{cmd[0]}` ({e}); {START_HINT}") from None
+        return parse_cmd_reply(proc.stdout, proc.stderr)

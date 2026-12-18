@@ -23,11 +23,16 @@ from art_mcp.backend import (
     ART_ERR_TIMEOUT,
     ART_ERR_UNSUPPORTED,
     ArtBackend,
+    ArtNotRunning,
     BackendCommandError,
     BackendError,
     BackendTimeout,
     BackendUnsupported,
+    GuiCmdBackend,
+    GuiCmdError,
+    GuiCmdTimeout,
     LibArtBackend,
+    LiveBackend,
     ServerBackend,
     connect_or_inprocess,
     default_server_socket,
@@ -36,6 +41,7 @@ from art_mcp.backend import (
     read_wire_response,
 )
 from art_mcp.frame import Rect, region_rect
+from art_mcp.live import backend as live_backend
 from art_mcp.render.errors import RenderError
 from art_mcp.render.export_ops import export_verb_args, output_format
 
@@ -88,6 +94,23 @@ class _StubEngine:
 def test_protocol_conformance():
     assert isinstance(FakeArtBackend(), ArtBackend)
     assert isinstance(LibArtBackend(engine_factory=_StubEngine), ArtBackend)
+    gui = GuiCmdBackend(prefer_libart=False)
+    assert isinstance(gui, ArtBackend)
+    assert isinstance(gui, LiveBackend)
+    assert gui.max_workers == 1
+    with gui.session() as eng:
+        assert eng is gui
+    gui.close()
+
+    # Unified error hierarchy & backwards-compatible live.backend re-exports.
+    assert issubclass(ArtNotRunning, BackendError)
+    assert issubclass(GuiCmdTimeout, BackendTimeout)
+    assert issubclass(GuiCmdError, BackendError)
+    assert live_backend.GuiCmdBackend is GuiCmdBackend
+    assert live_backend.ArtNotRunning is ArtNotRunning
+    assert live_backend.GuiCmdTimeout is GuiCmdTimeout
+    assert live_backend.GuiCmdError is GuiCmdError
+    assert live_backend.LiveBackend is LiveBackend
 
 
 def test_libart_backend_reuses_engine_and_skips_redundant_open_and_apply(tmp_path):

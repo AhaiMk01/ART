@@ -81,9 +81,17 @@ def move_over(source: Path, target: Path) -> None:
         source.unlink()
 
 
-def export_verb_args(output: Path, out: OutputFormat) -> list[str]:
-    """ServerCore ``export`` arguments for ``out`` writing to ``output``."""
-    args = [str(output), "--format", EXPORT_FORMATS[out.format], "--overwrite"]
+def export_verb_args(
+    output: Path,
+    out: OutputFormat,
+    *,
+    overwrite: bool = True,
+    profile: Path | None = None,
+) -> list[str]:
+    """ServerCore / ``ART --cmd`` ``export`` arguments for ``out`` writing to ``output``."""
+    args = [str(output), "--format", EXPORT_FORMATS[out.format]]
+    if overwrite:
+        args.append("--overwrite")
     if out.format == "jpeg":
         if out.quality is not None:
             args += ["--quality", str(out.quality)]
@@ -95,6 +103,8 @@ def export_verb_args(output: Path, out: OutputFormat) -> list[str]:
             args += ["--bits", "16", "--float"]
         elif out.bit_depth is not None:
             args += ["--bits", out.bit_depth]
+    if profile is not None:
+        args += ["--profile", str(profile)]
     return args
 
 
