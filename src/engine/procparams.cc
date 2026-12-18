@@ -5214,8 +5214,12 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                               textureBoost.selectedRegion);
         }
 
+        // renamed in 1062 (upstream 1046, which the fork's film versions
+        // 1046-1061 collide with): look the group up by name
         const auto drcomp_name =
-            ppVersion < 1046 ? "FattalToneMapping" : "DynamicRangeCompression";
+            keyFile.has_group("DynamicRangeCompression")
+                ? "DynamicRangeCompression"
+                : "FattalToneMapping";
         if (keyFile.has_group(drcomp_name) && RELEVANT_(drcompression)) {
             assignFromKeyfile(keyFile, drcomp_name, "Enabled",
                               drcompression.enabled);
@@ -5796,7 +5800,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
         if (keyFile.has_group("Grain") && RELEVANT_(grain)) {
             assignFromKeyfile(keyFile, "Grain", "Enabled", grain.enabled);
             assignFromKeyfile(keyFile, "Grain", "ISO", grain.iso);
-            if (ppVersion < 1047) {
+            if (ppVersion < 1063) { // upstream 1047
                 grain.iso = std::min(int(grain.iso * 1.5 + 0.5), 6400);
             }
             assignFromKeyfile(keyFile, "Grain", "Strength", grain.strength);
@@ -5917,7 +5921,7 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                 if (assignFromKeyfile(keyFile, smoothing_group,
                                       Glib::ustring("NoiseCoarseness_") + n,
                                       cur.noise_coarseness)) {
-                    if (ppVersion < 1047) {
+                    if (ppVersion < 1063) { // upstream 1047
                         cur.noise_coarseness =
                             std::min(int(cur.noise_coarseness * 1.5 + 0.5), 100);
                     }

@@ -728,7 +728,7 @@ bool LiveControl::write_discovery_file()
     std::ostringstream json;
     json << "{\"port\":" << port_ << ",\"token\":" << json_string(token_)
          << ",\"pid\":" << current_pid()
-         << ",\"version\":" << json_string(RTVERSION) << "}\n";
+         << ",\"version\":" << json_string(ART_VERSION) << "}\n";
     // Written beside and renamed over, so a reader never sees half a file.
     // The temporary name carries our pid: two ARTs starting at once must not
     // write into the same temporary file.
@@ -1058,7 +1058,7 @@ std::string LiveControl::dispatch(const std::string &op, const Args &args,
 std::string LiveControl::status()
 {
     std::ostringstream out;
-    out << "{\"version\":" << json_string(RTVERSION) << ",\"images\":[";
+    out << "{\"version\":" << json_string(ART_VERSION) << ",\"images\":[";
     EditorPanel *active = window_->getActiveEditorPanel();
     bool first = true;
     for (EditorPanel *ep : window_->getEditorPanels()) {
