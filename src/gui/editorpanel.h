@@ -35,7 +35,6 @@
 #include "thumbnail.h"
 #include "thumbnaillistener.h"
 #include "toolpanelcoord.h"
-#include <atomic>
 #include <gtkmm.h>
 #include <functional>
 #include <memory>
@@ -164,26 +163,10 @@ public:
     void saveProfile(bool async = false);
     Glib::ustring getShortName();
     Glib::ustring getFileName();
-    // The open image's size as the editor processes it (before cropping);
-    // false until the processor has reported it (the first preview).
-    bool getImageSize(int &w, int &h);
     // Spot values as the film negative pickers read them (frame pixels);
     // NOT_READY if nothing is processed yet.
     art::engine::SpotStatus sampleSpots(const art::engine::SpotRequest &req,
                                         art::engine::SpotResult &res);
-    // The current processing profile as .arp (KeyFile) text, and the
-    // selected History row; false when no image is loaded.
-    bool getProfileText(std::string &arp, int &history_position);
-    // Whether pp applies cleanly to the current processing profile (tried
-    // on a copy; nothing changes).
-    bool canApply(const art::engine::procparams::PartialProfile &pp);
-    // Applies a partial profile as a paste does (one History entry described
-    // by `label`); then the selected History row. False when no image is
-    // loaded.
-    bool applyPartialProfile(const art::engine::procparams::PartialProfile &pp,
-                             const Glib::ustring &label, int &history_position);
-    // Undo (or redo, if `forward`) one History step; then the selected row.
-    bool stepHistory(bool forward, int &history_position);
     bool handleShortcutKey(GdkEventKey *event);
     void bindShortcuts();
     bool keyPressedBefore(GdkEventKey *event);
@@ -248,23 +231,12 @@ public:
                        int cy, int cw, int ch,
                        std::function<void(bool, const Glib::ustring &, int, int)> done);
 
-    // The editor's preview image (whole frame, monitor colour space), shrunk
-    // to fit max_size; null before the first preview. getIsProcessing()
-    // says whether it is up to date.
-    Glib::RefPtr<Gdk::Pixbuf> getPreviewImage(int max_size);
-
     Gtk::Paned *catalogPane;
 
     void cleanup();
     void close();
 
     void refreshImageAreas();
-
-    // A queue entry exporting this image with its current profile, and
-    // `export_profile` over it if given. As the queue button makes one, but
-    // the sidecar is not saved. nullptr while no image is loaded.
-    BatchQueueEntry *makeQueueEntry(
-        const art::engine::procparams::PartialProfile *export_profile);
 
 private:
     BatchQueueEntry *createBatchQueueEntry(
@@ -375,12 +347,6 @@ private:
     sigc::connection ShowHideSidePanelsconn;
 
     bool isProcessing;
-
-    // The image size from the last sizeChanged (set on the processing
-    // thread); 0 until known. ImProcCoordinator's own fullw/fullh start at 1,
-    // so they can't tell "not yet" from a real size.
-    std::atomic<int> full_w_{0};
-    std::atomic<int> full_h_{0};
 
     IdleRegister idle_register;
 

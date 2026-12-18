@@ -1472,8 +1472,6 @@ void EditorPanel::open(Thumbnail *tmb, art::engine::InitialImage *isrc)
     previewHandler = new PreviewHandler();
 
     this->isrc = isrc;
-    full_w_ = 0; // until the new processor reports the size
-    full_h_ = 0;
     ipc.reset(art::engine::StagedImageProcessor::create(isrc));
     ipc->setProgressListener(this);
     colorMgmtToolBar->updateProcessor();
@@ -1633,68 +1631,6 @@ Glib::ustring EditorPanel::getFileName()
     } else {
         return "";
     }
-}
-
-bool EditorPanel::getProfileText(std::string &arp, int &history_position)
-{
-    if (!ipc) {
-        return false;
-    }
-    art::engine::procparams::ProcParams pparams;
-    ipc->getParams(&pparams);
-    art::engine::procparams::KeyFile kf;
-    if (pparams.save(nullptr, kf) != 0) {
-        return false;
-    }
-    arp = kf.to_data();
-    history_position = history ? history->getPosition() : -1;
-    return true;
-}
-
-bool EditorPanel::canApply(const art::engine::procparams::PartialProfile &pp)
-{
-    if (!ipc) {
-        return false;
-    }
-    art::engine::procparams::ProcParams trial;
-    ipc->getParams(&trial);
-    return pp.applyTo(trial);
-}
-
-bool EditorPanel::applyPartialProfile(
-    const art::engine::procparams::PartialProfile &pp,
-    const Glib::ustring &label, int &history_position)
-{
-    if (!ipc || !profilep || !history) {
-        return false;
-    }
-    profilep->applyPartialProfile(pp, label);
-    history_position = history->getPosition();
-    return true;
-}
-
-bool EditorPanel::stepHistory(bool forward, int &history_position)
-{
-    if (!ipc || !history) {
-        return false;
-    }
-    if (forward) {
-        history->redo();
-    } else {
-        history->undo();
-    }
-    history_position = history->getPosition();
-    return true;
-}
-
-bool EditorPanel::getImageSize(int &w, int &h)
-{
-    if (!ipc) {
-        return false;
-    }
-    w = full_w_;
-    h = full_h_;
-    return w > 0 && h > 0;
 }
 
 art::engine::SpotStatus
@@ -2457,15 +2393,6 @@ BatchQueueEntry *EditorPanel::createBatchQueueEntry(
                                prevh, openThm);
 }
 
-BatchQueueEntry *EditorPanel::makeQueueEntry(
-    const art::engine::procparams::PartialProfile *export_profile)
-{
-    if (!ipc || !openThm) {
-        return nullptr;
-    }
-    return createBatchQueueEntry(false, true, export_profile);
-}
-
 void EditorPanel::saveAsPressed(GdkEventButton *event)
 {
     do_save_image(event->state & ShortcutsManager::mousePrimaryMask());
@@ -2646,14 +2573,6 @@ void EditorPanel::do_send_to_gimp(bool fast_export)
                    openThm->getFileName()));
     saveimgas->set_sensitive(false);
     sendtogimp->set_sensitive(false);
-}
-
-Glib::RefPtr<Gdk::Pixbuf> EditorPanel::getPreviewImage(int max_size)
-{
-    if (!ipc || !previewHandler) {
-        return Glib::RefPtr<Gdk::Pixbuf>();
-    }
-    return previewHandler->getPreviewImage(max_size);
 }
 
 bool EditorPanel::saveImmediately(const Glib::ustring &filename,
@@ -3231,8 +3150,6 @@ bool EditorPanel::autosave()
 
 void EditorPanel::sizeChanged(int w, int h, int ow, int oh)
 {
-    full_w_ = w;
-    full_h_ = h;
     if (ipc) {
         idle_register.add([this]() -> bool {
             if (ipc) {

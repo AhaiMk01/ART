@@ -26,7 +26,6 @@
 #include "progressconnector.h"
 #include "splash.h"
 #include <gtkmm.h>
-#include <memory>
 #include <set>
 
 namespace art { namespace gui {
