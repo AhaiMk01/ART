@@ -3231,13 +3231,43 @@ const char *const kFilmNegativeOldKeys[] = {
     "GreenBase",    "BlueBase",      "RefInput",  "RefOutput",
     "ColorSpace",   "BackCompat",    nullptr};
 
+// Power-law-specific Film Negative keys (excludes ColorSpace, which is shared
+// with NamiColor).
+const char *const kFilmNegativePowerLawKeys[] = {
+    "RedRatio",  "GreenExponent", "BlueRatio", "RedBase",
+    "GreenBase", "BlueBase",      "RefInput",  "RefOutput",
+    "BackCompat", nullptr};
+
+// Fork-specific Film Negative keys (other than Method). A profile carrying any
+// of these targets the fork's extended model rather than an official upstream
+// power-law profile.
+const char *const kFilmNegativeNewKeys[] = {
+    "FilmType",
+    "InputGamma",
+    "NamiColorInputGain",
+    "NamiColorMasterGain",
+    "NamiColorMasterShift",
+    "NamiColorFitBase",
+    "TransmissionFloor",
+    "Flare",
+    "NamiColorFitBaseAnchor",
+    "NamiColorBlack",
+    "NamiColorGain",
+    "NamiColorShift",
+    "MatrixPreset",
+    "Matrix",
+    "MatrixBasis",
+    "CalibrationNote",
+    "CineonReferenceWhite",
+    nullptr};
+
 template <typename KF>
-bool filmNegativeHasOldProcessingKeys(const KF &keyFile)
+bool filmNegativeHasAnyKey(const KF &keyFile, const char *const *keys)
 {
     if (!keyFile.has_group("Film Negative")) {
         return false;
     }
-    for (const char *const *key = kFilmNegativeOldKeys; *key; ++key) {
+    for (const char *const *key = keys; *key; ++key) {
         if (keyFile.has_key("Film Negative", *key)) {
             return true;
         }
@@ -3245,22 +3275,28 @@ bool filmNegativeHasOldProcessingKeys(const KF &keyFile)
     return false;
 }
 
-// Missing Method selects power_law for a complete old sidecar and for a
-// pre-feature or versionless partial that still carries old processing keys.
-// A current-version partial without Method, and a versionless partial of
-// only new fields, keep the method already loaded. Explicit Method wins.
+// Missing Method selects power_law for:
+// - a pre-1046 or versionless profile/partial with old Film Negative keys and
+//   no fork-specific keys;
+// - an official upstream 1046+ profile/preset that omits Method, carries
+//   power-law keys (RedRatio/GreenExponent/BlueRatio/RefInput/RefOutput/etc.),
+//   and carries no fork-specific (NamiColor/Matrix/Flare/etc.) keys.
+// Explicit Method, Enabled-only partials, ColorSpace-only 1046+ partials, and
+// partials carrying fork-specific keys keep the method already loaded.
 template <typename KF>
 bool filmNegativeMissingMethodSelectsPowerLaw(const KF &keyFile)
 {
-    if (!filmNegativeHasOldProcessingKeys(keyFile) ||
-        keyFile.has_key("Film Negative", "Method")) {
+    if (!keyFile.has_group("Film Negative") ||
+        keyFile.has_key("Film Negative", "Method") ||
+        filmNegativeHasAnyKey(keyFile, kFilmNegativeNewKeys)) {
         return false;
     }
     if (!keyFile.has_group("Version") ||
-        !keyFile.has_key("Version", "Version")) {
-        return true;
+        !keyFile.has_key("Version", "Version") ||
+        keyFile.get_integer("Version", "Version") < 1046) {
+        return filmNegativeHasAnyKey(keyFile, kFilmNegativeOldKeys);
     }
-    return keyFile.get_integer("Version", "Version") < 1046;
+    return filmNegativeHasAnyKey(keyFile, kFilmNegativePowerLawKeys);
 }
 
 } // namespace
@@ -7107,9 +7143,9 @@ bool KeyFilePartialProfile::applyTo(ProcParams &pp) const
             }
             merged.remove_group("DynamicRangeCompression");
         }
-        // The saved profile already has Method. A pre-feature or versionless
-        // partial with old keys and no Method must still select power_law
-        // (KeyFilePartialProfile::applyTo, issue #46).
+        // The saved profile already has Method. A pre-feature, versionless, or
+        // official upstream 1046+ power-law partial/profile without Method must
+        // still select power_law (KeyFilePartialProfile::applyTo, issue #46).
         if (filmNegativeMissingMethodSelectsPowerLaw(given)) {
             merged.set_string("Film Negative", "Method", "power_law");
         }
@@ -7311,18 +7347,15 @@ int ProcParamsWithSnapshots::save(ProgressListener *pl,
         return 1;
     }
 
-    int error1, error2;
-    error1 = master.write(pl, fname, data);
-
+    int error1 = 0;
+    int error2 = 0;
+    if (!fname.empty()) {
+        error1 = master.write(pl, fname, data);
+    }
     if (!fname2.empty()) {
         error2 = master.write(pl, fname2, data);
-        // If at least one file has been saved, it's a success
-        return error1 & error2;
-    } else {
-        return error1;
     }
-
-    return 0;
+    return (error1 != 0 || error2 != 0) ? 1 : 0;
 }
 
 } // namespace procparams

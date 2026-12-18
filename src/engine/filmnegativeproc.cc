@@ -22,6 +22,8 @@
 #include <limits>
 
 #include <cmath>
+#include <glib.h>
+#include <glib/gstdio.h>
 #include <glibmm/fileutils.h>
 #include <iostream>
 #include <locale>
@@ -51,6 +53,22 @@
 #include "imageio.h"
 #include "image8.h"
 #include "linalgebra.h"
+#if defined(WIN32) || defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef NOGDI
+#    define NOGDI
+#  endif
+#  include <windows.h>
+#else
+#  include <cerrno>
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
 
 namespace art { namespace engine {
 
@@ -1384,6 +1402,54 @@ void channelStats(const std::vector<float> &v, double lo, double hi, int bins,
     out.p99 = pct(0.99);
 }
 
+bool claimExclusivePreviewPath(const std::string &path, std::string &error)
+{
+#if defined(WIN32) || defined(_WIN32)
+    gunichar2 *w =
+        g_utf8_to_utf16(path.c_str(), -1, nullptr, nullptr, nullptr);
+    if (!w) {
+        error = "cannot write the stage image " + path;
+        return false;
+    }
+    HANDLE h = CreateFileW(
+        reinterpret_cast<const wchar_t *>(w),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    const DWORD lastErr = GetLastError();
+    g_free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (lastErr == ERROR_FILE_EXISTS || lastErr == ERROR_ALREADY_EXISTS) {
+            error = path + " already exists (use --overwrite)";
+        } else {
+            error = "cannot write the stage image " + path;
+        }
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+#else
+    int flags = O_CREAT | O_EXCL | O_WRONLY;
+#  ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#  endif
+    const int fd = ::open(path.c_str(), flags, 0666);
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            error = path + " already exists (use --overwrite)";
+        } else {
+            error = "cannot write the stage image " + path;
+        }
+        return false;
+    }
+    ::close(fd);
+    return true;
+#endif
+}
+
 } // namespace
 
 bool filmStageStats(Imagefloat *img, const ProcParams &params,
@@ -1520,13 +1586,17 @@ bool filmStageStats(Imagefloat *img, const ProcParams &params,
                 }
             }
         }
-        if (!req.overwritePreview &&
-            (Glib::file_test(req.imagePath, Glib::FILE_TEST_EXISTS) ||
-             Glib::file_test(req.imagePath, Glib::FILE_TEST_IS_SYMLINK))) {
-            res.error = req.imagePath + " already exists (use --overwrite)";
-            return false;
+        bool claimed = false;
+        if (!req.overwritePreview) {
+            if (!claimExclusivePreviewPath(req.imagePath, res.error)) {
+                return false;
+            }
+            claimed = true;
         }
         if (view.saveAsJPEG(req.imagePath, 92) != IMIO_SUCCESS) {
+            if (claimed) {
+                g_unlink(req.imagePath.c_str());
+            }
             res.error = "cannot write the stage image " + req.imagePath;
             return false;
         }

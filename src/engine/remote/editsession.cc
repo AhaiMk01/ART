@@ -41,6 +41,20 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#if defined(WIN32) || defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef NOGDI
+#    define NOGDI
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/stat.h>
+#endif
 
 namespace art { namespace engine {
 
@@ -162,6 +176,55 @@ std::string canonical_path_for_compare(const Glib::ustring &path)
     }
 #endif
     return s;
+}
+
+bool same_file_identity(const Glib::ustring &a, const Glib::ustring &b)
+{
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+#if defined(WIN32) || defined(_WIN32)
+    auto get_info = [](const Glib::ustring &path,
+                       BY_HANDLE_FILE_INFORMATION &info) -> bool {
+        gunichar2 *w =
+            g_utf8_to_utf16(path.c_str(), -1, nullptr, nullptr, nullptr);
+        if (!w) {
+            return false;
+        }
+        HANDLE h = CreateFileW(
+            reinterpret_cast<const wchar_t *>(w),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+        g_free(w);
+        if (h == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        const BOOL ok = GetFileInformationByHandle(h, &info);
+        CloseHandle(h);
+        return ok != 0;
+    };
+    BY_HANDLE_FILE_INFORMATION ia{}, ib{};
+    if (!get_info(a, ia) || !get_info(b, ib)) {
+        return false;
+    }
+    if (ia.dwVolumeSerialNumber == 0 && ia.nFileIndexHigh == 0 &&
+        ia.nFileIndexLow == 0) {
+        return false;
+    }
+    return ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+           ia.nFileIndexHigh == ib.nFileIndexHigh &&
+           ia.nFileIndexLow == ib.nFileIndexLow;
+#else
+    struct stat sa{}, sb{};
+    if (::stat(a.c_str(), &sa) != 0 || ::stat(b.c_str(), &sb) != 0) {
+        return false;
+    }
+    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+#endif
 }
 
 } // namespace
@@ -742,12 +805,14 @@ bool EditSession::stageStats(const eng::StageStatsRequest &req,
         const Glib::ustring preview_path(req.imagePath);
         const std::string preview_canon =
             canonical_path_for_compare(preview_path);
-        if (preview_canon == canonical_path_for_compare(fname_)) {
+        if (preview_canon == canonical_path_for_compare(fname_) ||
+            same_file_identity(preview_path, fname_)) {
             err = "cannot overwrite the input file: " + preview_path;
             return false;
         }
         if (!sidecar_.empty() &&
-            preview_canon == canonical_path_for_compare(sidecar_)) {
+            (preview_canon == canonical_path_for_compare(sidecar_) ||
+             same_file_identity(preview_path, sidecar_))) {
             err = "cannot overwrite the sidecar file: " + preview_path;
             return false;
         }

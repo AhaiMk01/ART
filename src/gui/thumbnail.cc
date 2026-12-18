@@ -35,6 +35,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 
 #include "../engine/dynamicprofile.h"
 #include "../engine/metadata.h"
@@ -79,7 +80,7 @@ public:
         }
     }
 
-    void post(const std::string &key, std::function<void()> job)
+    void post(const std::string &key, std::function<bool()> job)
     {
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -97,8 +98,9 @@ public:
         cv_.notify_all();
     }
 
-    // returns when nothing is pending or running for key
-    void wait(const std::string &key)
+    // returns when nothing is pending or running for key; returns true if the
+    // most recent background write for key failed (and consumes that flag)
+    bool wait(const std::string &key)
     {
         std::unique_lock<std::mutex> lock(m_);
         done_.wait(lock, [&]() {
@@ -112,6 +114,14 @@ public:
             }
             return true;
         });
+        return failed_.erase(key) > 0;
+    }
+
+    // non-blocking check for whether an earlier background write for key failed
+    bool consumeFailure(const std::string &key)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return failed_.erase(key) > 0;
     }
 
     void waitAll()
@@ -134,11 +144,18 @@ private:
             running_ = job.first;
             busy_ = true;
             lock.unlock();
+            bool ok = false;
             try {
-                job.second();
+                ok = job.second();
             } catch (...) {
+                ok = false;
             }
             lock.lock();
+            if (ok) {
+                failed_.erase(running_);
+            } else {
+                failed_.insert(running_);
+            }
             busy_ = false;
             running_.clear();
             done_.notify_all();
@@ -147,7 +164,8 @@ private:
 
     std::mutex m_;
     std::condition_variable cv_, done_;
-    std::deque<std::pair<std::string, std::function<void()>>> jobs_;
+    std::deque<std::pair<std::string, std::function<bool()>>> jobs_;
+    std::unordered_set<std::string> failed_;
     std::string running_;
     bool busy_;
     bool stop_;
@@ -796,8 +814,14 @@ bool Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
 
         if (!async) {
             // Wait for any in-flight background write before checking disk
-            // state or overwriting it synchronously.
-            writer().wait(fname.raw());
+            // state or overwriting it synchronously. If an async write failed,
+            // re-mark dirty under the lock so we retry synchronously instead
+            // of taking the clean early-return path.
+            if (writer().wait(fname.raw())) {
+                pparamsDirty_ = true;
+            }
+        } else if (writer().consumeFailure(fname.raw())) {
+            pparamsDirty_ = true;
         }
 
         // The parameters can already be here (and equal to pp) without having
@@ -859,11 +883,19 @@ void Thumbnail::updateCacheAsync()
             art::engine::Settings::MetadataXmpSync::READ_WRITE &&
         !(exif.empty() && iptc.empty());
 
-    writer().post(fn.raw(), [=]() mutable {
+    writer().post(fn.raw(), [=]() mutable -> bool {
+        bool params_ok = true;
         std::vector<Glib::ustring> errors;
-        if (params.save(nullptr, sidecar, cacheprof) != 0) {
+        if (!sidecar.empty() && params.save(nullptr, sidecar) != 0) {
+            params_ok = false;
             errors.push_back(Glib::ustring::compose(
-                M("PROCPARAMS_SAVE_ERROR"), sidecar.empty() ? cacheprof : sidecar,
+                M("PROCPARAMS_SAVE_ERROR"), sidecar,
+                Glib::ustring("write failed")));
+        }
+        if (!cacheprof.empty() && params.save(nullptr, cacheprof) != 0) {
+            params_ok = false;
+            errors.push_back(Glib::ustring::compose(
+                M("PROCPARAMS_SAVE_ERROR"), cacheprof,
                 Glib::ustring("write failed")));
         }
         data.save(datafile);
@@ -881,6 +913,7 @@ void Thumbnail::updateCacheAsync()
                 }
             }));
         }
+        return params_ok;
     });
 }
 
@@ -1397,7 +1430,9 @@ bool Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
 {
     // a background write started earlier must not complete after (and so
     // overwrite) this one
-    writer().wait(fname.raw());
+    if (writer().wait(fname.raw())) {
+        pparamsDirty_ = true;
+    }
 
     saveRating();
 
@@ -1416,25 +1451,12 @@ bool Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
     bool ok = true;
     if (updatePParams && pparamsValid &&
         (pparamsDirty_ || sidecar_missing || cache_missing)) {
-        int err = 0;
-        if (options.saveParamsFile && options.saveParamsCache) {
-            // Write sidecar and cache separately so a sidecar write failure is
-            // not masked by a successful cache write (ProcParamsWithSnapshots::
-            // save() combines two targets with bitwise AND).
-            const int err_sidecar = pparams.save(
-                cachemgr->getProgressListener(), options.getParamFile(fname));
-            const int err_cache = pparams.save(
-                cachemgr->getProgressListener(),
-                getCacheFileName("profiles", paramFileExtension));
-            err = (err_sidecar != 0 || err_cache != 0) ? 1 : 0;
-        } else {
-            err = pparams.save(
-                cachemgr->getProgressListener(),
-                options.saveParamsFile ? options.getParamFile(fname) : "",
-                options.saveParamsCache
-                    ? getCacheFileName("profiles", paramFileExtension)
-                    : "");
-        }
+        const int err = pparams.save(
+            cachemgr->getProgressListener(),
+            options.saveParamsFile ? options.getParamFile(fname) : "",
+            options.saveParamsCache
+                ? getCacheFileName("profiles", paramFileExtension)
+                : "");
         if (err == 0) {
             pparamsDirty_ = false;
         } else {
