@@ -31,15 +31,11 @@ from art_mcp.filmnegative import (
     check_matrix_coefficients,
     check_namicolor,
     check_namicolor_matrix_basis,
-    film_format_version,
-    film_version_edits,
     format_triple,
     is_legacy,
     parse_triple,
     picker_edits,
     profile_version,
-    read_cineon_reference_white,
-    read_fit_base_anchor,
     read_matrix_field,
     read_triple_field,
 )
@@ -347,8 +343,7 @@ class WorkingChanges:
                 check_legacy(tool, self.profile.get(group), profile_version(self.profile))
                 check_namicolor(tool, self.profile.get(group))
                 check_matrix_coefficients(tool, self.profile.get(group))
-                mask_opt_in = check_namicolor_matrix_basis(tool, self.profile)
-                implied += film_version_edits(tool, self.profile, mask_opt_in)
+                check_namicolor_matrix_basis(tool, self.profile)
             values = {f: getattr(tool, f) for f in model.model_fields if getattr(tool, f) is not None}
             if not values:
                 continue
@@ -492,7 +487,7 @@ class WorkingChanges:
         return changed
 
     def partial_profile(self) -> KeyFile:
-        """Changed values, with Film Negative's version and range setting."""
+        """Changed values, with Film Negative's version when needed."""
         partial: KeyFile = {}
         regions_dropped = False
         for (group, key), loaded in self._loaded.items():
@@ -521,21 +516,13 @@ def _with_whole_regions(partial: KeyFile, profile: KeyFile, force: bool = False)
 
 
 def _with_film_compatibility(partial: KeyFile, profile: KeyFile) -> KeyFile:
-    """Keep Film Negative migrations and range in exported partials."""
+    """Keep upstream Film Negative version migrations in exported partials."""
     entries = partial.get(FILM_GROUP)
     if entries is None:
         return partial
-    fmt = film_format_version(profile)
-    if fmt is not None:
-        entries.setdefault("FormatVersion", str(fmt))
-    else:
-        version = ppversion_of(profile)
-        if version is not None and (version < PPVERSION or 1046 <= version <= 1064):
-            partial.setdefault(VERSION_GROUP, {})["Version"] = str(version)
-    if "Method" in entries and "CineonReferenceWhite" not in entries:
-        entries["CineonReferenceWhite"] = read_cineon_reference_white(profile)
-    if "Method" in entries and "NamiColorFitBaseAnchor" not in entries:
-        entries["NamiColorFitBaseAnchor"] = read_fit_base_anchor(profile)
+    version = ppversion_of(profile)
+    if version is not None and version < PPVERSION:
+        partial.setdefault(VERSION_GROUP, {})["Version"] = str(version)
     return partial
 
 
@@ -548,7 +535,7 @@ def partial_vs_default(profile: KeyFile, default: KeyFile) -> KeyFile:
     left out; so is one only the default has (a partial profile can't unset a
     key, and the target image's own value is its default anyway); a key only
     ``profile`` has counts as different. Old Film Negative values retain their
-    version-dependent migrations, and range setting."""
+    version-dependent migrations."""
     partial: KeyFile = {}
     for group, entries in profile.items():
         if group == VERSION_GROUP:
@@ -557,10 +544,6 @@ def partial_vs_default(profile: KeyFile, default: KeyFile) -> KeyFile:
         for key, value in entries.items():
             if was.get(key) != value:
                 partial.setdefault(group, {})[key] = value
-    if FILM_GROUP in profile and read_cineon_reference_white(profile) != read_cineon_reference_white(default):
-        partial.setdefault(FILM_GROUP, {})["CineonReferenceWhite"] = read_cineon_reference_white(profile)
-    if FILM_GROUP in profile and read_fit_base_anchor(profile) != read_fit_base_anchor(default):
-        partial.setdefault(FILM_GROUP, {})["NamiColorFitBaseAnchor"] = read_fit_base_anchor(profile)
     return _with_film_compatibility(_with_whole_regions(partial, profile), profile)
 
 
@@ -617,11 +600,8 @@ def typed_adjustments(profile: KeyFile) -> tuple[dict[str, dict[str, Any]], set[
             typed[name], cc_consumed = read_color_correction(entries)
             consumed |= cc_consumed
             continue
-        if name == "film_negative":
-            if is_legacy(entries, profile_version(profile)):
-                continue  # legacy forms stay raw
-            if "FormatVersion" in entries:
-                consumed.add((group, "FormatVersion"))
+        if name == "film_negative" and is_legacy(entries, profile_version(profile)):
+            continue  # legacy forms stay raw
         values: dict[str, Any] = {}
         for field, info in model.model_fields.items():
             extra = info.json_schema_extra
@@ -651,12 +631,6 @@ def typed_adjustments(profile: KeyFile) -> tuple[dict[str, dict[str, Any]], set[
                     consumed.add((field_grp, key))
                 continue
             if stored is None:
-                if name == "film_negative" and field == "cineon_reference_white":
-                    values[field] = float(read_cineon_reference_white(profile))
-                    continue
-                if name == "film_negative" and field == "fit_base_anchor":
-                    values[field] = read_fit_base_anchor(profile)
-                    continue
                 source = extra.get("default_from")
                 if source is None:
                     values[field] = extra["art_default"]

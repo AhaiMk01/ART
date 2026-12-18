@@ -2,9 +2,8 @@
 reference-picker rule and the estimate of ART's channel medians (spec
 Appendix A).
 
-Pure code: sampling is injected (a ``Sampler``), so nothing here runs art-cli
-or talks to ART; the servers pass their own (Render: art-cli ``-x``, Live: the
-channel's ``sample_spots`` op).
+Pure code: sampling is injected (a ``Sampler``), so nothing here runs libART
+or talks to ART; callers pass their own spot sampler.
 
 ART's maths (``src/engine/filmnegativeproc.cc``, ``doProcess``): per channel
 ``out = min(mult * in ^ exp, 65535)`` with ``exp = -(green_exponent * (red_ratio,
@@ -38,7 +37,7 @@ BORDER_PERCENT = 20
 """ART's median border cut (``getMedians(input, 20)``)."""
 SPOT_SIZE = 64
 SAMPLE_BATCH = 16
-"""Spots per sampling run (``MAX_SPOTS``, the most one ``art-cli -x`` or channel request takes)."""
+"""Spots per sampling run (``MAX_SPOTS``, the most one ``sample-spots`` request takes)."""
 
 Triple = tuple[float, float, float]
 Group = dict[str, str]
@@ -89,39 +88,6 @@ def profile_version(profile: KeyFile) -> int | None:
     return int(text) if text.isdigit() else None
 
 
-def film_format_version(profile: KeyFile) -> int | None:
-    """The stored ``[Film Negative] FormatVersion``, or None if absent/unreadable."""
-    text = (profile.get(GROUP) or {}).get("FormatVersion", "")
-    return int(text) if text.isdigit() else None
-
-
-def film_has_v1046_fields(profile: KeyFile) -> bool:
-    """Whether ART reads FilmType/Matrix*/CalibrationNote from ``profile``."""
-    fmt = film_format_version(profile)
-    if fmt is not None:
-        return fmt >= 1
-    version = profile_version(profile)
-    return version is None or version >= 1046
-
-
-def film_supports_namicolor_mask(profile: KeyFile) -> bool:
-    """Whether ART keeps a non-identity NamiColor MatrixPreset (else resets to Identity)."""
-    fmt = film_format_version(profile)
-    if fmt is not None:
-        return fmt >= 1
-    version = profile_version(profile)
-    return version is None or 1055 <= version <= 1064
-
-
-def film_has_white_09_default(profile: KeyFile) -> bool:
-    """Whether missing CineonReferenceWhite/NamiColorFitBaseAnchor default to 0.9/code95."""
-    fmt = film_format_version(profile)
-    if fmt is not None:
-        return fmt >= 1
-    version = profile_version(profile)
-    return version is None or 1058 <= version <= 1064
-
-
 def is_legacy(entries: Group, version: int | None = None) -> bool:
     """An active power-law profile whose references ART upgrades from V1/V2.
     Other methods retain this compatibility data inactive. Below Version 1039
@@ -156,71 +122,6 @@ def exponents(entries: Group) -> Triple:
 
 def read_color_space(entries: Group) -> str:
     return "input" if entries.get("ColorSpace") == "0" else "working"
-
-
-def read_cineon_reference_white(profile: KeyFile) -> str:
-    """The stored W, or ART's version-aware default for a missing key."""
-    entries = profile.get(GROUP) or {}
-    if "CineonReferenceWhite" in entries:
-        return entries["CineonReferenceWhite"]
-    return "0.9" if film_has_white_09_default(profile) else "1"
-
-
-def read_fit_base_anchor(profile: KeyFile) -> str:
-    """The stored anchor, or ART's version-aware default for a missing key."""
-    entries = profile.get(GROUP) or {}
-    if "NamiColorFitBaseAnchor" in entries:
-        return entries["NamiColorFitBaseAnchor"]
-    return "code95" if film_has_white_09_default(profile) else "legacy"
-
-
-_V1046_FIELDS = (
-    "film_type",
-    "matrix_preset",
-    "matrix",
-    "matrix_basis",
-    "calibration_note",
-)
-"""Fields whose keys ART reads only when FormatVersion >= 1 or Version >= 1046."""
-
-
-def film_version_edits(tool: FilmNegative, profile: KeyFile, mask_opt_in: bool) -> list[RawEdit]:
-    """The implied edits of a film-negative request. [Version] is never raised:
-    it decides how ART migrates every other tool. Keys ART only reads at a
-    newer Version / FormatVersion make the edit refuse instead, until ART has
-    re-saved the sidecar."""
-    entries = profile.get(GROUP) or {}
-    version = profile_version(profile)
-    fmt = film_format_version(profile)
-    if version is not None or fmt is not None:
-        resave = "open and re-save the sidecar in ART (which migrates it), then retry"
-        label = f"FormatVersion {fmt}" if fmt is not None else f"Version {version}"
-        gated = [f for f in _V1046_FIELDS if getattr(tool, f) is not None]
-        if not film_has_v1046_fields(profile) and gated:
-            raise AdjustmentError(
-                "out_of_range",
-                f"film_negative: this sidecar is {label}; ART ignores "
-                f"{', '.join(gated)} below Version 1046. {resave}",
-            )
-        if not film_supports_namicolor_mask(profile) and mask_opt_in:
-            raise AdjustmentError(
-                "out_of_range",
-                f"film_negative: this sidecar is {label}; ART resets a "
-                f"NamiColor matrix preset to Identity below Version 1055 / FormatVersion 1. {resave}",
-            )
-        if (
-            not film_has_white_09_default(profile)
-            and tool.namicolor_fit_base
-            and tool.fit_base_anchor is None
-            and "NamiColorFitBaseAnchor" not in entries
-        ):
-            raise AdjustmentError(
-                "out_of_range",
-                f"film_negative: this sidecar is {label}; ART reads namicolor_fit_base "
-                f"as the legacy 93/1023 map below Version 1058 / FormatVersion 1, "
-                f"not the code 95 anchor. {resave}",
-            )
-    return []
 
 
 IDENTITY_MATRIX = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
@@ -360,18 +261,11 @@ def check_matrix_coefficients(tool: FilmNegative, entries: Group | None) -> None
     )
 
 
-def check_namicolor_matrix_basis(tool: FilmNegative, profile: KeyFile) -> bool:
-    """Validate the known binding fields; ART checks source identity and ICC content.
-    Return whether this request intentionally opts in to the active mask."""
+def check_namicolor_matrix_basis(tool: FilmNegative, profile: KeyFile) -> None:
+    """Validate the known binding fields; ART checks source identity and ICC content."""
     entries = profile.get(GROUP) or {}
     if _method_name(tool, entries) != "namicolor" or _preset_name(tool, entries) == "identity":
-        return False
-    opted_in = any(
-        getattr(tool, name) is not None
-        for name in ("matrix_preset", "matrix", "matrix_basis")
-    )
-    if not film_supports_namicolor_mask(profile) and not opted_in:
-        return False  # ART will migrate this old dormant preset to Identity.
+        return
     if _preset_name(tool, entries) == "custom":
         matrix = tool.matrix if tool.matrix is not None else read_matrix_field(entries.get("Matrix"))
         if matrix is None or len(matrix) != 9 or any(not math.isfinite(value) for value in matrix):
@@ -380,7 +274,6 @@ def check_namicolor_matrix_basis(tool: FilmNegative, profile: KeyFile) -> bool:
                 "film_negative: custom NamiColor matrix must be nine finite coefficients",
             )
     check_matrix_binding(tool, profile, entries)
-    return opted_in
 
 
 def check_matrix_binding(tool: FilmNegative, profile: KeyFile, entries: Group) -> None:

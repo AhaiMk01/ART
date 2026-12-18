@@ -1521,13 +1521,6 @@ struct RAWParams {
  * Parameters of film negative
  */
 struct FilmNegativeParams {
-    // Tool-local format version saved as [Film Negative] FormatVersion,
-    // decoupled from upstream's global PPVERSION:
-    //   1: CineonReferenceWhite default 0.9, NamiColorFitBaseAnchor default
-    //      code95, and NamiColor MatrixPreset enabled (legacy fork 1058..1064)
-    //   2: TransmissionFloor default 1/65535 (legacy fork 1060..1064)
-    static constexpr int kFormatVersion = 2;
-
     bool enabled;
 
     enum class Method { POWER_LAW = 0, NAMICOLOR };
@@ -1573,12 +1566,11 @@ struct FilmNegativeParams {
     std::array<double, 3> namicolorShift;
     bool namicolorFitBase;
     // Lowest transmission (1 = full scale) taken before the log in NamiColor:
-    // one 16-bit code by default (FormatVersion >= 2 or legacy fork
-    // 1060..1064). Older sidecars without the key load 1e-10.
+    // one 16-bit code by default.
     double transmissionFloor;
     // Veiling light / flare per channel: linear transmission fraction of full
     // scale (1 = 65535), 0..0.5, subtracted from the normalised, input-
-    // linearised transmission before the log in Density and NamiColor.
+    // linearised transmission before the log in NamiColor.
     // Power-law ignores it. 0 is no correction.
     std::array<double, 3> flare;
     // NamiColor FitBase mapping of normalized q (0 = film base, 1 = top):
@@ -1596,8 +1588,7 @@ struct FilmNegativeParams {
 
 
     // Linear value encoded as Cineon code 685 (default 0.9 = 90% diffuse
-    // white for FormatVersion >= 1 or legacy fork 1058..1064; older sidecars
-    // without the key load 1.0). One shared scale for the NamiColor decode.
+    // white). One shared scale for the NamiColor decode.
     double cineonReferenceWhite;
     static std::array<double, 9> identityMatrix();
     static std::array<double, 9> statusMReferenceMatrix();

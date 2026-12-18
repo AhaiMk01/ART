@@ -23,7 +23,7 @@ from PIL import Image
 from art_mcp import artdir, keyfile, metadata
 from art_mcp.backend import LibArtBackend
 from art_mcp.profile import WorkingChanges
-from art_mcp.schema import AdjustmentError, parse_adjustments
+from art_mcp.schema import parse_adjustments
 
 CLI = None
 if os.environ.get("ART_DIR"):
@@ -160,29 +160,28 @@ def test_namicolor_rejects_an_invalid_denominator_in_a_sidecar(tmp_path, scan, b
     assert not (tmp_path / "invalid-namicolor.jpg").exists()
 
 
-def test_transmission_floor_keeps_black_raw_values_finite_on_new_profiles(tmp_path, base):
-    # Raw values at black (dense lamps) under a steep fit: the 1e-10 floor of
-    # sidecars before 1060 decodes them past float range; one 16-bit code does not.
+def test_transmission_floor_keeps_black_raw_values_finite_by_default(tmp_path, base):
+    # Raw values at black (dense lamps) under a steep fit: the default 1/65535
+    # floor keeps them finite, while an explicit tiny floor (1e-10) overflows.
     black = tmp_path / "black.tif"
     Image.new("RGB", (32, 32), (0, 0, 0)).save(black)
     profile = film(base, method="namicolor", namicolor_input_gain=1, namicolor_gain=[0.218, 0.218, 0.218])
+    profile["Film Negative"].pop("TransmissionFloor", None)
     result, written = render(tmp_path, black, profile, "floor-new")
     assert result.returncode == 0, result.stdout + result.stderr
     assert written["Version"]["Version"] == "1047"
-    assert written["Film Negative"]["FormatVersion"] == "2"
+    assert "FormatVersion" not in written["Film Negative"]
     assert float(written["Film Negative"]["TransmissionFloor"]) == pytest.approx(1 / 65535)
 
-    old = copy.deepcopy(profile)
-    old["Version"]["Version"] = "1059"
-    old["Film Negative"].pop("FormatVersion", None)
-    old["Film Negative"].pop("TransmissionFloor", None)
-    result, _ = render(tmp_path, black, old, "floor-old")
+    tiny = copy.deepcopy(profile)
+    tiny["Film Negative"]["TransmissionFloor"] = "1e-10"
+    result, _ = render(tmp_path, black, tiny, "floor-tiny")
     assert result.returncode != 0
     assert "non-finite" in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("film_type", ["negative", "reversal"])
-def test_namicolor_identity_is_exact_and_old_dormant_masks_migrate(tmp_path, scan, base, film_type):
+def test_namicolor_identity_is_exact(tmp_path, scan, base, film_type):
     identity = film(
         base, method="namicolor", film_type=film_type,
         namicolor_input_gain=0.2, namicolor_master_shift=-0.35,
@@ -205,23 +204,6 @@ def test_namicolor_identity_is_exact_and_old_dormant_masks_migrate(tmp_path, sca
     result, _ = render(tmp_path, scan, custom_identity, "mask-custom-identity")
     assert result.returncode == 0, result.stdout + result.stderr
     assert pixels(tmp_path / "mask-custom-identity.jpg") == expected
-
-    for preset in ("custom", "status_m_reference"):
-        old = keyfile.loads(keyfile.dumps(identity))
-        old["Version"]["Version"] = "1054"
-        old["Film Negative"].pop("FormatVersion", None)
-        retained = "1;0.4;0;0;1;0;0;0;1;"
-        old["Film Negative"].update({
-            "MatrixPreset": preset, "Matrix": retained,
-            "MatrixBasis": "old incompatible basis", "CalibrationNote": "retained calibration provenance",
-        })
-        result, loaded = render(tmp_path, scan, old, f"old-mask-{preset}")
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert pixels(tmp_path / f"old-mask-{preset}.jpg") == expected
-        assert loaded["Film Negative"]["MatrixPreset"] == "identity"
-        assert numbers(loaded["Film Negative"]["Matrix"]) == numbers(retained)
-        assert loaded["Film Negative"]["MatrixBasis"] == "old incompatible basis"
-        assert loaded["Film Negative"]["CalibrationNote"] == "retained calibration provenance"
 
 
 @pytest.mark.parametrize("basis", [
@@ -301,17 +283,11 @@ def test_real_raw_namicolor_typed_mask_changes_pixels_and_identity_preserves_the
     result, _ = render(tmp_path, raw, custom_identity, "raw-custom-identity")
     assert result.returncode == 0, result.stdout + result.stderr
     assert pixels(tmp_path / "raw-custom-identity.jpg") == expected
-    custom_identity["Version"]["Version"] = "1054"
-    custom_identity["Film Negative"].pop("FormatVersion", None)
     request = parse_adjustments({"film_negative": {
         "matrix": [1, 0.4, 0, 0, 1, 0, 0, -0.3, 1],
     }})
-    with pytest.raises(AdjustmentError, match="below Version 1055"):
-        WorkingChanges(custom_identity).edit(request, [])
-    custom_identity["Version"]["Version"] = "1055"
     changes = WorkingChanges(custom_identity)
     changes.edit(request, [])
-    assert changes.profile["Version"]["Version"] == "1055"
     result, _ = render(tmp_path, raw, changes.profile, "raw-mixed")
     assert result.returncode == 0, result.stdout + result.stderr
     assert pixels(tmp_path / "raw-mixed.jpg") != expected
@@ -326,20 +302,16 @@ def _unit_white_profile(base, version=None, **fields):
     )
     profile["Exposure"]["Enabled"] = "false"
     profile["Color Management"].update({"WorkingProfile": "sRGB", "OutputProfile": "(none)"})
-    if version is not None:  # an older sidecar: ART reads the missing keys by its version
+    if version is not None:
         profile["Version"]["Version"] = str(version)
-        for key in ("FormatVersion", "CineonReferenceWhite", "NamiColorFitBaseAnchor"):
+        for key in ("CineonReferenceWhite", "NamiColorFitBaseAnchor"):
             profile["Film Negative"].pop(key, None)
     return profile
 
 
-@pytest.mark.parametrize(
-    ("version", "white"),
-    [(None, 0.9), (1058, 0.9), (1057, 1.0)],
-)
-def test_namicolor_code_685_decodes_to_the_default_reference_white(tmp_path, scan, base, version, white):
-    """New profiles: code 685 is 90% diffuse white (W 0.9). A sidecar below Version 1058
-    without the key keeps W 1 and renders as before."""
+@pytest.mark.parametrize("version", [None, 1045, 1047])
+def test_namicolor_code_685_decodes_to_the_default_reference_white(tmp_path, scan, base, version):
+    """Code 685 decodes to 90% diffuse white (W 0.9) when CineonReferenceWhite is omitted."""
     profile = _unit_white_profile(base, version)
     arp = tmp_path / "white.arp"
     arp.write_text(keyfile.dumps(profile))
@@ -347,11 +319,11 @@ def test_namicolor_code_685_decodes_to_the_default_reference_white(tmp_path, sca
     result = run_cli(["-a", "-o", str(output), "-t", "-b32", "-p", str(arp), "-c", str(scan)], tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
     for pixel in tiff_rgb_samples(output):
-        assert pixel == pytest.approx([white] * 3, rel=2e-5)
+        assert pixel == pytest.approx([0.9] * 3, rel=2e-5)
 
 
-def test_an_explicit_reference_white_wins_on_an_old_sidecar(tmp_path, scan, base):
-    profile = _unit_white_profile(base, 1057)
+def test_an_explicit_reference_white_wins(tmp_path, scan, base):
+    profile = _unit_white_profile(base, 1045)
     profile["Film Negative"]["CineonReferenceWhite"] = "0.5"
     arp = tmp_path / "explicit-white.arp"
     arp.write_text(keyfile.dumps(profile))

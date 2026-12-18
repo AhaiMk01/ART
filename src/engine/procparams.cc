@@ -3256,10 +3256,6 @@ bool filmNegativeMissingMethodSelectsPowerLaw(const KF &keyFile)
         keyFile.has_key("Film Negative", "Method")) {
         return false;
     }
-    if (keyFile.has_key("Film Negative", "FormatVersion") &&
-        keyFile.get_integer("Film Negative", "FormatVersion") >= 1) {
-        return false;
-    }
     if (!keyFile.has_group("Version") ||
         !keyFile.has_key("Version", "Version")) {
         return true;
@@ -4271,8 +4267,6 @@ int ProcParams::save(ProgressListener *pl, bool save_general, KeyFile &keyFile,
 
         // Film negative
         if (RELEVANT_(filmNegative)) {
-            saveToKeyfile("Film Negative", "FormatVersion",
-                          int(FilmNegativeParams::kFormatVersion), keyFile);
             saveToKeyfile("Film Negative", "Enabled", filmNegative.enabled,
                           keyFile);
             saveToKeyfile(
@@ -4602,7 +4596,6 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
         Glib::ustring basedir = Glib::path_get_dirname(fname);
         bool filmNegIdError = false;
 
-        bool hasPpVersion = !load_general;
         if (load_general) {
             ppVersion = PPVERSION;
             appVersion = ART_VERSION;
@@ -4614,7 +4607,6 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
 
                 if (keyFile.has_key("Version", "Version")) {
                     ppVersion = keyFile.get_integer("Version", "Version");
-                    hasPpVersion = true;
                 }
             }
 
@@ -5222,14 +5214,8 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                               textureBoost.selectedRegion);
         }
 
-        // Upstream renamed FattalToneMapping -> DynamicRangeCompression in
-        // 1046, which collided with legacy fork sidecars 1046-1061 (which still
-        // wrote FattalToneMapping). Looking up the group by name handles both
-        // upstream (< 1046 and >= 1046) and legacy fork sidecars safely.
         const auto drcomp_name =
-            keyFile.has_group("DynamicRangeCompression")
-                ? "DynamicRangeCompression"
-                : "FattalToneMapping";
+            ppVersion < 1046 ? "FattalToneMapping" : "DynamicRangeCompression";
         if (keyFile.has_group(drcomp_name) && RELEVANT_(drcompression)) {
             assignFromKeyfile(keyFile, drcomp_name, "Enabled",
                               drcompression.enabled);
@@ -6587,51 +6573,29 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
         }
 
         if (keyFile.has_group("Film Negative") && RELEVANT_(filmNegative)) {
-            int fnFormatVersion = 0;
-            const bool hasFnFormatVersion = assignFromKeyfile(
-                keyFile, "Film Negative", "FormatVersion", fnFormatVersion);
-            // A versionless profile (neither FormatVersion nor [Version]
-            // Version) is treated as current, matching ppVersion = PPVERSION.
-            if (!hasFnFormatVersion && !hasPpVersion) {
-                fnFormatVersion = FilmNegativeParams::kFormatVersion;
-            }
-            const bool fnLegacyForkRange =
-                !hasFnFormatVersion && ppVersion >= 1046 && ppVersion <= 1064;
-            const bool fnHasTransmissionFloorDefault =
-                fnFormatVersion >= 2 ||
-                (fnLegacyForkRange && ppVersion >= 1060);
-            const bool fnHasWhite09Default =
-                fnFormatVersion >= 1 ||
-                (fnLegacyForkRange && ppVersion >= 1058);
-            const bool fnSupportsNamiColorMask =
-                fnFormatVersion >= 1 ||
-                (fnLegacyForkRange && ppVersion >= 1055);
             const bool replaceFilmMethod =
                 keyFile.has_key("Film Negative", "Method") ||
                 filmNegativeMissingMethodSelectsPowerLaw(keyFile);
             if (replaceFilmMethod) {
-            filmNegative.namicolorInputGain = 1.0;
-            filmNegative.namicolorMasterGain = 0.0;
-            filmNegative.namicolorMasterShift = 0.0;
-            filmNegative.namicolorBlack = {{0.0, 0.0, 0.0}};
-            filmNegative.namicolorGain = {{0.0, 0.0, 0.0}};
-            filmNegative.namicolorShift = {{0.0, 0.0, 0.0}};
-            filmNegative.namicolorFitBase = false;
+                filmNegative.namicolorInputGain = 1.0;
+                filmNegative.namicolorMasterGain = 0.0;
+                filmNegative.namicolorMasterShift = 0.0;
+                filmNegative.namicolorBlack = {{0.0, 0.0, 0.0}};
+                filmNegative.namicolorGain = {{0.0, 0.0, 0.0}};
+                filmNegative.namicolorShift = {{0.0, 0.0, 0.0}};
+                filmNegative.namicolorFitBase = false;
+                filmNegative.transmissionFloor = 1.0 / 65535.0;
+                filmNegative.namicolorFitBaseAnchor =
+                    FilmNegativeParams::FitBaseAnchor::CODE95;
+                filmNegative.cineonReferenceWhite = 0.9;
             }
             assignFromKeyfile(keyFile, "Film Negative", "NamiColorInputGain", filmNegative.namicolorInputGain);
             assignFromKeyfile(keyFile, "Film Negative", "NamiColorMasterGain", filmNegative.namicolorMasterGain);
             assignFromKeyfile(keyFile, "Film Negative", "NamiColorMasterShift", filmNegative.namicolorMasterShift);
             assignFromKeyfile(keyFile, "Film Negative", "NamiColorFitBase", filmNegative.namicolorFitBase);
-            if (!assignFromKeyfile(keyFile, "Film Negative",
-                                   "TransmissionFloor",
-                                   filmNegative.transmissionFloor) &&
-                replaceFilmMethod) {
-                // Old sidecars keep the 1e-10 floor they rendered with.
-                filmNegative.transmissionFloor =
-                    fnHasTransmissionFloorDefault ? 1.0 / 65535.0 : 1e-10;
-            }
+            assignFromKeyfile(keyFile, "Film Negative", "TransmissionFloor",
+                              filmNegative.transmissionFloor);
             {
-                // Not version-gated: absent means no veiling light.
                 std::vector<double> values;
                 NumberList list = {values};
                 if (assignFromKeyfile(keyFile, "Film Negative", "Flare",
@@ -6657,13 +6621,6 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                                            ids, 2, 1)) {
                         filmNegIdError = true;
                     }
-                } else if (replaceFilmMethod) {
-                    // Old sidecars keep the 93/1023 lift; partials without
-                    // the key and without a method do not change the anchor.
-                    filmNegative.namicolorFitBaseAnchor =
-                        fnHasWhite09Default
-                            ? FilmNegativeParams::FitBaseAnchor::CODE95
-                            : FilmNegativeParams::FitBaseAnchor::LEGACY;
                 }
             }
             const char *const namiKeys[] = {"NamiColorBlack", "NamiColorGain", "NamiColorShift"};
@@ -6776,25 +6733,25 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                 }
             }
 
-            if (fnFormatVersion >= 1 || ppVersion >= 1046) {
-                {
-                    Glib::ustring s;
-                    if (assignFromKeyfile(keyFile, "Film Negative", "FilmType",
-                                          s)) {
-                        const FilmNegId filmTypeIds[] = {
-                            {"negative", 0},
-                            {"reversal", 1},
-                        };
-                        if (!assignFilmNegEnum(s, filmNegative.filmType, keyFile,
-                                               "FilmType", filmTypeIds, 2, 1)) {
-                            filmNegIdError = true;
-                        }
+            {
+                Glib::ustring s;
+                if (assignFromKeyfile(keyFile, "Film Negative", "FilmType",
+                                      s)) {
+                    const FilmNegId filmTypeIds[] = {
+                        {"negative", 0},
+                        {"reversal", 1},
+                    };
+                    if (!assignFilmNegEnum(s, filmNegative.filmType, keyFile,
+                                           "FilmType", filmTypeIds, 2, 1)) {
+                        filmNegIdError = true;
                     }
                 }
+            }
 
-                // NumberList: a std::vector<double> would be passed through
-                // sanitizeCurve, which turns a short list into a linear
-                // curve and then fails the size check.
+            // NumberList: a std::vector<double> would be passed through
+            // sanitizeCurve, which turns a short list into a linear
+            // curve and then fails the size check.
+            {
                 std::vector<double> v;
                 NumberList list = {v};
                 {
@@ -6810,12 +6767,6 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                                                keyFile, "MatrixPreset",
                                                presetIds, 3, 2)) {
                             filmNegIdError = true;
-                        } else if (!fnSupportsNamiColorMask &&
-                                   filmNegative.method ==
-                                       FilmNegativeParams::Method::NAMICOLOR) {
-                            // Older NamiColor profiles never applied this preset.
-                            filmNegative.matrixPreset =
-                                FilmNegativeParams::IDENTITY;
                         }
                     }
                 }
@@ -6837,21 +6788,11 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                 assignFromKeyfile(keyFile, "Film Negative", "CalibrationNote",
                                   filmNegative.calibrationNote);
             }
-            // Missing key keeps the default (1). Present on any version so a
-            // partial profile is not dropped when Version was not bumped.
             assignFromKeyfile(keyFile, "Film Negative", "InputGamma",
                               filmNegative.inputGamma);
-            if (!assignFromKeyfile(keyFile, "Film Negative",
-                                   "CineonReferenceWhite",
-                                   filmNegative.cineonReferenceWhite) &&
-                replaceFilmMethod) {
-                // FormatVersion >= 1 (and legacy fork 1058..1064) default
-                // W = 0.9; older sidecars without the key keep W = 1.0 (code
-                // 685 = linear 1). Explicit values always win; unrelated
-                // partials keep W.
-                filmNegative.cineonReferenceWhite =
-                    fnHasWhite09Default ? 0.9 : 1.0;
-            }
+            assignFromKeyfile(keyFile, "Film Negative",
+                              "CineonReferenceWhite",
+                              filmNegative.cineonReferenceWhite);
             if (filmNegative.cineonReferenceWhite < 1e-6) {
                 filmNegative.cineonReferenceWhite = 1e-6;
             } else if (filmNegative.cineonReferenceWhite > 1e6) {
@@ -7128,10 +7069,43 @@ bool KeyFilePartialProfile::applyTo(ProcParams &pp) const
             !given.load_from_data(data_)) {
             return false;
         }
+        const bool givenHasDrc = given.has_group("DynamicRangeCompression");
+        const bool givenHasFattal = given.has_group("FattalToneMapping");
+        int givenVer = PPVERSION;
+        if (given.has_group("Version") &&
+            given.has_key("Version", "Version")) {
+            givenVer = given.get_integer("Version", "Version");
+        }
+        const Glib::ustring givenDrcActive =
+            givenVer < 1046 ? "FattalToneMapping" : "DynamicRangeCompression";
         for (const Glib::ustring &group : given.get_groups()) {
-            for (const Glib::ustring &key : given.get_keys(group)) {
-                merged.set_value(group, key, given.get_value(group, key));
+            if (givenHasDrc && givenHasFattal &&
+                (group == "DynamicRangeCompression" ||
+                 group == "FattalToneMapping") &&
+                group != givenDrcActive) {
+                continue;
             }
+            const Glib::ustring target =
+                group == "FattalToneMapping"
+                    ? Glib::ustring("DynamicRangeCompression")
+                    : group;
+            for (const Glib::ustring &key : given.get_keys(group)) {
+                merged.set_value(target, key, given.get_value(group, key));
+            }
+        }
+        int mergedVer = PPVERSION;
+        if (merged.has_group("Version") &&
+            merged.has_key("Version", "Version")) {
+            mergedVer = merged.get_integer("Version", "Version");
+        }
+        if (mergedVer < 1046 && merged.has_group("DynamicRangeCompression")) {
+            for (const Glib::ustring &key :
+                 merged.get_keys("DynamicRangeCompression")) {
+                merged.set_value(
+                    "FattalToneMapping", key,
+                    merged.get_value("DynamicRangeCompression", key));
+            }
+            merged.remove_group("DynamicRangeCompression");
         }
         // The saved profile already has Method. A pre-feature or versionless
         // partial with old keys and no Method must still select power_law

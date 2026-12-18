@@ -26,9 +26,6 @@ namespace art { namespace utils {
 
 // This number has to be incremented whenever the ARP file format is modified or
 // the behaviour of a tool changes
-// Fork note: [Film Negative] uses its own FormatVersion key (see
-// FilmNegativeParams::kFormatVersion in src/engine/procparams.h) rather than
-// bumping global PPVERSION, to avoid colliding with future upstream bumps.
 #define PPVERSION 1047
 
 /*
