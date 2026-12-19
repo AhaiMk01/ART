@@ -35,7 +35,9 @@ async def test_a_frames_crop_and_the_presets_keys_both_end_up_in_its_working_pro
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)
     preset = tmp_path / "group.arp"
-    preset.write_text("[Film Negative]\nRedRatio=1.3\nBlueRatio=0.8\n\n[Exposure]\nCompensation=0.5\n")
+    preset.write_text(
+        "[Film Negative]\nNamiColorInputGain=0.6\nBlackMode=open_linear\n\n[Exposure]\nCompensation=0.5\n"
+    )
     backend = LibArtBackend.from_art_dir(ART_DIR)
     server = build_server(
         backend,
@@ -64,7 +66,8 @@ async def test_a_frames_crop_and_the_presets_keys_both_end_up_in_its_working_pro
     assert {"Exposure", "Film Negative"} <= set(item["groups"])
     assert after["crop"] == before["crop"]  # the frame's own crop is still there
     assert after["crop"]["enabled"] is True and (after["crop"]["x"], after["crop"]["w"]) == (300, 2400)
-    assert after["film_negative"]["red_ratio"] == 1.3 and after["film_negative"]["blue_ratio"] == 0.8
+    assert after["film_negative"]["namicolor_input_gain"] == 0.6
+    assert after["film_negative"]["black_mode"] == "open_linear"
     assert after["exposure"]["compensation"] == 0.5
     # everything the preset doesn't mention is as it was
     unchanged = {k: v for k, v in before.items() if k not in ("film_negative", "exposure")}
