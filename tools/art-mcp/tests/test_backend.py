@@ -700,8 +700,8 @@ def test_wire_request_and_response_framing():
         read_wire_response(recv_multi, max_bytes=25)
 
 
-def test_win_unix_stream_setsockopt_check_and_single_monotonic_deadline(monkeypatch, tmp_path):
-    sock_path = tmp_path / "w.sock"
+def test_win_unix_stream_setsockopt_check_and_single_monotonic_deadline(monkeypatch):
+    sock_path = Path("w.sock")
 
     class _FakeWs2:
         def __init__(

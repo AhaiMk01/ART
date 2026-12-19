@@ -88,7 +88,7 @@ async def test_a_call_is_one_line_with_everything_the_summary_needs(server, imag
     assert set(line) == LINE_KEYS
     assert line["server"] == "art-render" and line["tool"] == "open_image"
     assert line["ok"] is True and line["error"] is None
-    assert line["args"] == {"path": str(image)}
+    assert line["args"] == shrink_args({"path": str(image)})
     assert line["result_chars"] == len(compact(opened.structured_content))
     assert line["images"] == 0 and line["in_flight"] == 1
     assert line["ms"] >= 0

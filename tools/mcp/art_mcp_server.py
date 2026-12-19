@@ -1030,15 +1030,44 @@ def t_sample_spots(a):
     stage = a.get("stage", "source")
     if stage not in ("source", "converted"):
         raise ArtError("`stage` must be 'source' or 'converted'")
-    coords = []
+    groups = {}
     for i, s in enumerate(spots):
         if not isinstance(s, dict) or not _is_int(s.get("x")) or not _is_int(s.get("y")):
             raise ArtError("spot %d must have integer x and y" % i)
-        coords.extend([s["x"], s["y"]])
-    args = ["sample-spots", size, space] + coords
-    if stage != "source":
-        args += ["--stage", stage]
-    return [text(json.dumps(run_cmd(*args), ensure_ascii=False, indent=1))]
+        sz = s.get("size", size)
+        if not _is_int(sz) or not (1 <= sz <= 256):
+            raise ArtError("spot %d `size` must be an integer from 1 to 256" % i)
+        groups.setdefault(sz, []).append((i, s["x"], s["y"]))
+    if len(groups) == 1:
+        sz, entries = next(iter(groups.items()))
+        coords = []
+        for _, x, y in entries:
+            coords.extend([x, y])
+        args = ["sample-spots", sz, space] + coords
+        if stage != "source":
+            args += ["--stage", stage]
+        return [text(json.dumps(run_cmd(*args), ensure_ascii=False, indent=1))]
+    merged = [None] * len(spots)
+    base_reply = None
+    for sz, entries in groups.items():
+        coords = []
+        for _, x, y in entries:
+            coords.extend([x, y])
+        args = ["sample-spots", sz, space] + coords
+        if stage != "source":
+            args += ["--stage", stage]
+        reply = run_cmd(*args)
+        if not isinstance(reply, dict) or not isinstance(reply.get("spots"), list) or len(reply["spots"]) != len(entries):
+            raise ArtError("unexpected sample-spots reply for size %d" % sz)
+        if base_reply is None:
+            base_reply = dict(reply)
+            base_reply.pop("size", None)
+        for (idx, _, _), spot_data in zip(entries, reply["spots"]):
+            item = dict(spot_data) if isinstance(spot_data, dict) else {"value": spot_data}
+            item["size"] = sz
+            merged[idx] = item
+    base_reply["spots"] = merged
+    return [text(json.dumps(base_reply, ensure_ascii=False, indent=1))]
 
 
 def _parse_region(region):
@@ -1104,12 +1133,14 @@ def t_queue_status(a):
 
 
 _FORK_TOOLS = [
-    ("art_sample_spots", "Sample linear RGB squares of the visible image (1..64 {x, y} "
-     "points in full-image pixels). space: 'working' (default), 'input', or 'camera'. "
+    ("art_sample_spots", "Sample linear RGB squares of the visible image (1..64 {x, y, size?} "
+     "points in full-image pixels; optional per-spot size overrides top-level size). "
+     "space: 'working' (default), 'input', or 'camera'. "
      "stage: 'source' (default, pre-inversion) or 'converted' (post film-negative conversion). "
      "Returns JSON spot values.",
      _obj({"spots": {"type": "array", "minItems": 1, "maxItems": 64,
-                     "items": _obj({"x": {"type": "integer"}, "y": {"type": "integer"}},
+                     "items": _obj({"x": {"type": "integer"}, "y": {"type": "integer"},
+                                    "size": {"type": "integer", "minimum": 1, "maximum": 256}},
                                    ["x", "y"])},
            "size": {"type": "integer", "minimum": 1, "maximum": 256, "default": 32},
            "space": {"type": "string", "enum": ["working", "input", "camera"],

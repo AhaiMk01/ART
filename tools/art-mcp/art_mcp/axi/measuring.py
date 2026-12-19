@@ -90,15 +90,34 @@ def scratch_session(session: Any, paths: list[str]) -> Any:
     )
 
 
-def channel_table(stats: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def channel_table(stats: dict[str, Any], include_histogram: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
     """Per-channel statistics as one table (percentiles as `p<rank>` columns),
     and the per-channel lists (`bins`, `histogram`) apart."""
     table, lists = [], {}
+    if isinstance(stats.get("channels"), list) and len(stats["channels"]) == 3:
+        for ch, values in zip(("r", "g", "b"), stats["channels"], strict=True):
+            if not isinstance(values, dict):
+                continue
+            row: dict[str, Any] = {"ch": ch}
+            for key, value in values.items():
+                if key == "hist":
+                    if include_histogram and isinstance(value, list):
+                        lists.setdefault("histogram", {})[ch] = value
+                elif isinstance(value, list):
+                    lists.setdefault(key, {})[ch] = value
+                else:
+                    row[key] = value
+            table.append(row)
+        rest = {k: v for k, v in stats.items() if k != "channels"}
+        if table:
+            columns = list(dict.fromkeys(k for row in table for k in row))
+            rest["channels"] = rows(table, columns)
+        return rest, lists
     for ch in ("r", "g", "b", "lum"):
         values = stats.get(ch)
         if not isinstance(values, dict):
             continue
-        row: dict[str, Any] = {"ch": ch}
+        row = {"ch": ch}
         for key, value in values.items():
             if key == "percentiles":
                 row.update({f"p{rank}": v for rank, v in value.items()})
@@ -139,6 +158,22 @@ def image_row(stats: dict[str, Any]) -> dict[str, Any]:
     for ch in ("r", "g", "b"):
         row[f"p99.9_{ch}"] = stats.get(ch, {}).get("percentiles", {}).get("99.9")
     row["p50_lum"] = stats.get("lum", {}).get("percentiles", {}).get("50")
+    return row
+
+
+def stage_row(stats: dict[str, Any]) -> dict[str, Any]:
+    """One image's converted-stage statistics as one row."""
+    channels = stats.get("channels")
+    if not isinstance(channels, list) or len(channels) != 3:
+        return {}
+    row: dict[str, Any] = {}
+    for metric in ("p01", "p50", "p99"):
+        for ch, values in zip(("r", "g", "b"), channels, strict=True):
+            if isinstance(values, dict):
+                row[f"{metric}_{ch}"] = values.get(metric)
+    for count_key in ("below", "above", "nonfinite"):
+        vals = [v.get(count_key) for v in channels if isinstance(v, dict) and v.get(count_key) is not None]
+        row[count_key] = sum(vals) if vals else 0
     return row
 
 
@@ -223,7 +258,7 @@ def run_stats(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         return out
     if len(a.paths) == 1:
         stats = prune(call(lambda: measure(a.paths[0], None), a.paths[0]))
-        rest, lists = channel_table(stats)
+        rest, lists = channel_table(stats, include_histogram=a.histogram)
         return {"path": shown(a.paths[0]), **rest, **lists}
     batch = call(lambda: measure(None, a.paths))
     table = []
@@ -232,13 +267,15 @@ def run_stats(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         if item.error:
             row["error"] = item.error
         else:
-            row.update(image_row(prune(item.stats)))
+            item_stats = prune(item.stats)
+            row.update(stage_row(item_stats) if a.stage != "display" else image_row(item_stats))
         table.append(row)
     columns = list(dict.fromkeys(k for row in table for k in row))
     out = {**({"folder": folder} if folder else {}), "images": rows(table, columns), "failed": batch.failed}
-    for end in ("high", "low"):
-        clipped = [row["image"] for row in table if any(row.get(f"clipped_{end}_{c}") for c in "rgb")]
-        out[f"clipped_{end}"] = f"{len(clipped)} of {len(table)}" + (f": {' '.join(clipped)}" if clipped else "")
+    if a.stage == "display":
+        for end in ("high", "low"):
+            clipped = [row["image"] for row in table if any(row.get(f"clipped_{end}_{c}") for c in "rgb")]
+            out[f"clipped_{end}"] = f"{len(clipped)} of {len(table)}" + (f": {' '.join(clipped)}" if clipped else "")
     return out
 
 

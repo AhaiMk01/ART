@@ -114,6 +114,10 @@ def run_sheet(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
 
     if a.label and not a.record:
         raise UsageError("--label goes with --record", "art-axi sheet <path>... --record <folder> --label <name>")
+    if a.record:
+        record_dir = Path(a.record)
+        if not record_dir.exists():
+            record_dir.mkdir(parents=True, exist_ok=True)
     session = ctx.session()
     thumb = a.thumb or sheet_ops.DEFAULT_THUMB_SIZE
     result = call(

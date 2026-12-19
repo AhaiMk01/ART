@@ -871,3 +871,82 @@ def test_server_start_concurrent_calls_serialize_and_never_report_losing_pid(tmp
         finally:
             for s in servers:
                 s.stop()
+
+
+def test_stats_converted_single_and_batch(axi, tmp_path):
+    images = two_images(tmp_path)
+    axi("open", *images)
+
+    code, out = axi("stats", images[0], "--stage", "converted")
+    assert code == 0, out
+    assert "channels[3]{ch," in out
+    assert "histogram:" not in out
+
+    code, out_hist = axi("stats", images[0], "--stage", "converted", "--histogram")
+    assert code == 0, out_hist
+    assert "histogram:" in out_hist
+
+    code, out_batch = axi("stats", "--all", "--stage", "converted")
+    assert code == 0, out_batch
+    assert "p01_r,p01_g,p01_b,p50_r,p50_g,p50_b,p99_r,p99_g,p99_b,below,above,nonfinite" in out_batch
+    assert "null" not in out_batch
+    assert "clipped_high:" not in out_batch
+
+
+def test_sheet_record_creates_missing_folder(axi, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_REAL_JPEG", "1")
+    images = two_images(tmp_path)
+    work = tmp_path / "nested" / "passes"
+    assert not work.exists()
+    axi("open", *images)
+
+    code, out = axi("sheet", *images, "--record", work, "--label", "init")
+    assert code == 0, out
+    assert work.is_dir()
+    assert "pass: 1" in out
+
+
+def test_official_mcp_sample_spots_per_spot_size(monkeypatch):
+    import importlib.util
+    import json
+
+    mcp_path = Path(__file__).resolve().parents[2] / "mcp" / "art_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("art_mcp_server_test_mod", mcp_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    calls: list[tuple[object, ...]] = []
+
+    def fake_run_cmd(*args):
+        calls.append(args)
+        sz = args[1]
+        coords = args[3:]
+        if "--stage" in coords:
+            coords = coords[: coords.index("--stage")]
+        spots = [{"x": coords[i], "y": coords[i + 1], "avg": [sz, sz, sz]} for i in range(0, len(coords), 2)]
+        return {"width": 100, "height": 100, "size": sz, "spots": spots}
+
+    monkeypatch.setattr(mod, "run_cmd", fake_run_cmd)
+    res = mod.t_sample_spots(
+        {
+            "size": 32,
+            "space": "working",
+            "stage": "converted",
+            "spots": [
+                {"x": 10, "y": 20, "size": 16},
+                {"x": 30, "y": 40},
+                {"x": 50, "y": 60, "size": 16},
+            ],
+        }
+    )
+    payload = json.loads(res[0]["text"])
+    assert len(calls) == 2
+    assert calls[0] == ("sample-spots", 16, "working", 10, 20, 50, 60, "--stage", "converted")
+    assert calls[1] == ("sample-spots", 32, "working", 30, 40, "--stage", "converted")
+    assert "size" not in payload
+    assert [(s["x"], s["y"], s["size"]) for s in payload["spots"]] == [
+        (10, 20, 16),
+        (30, 40, 32),
+        (50, 60, 16),
+    ]
