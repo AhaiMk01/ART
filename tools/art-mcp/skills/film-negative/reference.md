@@ -534,9 +534,8 @@ unmoved.
    reads that LED more strongly.
 3. Apply the report's `set` values to the merged TIFF (the linear-scan recipe)
    and continue with Workflow A on `space="input"` samples, passing the
-   report's `basis` to `pooled_fit.py --basis`. If `art-axi open` exits without
-   output on the merged TIFF, run `art-axi server start` first. ART reads
-   negative values in a float TIFF as zero.
+   report's `basis` to `pooled_fit.py --basis`. ART reads negative values in a
+   float TIFF as zero.
 
 Each band keeps the level of its own exposure: the merged value is `b_j * t_j`
 with `b_j` the bare level of LED `j`. A `b_j` that is the same for every frame

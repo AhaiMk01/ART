@@ -144,6 +144,37 @@ def register_windows_dll_dirs(lib_path: Path | None, env: Mapping[str, str] = os
                 continue
 
 
+_crt_handler: Any = None
+
+
+def tolerate_invalid_crt_arguments() -> None:
+    """Have the C runtime report an invalid argument as an error instead of
+    ending the process (Windows only; no-op elsewhere).
+
+    ART's own executables get this from their MinGW start-up code, and ART
+    relies on it: for a file without a capture date it formats an all-zero
+    date. A Python process starts with the runtime's default, which
+    terminates the process without a message."""
+    global _crt_handler
+    if sys.platform != "win32":
+        return
+    with _dll_lock:
+        if _crt_handler is not None:
+            return
+        proto = ctypes.CFUNCTYPE(
+            None, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_size_t
+        )
+        handler = proto(lambda *_: None)
+        try:
+            crt = ctypes.CDLL("ucrtbase")
+            crt._set_invalid_parameter_handler.argtypes = [proto]
+            crt._set_invalid_parameter_handler.restype = ctypes.c_void_p
+            crt._set_invalid_parameter_handler(handler)
+        except (OSError, AttributeError):
+            return
+        _crt_handler = handler  # the runtime keeps the pointer: keep the callback alive
+
+
 _artlib_lock = threading.Lock()
 
 
@@ -294,6 +325,7 @@ class LibArtBackend:
             return self._engine_factory()
         if self._artlib is None:
             register_windows_dll_dirs(self.library)
+            tolerate_invalid_crt_arguments()
             self._artlib = load_artlib_module(self.library, self.data_dir)
         try:
             return self._artlib.Engine(

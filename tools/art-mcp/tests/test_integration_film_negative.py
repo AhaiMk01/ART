@@ -14,6 +14,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import zlib
 from pathlib import Path
 
@@ -44,6 +45,34 @@ def scan(tmp_path):
     path = tmp_path / "scan.tif"
     Image.new("RGB", (32, 32), (128, 128, 128)).save(path)
     return path
+
+
+def test_a_scan_without_a_capture_date_does_not_end_the_python_process(scan):
+    """ART formats an all-zero date for such a file. The C runtime of a Python
+    process answers that by ending the process, without a message, unless the
+    backend tells it to report an error as it does in ART's own executables."""
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from art_mcp.backend import LibArtBackend\n"
+        "backend = LibArtBackend.from_art_dir(None)\n"
+        "with backend.session(Path(sys.argv[1])) as art:\n"
+        "    art.run('open', sys.argv[1])\n"
+        "    art.run('get-metadata', '--no-makernotes', '--no-edits')\n"
+        "print('read')\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(scan)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=Path(__file__).parents[1],
+        check=False,
+    )
+
+    assert result.returncode == 0, result
+    assert result.stdout.strip() == "read"
 
 
 def render(tmp_path: Path, scan: Path, profile: dict, tag: str):
