@@ -950,3 +950,62 @@ def test_official_mcp_sample_spots_per_spot_size(monkeypatch):
         (30, 40, 32),
         (50, 60, 16),
     ]
+
+
+def test_axi_inspect_surfaces_embedded_icc_and_resolved_input_trc(axi, tmp_path, backend):
+    images = two_images(tmp_path)
+    backend.embedded_icc = True
+    backend.resolved_input_trc = "embedded_icc"
+    for img in images:
+        backend.metadata_by_path[str(img.resolve())] = {"Exif.Image.Make": "Nikon"}
+    axi("open", *images)
+
+    code, single = axi("inspect", images[0])
+    assert code == 0, single
+    assert "embedded_icc: true" in single
+    assert "resolved_input_trc: embedded_icc" in single
+
+    code, batch = axi("inspect", *images)
+    assert code == 0, batch
+    assert "embedded_icc" in batch and "resolved_input_trc" in batch
+    assert "true,embedded_icc" in batch
+
+
+def test_axi_stats_converted_surfaces_clipping_and_headroom_single_and_batch(axi, tmp_path, backend):
+    images = two_images(tmp_path)
+    backend.stage_stats_overrides = {
+        "film": "namicolor",
+        "any_above_one_frac": 0.045,
+        "all_above_one_frac": 0.012,
+        "pre_tone_any_above_one_frac": 0.08,
+        "pre_tone_all_above_one_frac": 0.025,
+        "channels": [
+            {"negative_frac": 0.01, "above_one_frac": 0.04, "floor_hit_frac": 0.001},
+            {"negative_frac": 0.0, "above_one_frac": 0.02, "floor_hit_frac": 0.0},
+            {"negative_frac": 0.02, "above_one_frac": 0.01, "floor_hit_frac": 0.002},
+        ],
+    }
+    axi("open", *images)
+
+    code, single = axi("stats", images[0], "--stage", "converted")
+    assert code == 0, single
+    for needle in (
+        "any_above_one_frac: 0.045",
+        "all_above_one_frac: 0.012",
+        "pre_tone_any_above_one_frac: 0.08",
+        "pre_tone_all_above_one_frac: 0.025",
+        "negative_frac,above_one_frac,floor_hit_frac",
+        "0.01,0.04,0.001",
+    ):
+        assert needle in single, (needle, single)
+
+    code, batch = axi("stats", "--all", "--stage", "converted")
+    assert code == 0, batch
+    for needle in (
+        "negative_frac_r,negative_frac_g,negative_frac_b",
+        "above_one_frac_r,above_one_frac_g,above_one_frac_b",
+        "floor_hit_frac_r,floor_hit_frac_g,floor_hit_frac_b",
+        "any_above_one_frac,all_above_one_frac,pre_tone_any_above_one_frac,pre_tone_all_above_one_frac",
+        "0.045,0.012,0.08,0.025",
+    ):
+        assert needle in batch, (needle, batch)

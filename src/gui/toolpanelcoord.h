@@ -312,8 +312,6 @@ public:
     bool hasEmbeddedFF() override;
 
     // FilmNegProvider interface
-    bool getFilmNegativeSpot(art::engine::Coord spot, int spotSize, RGB &refInput,
-                             RGB &refOutput) override;
     Glib::ustring getFilmNegativeSourceId() const override;
 
     // rotatelistener interface

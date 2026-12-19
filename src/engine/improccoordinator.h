@@ -133,7 +133,6 @@ protected:
     AutoContrastListener *xtransAutoContrastListener;
     FrameCountListener *frameCountListener;
     ImageTypeListener *imageTypeListener;
-    FilmNegListener *filmNegListener;
 
     AutoChromaListener *adnListener;
 
@@ -329,11 +328,6 @@ public:
         imageTypeListener = itl;
     }
 
-    void setFilmNegListener(FilmNegListener *fnl) override
-    {
-        filmNegListener = fnl;
-    }
-
     void setAutoLogListener(AutoLogListener *l) override
     {
         autoLogListener = l;
@@ -363,9 +357,6 @@ public:
     // returns true if some mask is being displayed on the image
     bool is_mask_image() const;
 
-    bool getFilmNegativeSpot(int x, int y, const int spotSize,
-                             FilmNegativeParams::RGB &refInput,
-                             FilmNegativeParams::RGB &refOutput);
     /** Samples spots (frame pixels) like the film negative pickers do, on
      * the current state. NOT_READY if no image is processed yet; for
      * OUT_OF_FRAME res.width/height are set. */

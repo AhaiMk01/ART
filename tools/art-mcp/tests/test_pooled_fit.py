@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from art_mcp.schema import parse_adjustments
+
 np = pytest.importorskip("numpy")
 
 SCRIPT = Path(__file__).parents[1] / "skills/film-negative/scripts/pooled_fit.py"
@@ -164,11 +166,15 @@ def test_fold_decodes_neutrals_to_equal_codes(tmp_path):
     r = run(tmp_path, roll(tmp_path, offs, s=s), "--green", f"{DEN_G},{S_G}", "--input-gain", str(GAIN))
     for f in offs:
         nc = r["frames"][f]["namicolor"]
+        parse_adjustments(r["frames"][f]["edit_profile"]["adjustments"])
         final = (r["frames"][f]["R"]["final"], r["frames"][f]["B"]["final"])
         for dg in (0.8, 1.5):  # a neutral at this scene density, as the scan records it
             D = np.array([K[0] * dg + final[0], dg, K[2] * dg + final[1]]) - math.log10(s.get(f, 1.0))
-            q = [(1 - GAIN * math.log10(16 * 10 ** (-D[c])) + nc["shift"][c]) / (1 - nc["gain"][c])
-                 for c in range(3)]
+            q = [
+                (1 - GAIN * math.log10(16 * 10 ** (-D[c])) + nc["namicolor_shift"][c])
+                / (1 - nc["namicolor_gain"][c])
+                for c in range(3)
+            ]
             assert q[0] == pytest.approx(q[1], abs=1e-9)
             assert q[2] == pytest.approx(q[1], abs=1e-9)
 
@@ -181,7 +187,10 @@ def test_default_input_gain_decodes_at_cineon_spacing(tmp_path, capsys):
         r = run(tmp_path, roll(tmp_path, offs), "--green", f"{den_g},{S_G}")
         nc = r["frames"]["00"]["namicolor"]
         g = pf.G_CINEON * den_g
-        q = [(1 - g * math.log10(16 * 10 ** (-D)) + nc["shift"][1]) / (1 - nc["gain"][1]) for D in (1.0, 2.0)]
+        q = [
+            (1 - g * math.log10(16 * 10 ** (-D)) + nc["namicolor_shift"][1]) / (1 - nc["namicolor_gain"][1])
+            for D in (1.0, 2.0)
+        ]
         assert 1023 * (q[1] - q[0]) == pytest.approx(500, abs=0.1)
     assert "WARNING" not in capsys.readouterr().out
     run(tmp_path, roll(tmp_path, offs), "--green", f"1,{S_G}", "--input-gain", "1")
@@ -189,16 +198,19 @@ def test_default_input_gain_decodes_at_cineon_spacing(tmp_path, capsys):
 
 
 def test_base_anchor_puts_the_film_base_at_cineon_black(tmp_path, capsys):
-    # --base-green sets s_G so the base decodes to code 95, for any frame's s;
-    # a neutral thinner than the base is flagged; the JSON is a full profile
+    # --base sets s_G so the base decodes to code 95, for any frame's s;
+    # a neutral thinner than the base is flagged; the JSON is a valid typed payload
     offs = {f"{i:02d}": (-0.1, 0.2) for i in range(4)}
     s = {"01": 2.0}
-    base_v = 65535 * 10 ** -0.35 * 2.0  # base at D' 0.35, sampled in frame 01 (s 2)
-    r = run(tmp_path, roll(tmp_path, offs, s=s), "--base", f"{base_v},{base_v},{base_v}", "--base-frame", "01")
+    # Base at D_G=0.35 on the neutral line, sampled in frame 01 (s=2)
+    base_d = np.array([K[0] * 0.35 - 0.1, 0.35, K[2] * 0.35 + 0.2]) - math.log10(2.0)
+    base_rgb = ",".join(str(float(v)) for v in lin(base_d))
+    r = run(tmp_path, roll(tmp_path, offs, s=s), "--base", base_rgb, "--base-frame", "01")
     nc = r["frames"]["00"]["namicolor"]
+    parse_adjustments(r["frames"]["00"]["edit_profile"]["adjustments"])
     g = nc["namicolor_input_gain"]
     assert g == pytest.approx(pf.G_CINEON) and nc["namicolor_fit_base"] is False
-    q_g = (1 - g * math.log10(16 * 10 ** -0.35) + nc["shift"][1]) / (1 - nc["gain"][1])
+    q_g = (1 - g * math.log10(16 * 10 ** -0.35) + nc["namicolor_shift"][1]) / (1 - nc["namicolor_gain"][1])
     assert 1023 * q_g == pytest.approx(95, abs=1e-6)
     assert "WARNING" not in capsys.readouterr().out
     run(tmp_path, roll(tmp_path, offs), "--base", ",".join([str(65535 * 10 ** -1.0)] * 3))

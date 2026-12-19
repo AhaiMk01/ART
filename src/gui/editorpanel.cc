@@ -1238,11 +1238,21 @@ bool EditorPanel::getInfoText(Glib::ustring &out)
         return false;
     }
     auto md = ipc->getInitialImage()->getMetaData();
+    auto *imgsrc = ipc->getInitialImage()->getImageSource();
+    if (!imgsrc) {
+        return false;
+    }
     int sw = 0, sh = 0;
-    ipc->getInitialImage()->getImageSource()->getFullSize(sw, sh);
+    imgsrc->getFullSize(sw, sh);
+    ProcParams params;
+    ipc->getParams(&params);
     out = Glib::ustring::compose("file: %1\n", fname);
     out += Glib::ustring::compose("is_raw: %1\n",
                                   openThm->getType() == FT_Raw ? "true" : "false");
+    out += Glib::ustring::compose("embedded_icc: %1\n",
+                                  imgsrc->hasEmbeddedICC() ? "true" : "false");
+    out += Glib::ustring::compose("resolved_input_trc: %1\n",
+                                  imgsrc->getResolvedInputTRC(params.icm));
     out += Glib::ustring::compose("source_width: %1\nsource_height: %2\n", sw, sh);
     out += Glib::ustring::compose("full_width: %1\nfull_height: %2\n",
                                   ipc->getFullWidth(), ipc->getFullHeight());

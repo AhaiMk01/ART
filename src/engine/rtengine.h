@@ -453,14 +453,6 @@ public:
     virtual void autoContrastChanged(double autoContrast) = 0;
 };
 
-class FilmNegListener {
-public:
-    virtual ~FilmNegListener() = default;
-    virtual void filmRefValuesChanged(
-        const procparams::FilmNegativeParams::RGB &refInput,
-        const procparams::FilmNegativeParams::RGB &refOutput) = 0;
-};
-
 /** This class represents a detailed part of the image (looking through a kind
  * of window). It can be created and destroyed with the appropriate members of
  * StagedImageProcessor. Several crops can be assigned to the same image.   */
@@ -609,7 +601,6 @@ public:
     virtual void setImageTypeListener(ImageTypeListener *l) = 0;
     virtual void setAutoLogListener(AutoLogListener *l) = 0;
     virtual void setAutoDeconvRadiusListener(AutoDeconvRadiusListener *l) = 0;
-    virtual void setFilmNegListener(FilmNegListener *l) = 0;
 
     virtual void setMonitorProfile(const Glib::ustring &monitorProfile,
                                    RenderingIntent intent) = 0;
@@ -760,7 +751,7 @@ struct SpotResult {
     int height = 0;
     std::vector<SpotSample> spots;
     SpotStage stage = SpotStage::SOURCE;
-    std::string film;  // CONVERTED: disabled|power_law|density|namicolor
+    std::string film;  // CONVERTED: disabled|namicolor
     double w = 0.0;    // CONVERTED: the Cineon reference white of the profile
     std::string error; // set when a spot is outside the frame or a stage fails
 };
@@ -796,6 +787,7 @@ struct StageStatsRequest {
 
 struct StageChannelStats {
     double min = 0, max = 0, mean = 0, p01 = 0, p50 = 0, p99 = 0;
+    double negativeFrac = 0.0, aboveOneFrac = 0.0, floorHitFrac = 0.0;
     long long below = 0, above = 0, nonfinite = 0;
     std::vector<long long> hist;
 };
@@ -806,6 +798,8 @@ struct StageStatsResult {
     int sourceWidth = 0, sourceHeight = 0;   // the cropped frame it came from
     double w = 0.0;                          // Cineon reference white used
     double lo = 0.0, hi = 0.0;               // histogram range
+    double anyAboveOneFrac = 0.0, allAboveOneFrac = 0.0;
+    double preToneAnyAboveOneFrac = 0.0, preToneAllAboveOneFrac = 0.0;
     std::string film;
     StageChannelStats ch[3];
     std::string error;

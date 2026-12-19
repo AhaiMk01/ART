@@ -179,25 +179,15 @@ public:
 
     virtual bool getDeconvAutoRadius(float *out = nullptr) { return false; }
 
-    virtual void
-    filmNegativeProcess(const procparams::FilmNegativeParams &params,
-                        std::array<float, 3> &filmBaseValues)
+    virtual bool hasEmbeddedICC() const { return embProfile != nullptr; }
+    virtual std::string
+    getResolvedInputTRC(const ColorManagementParams &cmp) const = 0;
+    // Linearize scan pixels using ONLY the resolved input TRC (no RGB color
+    // matrix). Used before -log10 when FilmNegative runs in INPUT space.
+    virtual void linearizeInputTRC(Imagefloat *image,
+                                   const ColorManagementParams &cmp)
     {
     }
-    virtual bool
-    getFilmNegativeExponents(Coord2D spotA, Coord2D spotB, int tran,
-                             const FilmNegativeParams &currentParams,
-                             std::array<float, 3> &newExps)
-    {
-        return false;
-    }
-    virtual bool
-    getImageSpotValues(Coord2D spot, int spotSize, int tran,
-                       const procparams::FilmNegativeParams &params,
-                       std::array<float, 3> &rawValues)
-    {
-        return false;
-    };
 
     virtual void wbMul2Camera(double &rm, double &gm, double &bm) = 0;
     virtual void wbCamera2Mul(double &rm, double &gm, double &bm) = 0;

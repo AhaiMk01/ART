@@ -138,6 +138,9 @@ class FakeArtBackend:
         self.spots_slow_x: int | None = None
         self.metadata_unsupported: bool = False
         self.metadata_by_path: dict[str, dict[str, Any]] = {}
+        self.embedded_icc: bool = False
+        self.resolved_input_trc: str = "raw_linear"
+        self.stage_stats_overrides: dict[str, Any] = {}
         self.exported_profiles: dict[str, KeyFile] = {}
         self.exported_by_image: dict[str, KeyFile] = {}
         self.preview_profiles: dict[str, KeyFile] = {}
@@ -268,6 +271,8 @@ class FakeArtBackend:
                 "shutter_s": 0,
                 "exposure_compensation": 0,
                 "orientation": "",
+                "embedded_icc": self.embedded_icc,
+                "resolved_input_trc": self.resolved_input_trc,
             }
 
         if verb == "get-metadata":
@@ -454,7 +459,9 @@ class FakeArtBackend:
             val = lo + (middle + index + 0.5) / bins * (hi - lo)
             channels.append({
                 "min": val, "max": val, "mean": val, "p01": val, "p50": val, "p99": val,
-                "below": 0, "above": 0, "nonfinite": 0, "hist": hist,
+                "below": 0, "above": 0, "nonfinite": 0,
+                "negative_frac": 0.0, "above_one_frac": 0.0, "floor_hit_frac": 0.0,
+                "hist": hist,
             })
         fw, fh = self._frame_for(handle.params)
         width = maxsize or fw
@@ -472,8 +479,20 @@ class FakeArtBackend:
             "source_height": fh,
             "w": None,
             "range": [lo, hi],
+            "any_above_one_frac": 0.0,
+            "all_above_one_frac": 0.0,
+            "pre_tone_any_above_one_frac": 0.0,
+            "pre_tone_all_above_one_frac": 0.0,
             "channels": channels,
         }
+        if self.stage_stats_overrides:
+            for k, v in self.stage_stats_overrides.items():
+                if k == "channels" and isinstance(v, list):
+                    for ch_dict, ov in zip(channels, v, strict=False):
+                        if isinstance(ov, dict):
+                            ch_dict.update(ov)
+                else:
+                    reply[k] = v
         if self.warnings:
             reply["warnings"] = list(self.warnings)
         return reply

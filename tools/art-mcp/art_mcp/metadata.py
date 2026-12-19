@@ -65,6 +65,8 @@ class Metadata(BaseModel):
         description="height of the frame ART works in (see frame_width); null when ART can't tell",
     )
     orientation: int | None = Field(default=None, description="EXIF orientation, 1-8")
+    embedded_icc: bool | None = None
+    resolved_input_trc: str | None = Field(default=None, description="resolved input TRC")
     tags: dict[str, Any] = {}
     """The extra tags that were asked for and found, by requested tag name."""
 
@@ -186,6 +188,10 @@ def parse_art_metadata(
     if orientation is not None and not 1 <= orientation <= 8:
         orientation = None
 
+    raw_embedded = info.get("embedded_icc")
+    embedded_icc = raw_embedded if isinstance(raw_embedded, bool) else None
+    resolved_input_trc = _text(info.get("resolved_input_trc"))
+
     return Metadata(
         make=_text(meta.get("Exif.Image.Make")) or _text(info.get("make")),
         model=_text(meta.get("Exif.Image.Model")) or _text(info.get("model")),
@@ -202,6 +208,8 @@ def parse_art_metadata(
         width=width,
         height=height,
         orientation=orientation,
+        embedded_icc=embedded_icc,
+        resolved_input_trc=resolved_input_trc,
         tags=extra,
     )
 

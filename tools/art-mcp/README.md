@@ -59,21 +59,21 @@ tools, including fork verbs `art_sample_spots`, `art_stage_stats`,
 | Tool | Does |
 |---|---|
 | `open_image(path?, profile?, paths?)` | Loads the image's processing profile (sidecar, else ART's default profile) as its working profile (`profile_from`: `sidecar` or `default`); also returns a short `metadata` summary (camera, lens, capture date, pixel size) read via ART's `get-metadata` / `get-info`, or null if ART can't read the file. `profile`: an `.arp` file, complete or partial, to start from instead (`profile_from` `profile`; `not_found` if there is no such file): its keys are written over ART's default profile key by key, as the editor applies a partial profile (so a complete profile gives all its values, a partial one only its own, and `export_batch`'s `profiles` render the same), for opening every image of a set from its preset. The image's own sidecar is neither read nor written; a later `save_sidecar` therefore finds an existing sidecar changed and asks (`conflict`). `paths` (1 to 50 images, instead of `path`; both or neither is `out_of_range`) opens each one the same way, with the same `profile` for all, and returns `{items, failed}`: per image, in request order, `{path, profile_from, metadata}` (`path` as given; `metadata` as for one image, left out when there is none; no `art_version`: it is one value per session, from a single-image call) or `{path, error}` (`not_found`, a render failure), the others still open; a `profile` that is no file fails the call (`not_found`) before any image opens. Runs across the in-process `libART` pool (`--workers`, default 2), progress per image. For a roll: one call instead of one per frame |
-| `inspect_image(path, tags?)` | Metadata of an opened image read directly through ART (`get-metadata` + `get-info`; no external `exiftool` subprocess): make, model, lens, ISO, `shutter_seconds`, `aperture`, `focal_length_mm`, `capture_date` (local, ISO 8601), `width`, `height` (the size the file records, e.g. 6048x4024 for a Sony ARW), `orientation` (EXIF 1-8), each null when absent; `frame_width`, `frame_height` are the frame ART works in (6016x4016 for that ARW: after coarse rotation and the raw border), the space `crop` and `sample_spots` coordinates are in, so size a crop from these (read from `libART` `get-info` and cached per image, null if that fails); `tags` adds named metadata tags (e.g. `Software`, `EXIF:Software`, or full Exiv2 keys like `Exif.Image.Software`) that the file has, under `tags`. ISO, shutter, aperture and focal length are those of the camera that took THIS file: for a negative digitised on a light table, the scanning camera's, not the film's original exposure (the file does not carry that; it is not needed); a manual lens records aperture 0, reported as null |
-| `inspect_images(paths, tags?, frame=false)` | `inspect_image` for 1 to 100 images in one call via ART's `get-metadata` + `get-info`: `items`, one `{path, metadata, error}` per path in request order (`metadata` as `inspect_image` returns it; an image that is not open, or whose metadata ART can't read, is its own `error` while the others still come back) and `failed`. Every path must be an opened image; `frame_width`, `frame_height` are fetched via `get-info` (cached, up to `--workers` at once, progress per image) only when `frame=true`, else null |
+| `inspect_image(path, tags?)` | Metadata of an opened image read directly through ART (`get-metadata` + `get-info` with the active working profile applied; no external `exiftool` subprocess): make, model, lens, ISO, `shutter_seconds`, `aperture`, `focal_length_mm`, `capture_date` (local, ISO 8601), `width`, `height` (the size the file records, e.g. 6048x4024 for a Sony ARW), `orientation` (EXIF 1-8), `embedded_icc` (bool), `resolved_input_trc` (`raw_linear`, `none`, `srgb_fallback`, `embedded_icc`, `explicit_profile`, `linear_icc`, `unsupported_icc_trc`, or `ocio_profile`, reflecting active in-memory edits), each null when absent; `frame_width`, `frame_height` are the frame ART works in (6016x4016 for that ARW: after coarse rotation and the raw border), the space `crop` and `sample_spots` coordinates are in, so size a crop from these (read from `libART` `get-info` and cached per image, null if that fails); `tags` adds named metadata tags (e.g. `Software`, `EXIF:Software`, or full Exiv2 keys like `Exif.Image.Software`) that the file has, under `tags`. ISO, shutter, aperture and focal length are those of the camera that took THIS file: for a negative digitised on a light table, the scanning camera's, not the film's original exposure (the file does not carry that); a manual lens records aperture 0, reported as null |
+| `inspect_images(paths, tags?, frame=false)` | `inspect_image` for 1 to 100 images in one call via ART's `get-metadata` + `get-info` (with each image's active working profile applied so `resolved_input_trc` reflects in-memory edits): `items`, one `{path, metadata, error}` per path in request order (`metadata` as `inspect_image` returns it; an image that is not open, or whose metadata ART can't read, is its own `error` while the others still come back) and `failed`. Every path must be an opened image; `frame_width`, `frame_height` are fetched via `get-info` (cached, up to `--workers` at once, progress per image) only when `frame=true`, else null |
 | `render_preview(path?, max_size=1024, region?, inline?, output?, overwrite=false, marks?, paths?, stage?, zoom?)` | Renders the working profile to a JPEG and returns its path with `width`, `height` and `shown` `{x, y, w, h}` (the frame pixels the JPEG shows, crop and `region` included; per item with `paths`, and for `stage` views too), so `frame_x = shown.x + px * shown.w / width` and likewise y;  `output` (an absolute `.jpg` path, folder must exist) writes it there instead of the server's temp folder, `exists` unless `overwrite`; see [Previews](#previews). `marks` (up to 64 `{x, y, size?, label?}`, in frame pixels like `sample_spots` and `crop`) boxes and numbers those positions on the picture, so one call shows where the spots you are about to sample sit. `zoom` (one `path`, needs `marks`, else `out_of_range`) returns one sheet instead: a 320 px tile per mark in request order (4 per row), its neighbourhood (about 8 x size, at least 160 frame pixels, moved inside the cropped area) enlarged with nearest neighbour and the mark's square drawn, to check that the square lies wholly in the intended material; rendered once at full size, tiles cut from it. `tiles` has per mark `label`, `window` `{x, y, w, h}` (frame pixels) and `left`, `top`, `size` (the tile in the JPEG). To look at many frames at once, `contact_sheet(record=false)` is one image instead of one preview each. `paths` (1 to 16 open images, instead of `path`) renders each the same way (the same `max_size`, `region`, `inline`), two at a time with progress per image, and returns `{items, failed}`: per image, in request order, `{path, preview_path}` or `{path, error}` (`not_open`, a render failure) while the others still render; inline, each rendered image also comes back as an image block, in that order. `marks`, `output` and `overwrite` go with one `path` and are `out_of_range` with `paths`; so is `path` together with `paths`, or neither, an empty list or more than 16 |
 | `get_profile(path, groups?, changed_only=false)` | The working profile: curated tools typed under `adjustments`, every other value as a string under `raw` (each value once). A whole profile is about 15k tokens: `groups` (`[Group]` names as in `raw`, e.g. `["Film Negative", "ToneCurve"]`; an unknown one is `unknown_key` listing the valid ones) reads only those, `changed_only` only the values that differ from ART's default profile for the image (details below the table) |
-| `edit_profile(path?, adjustments?, raw_edits?, full=false, paths?, items?)` | Changes the working profile of one image (`path`), the same change to several (`paths`: 1 to 50 open images) or a different change to each (`items`: 1 to 50 `{path, adjustments?, raw_edits?}`); exactly one of the three, else `out_of_range` (see below the table). Takes typed, range-checked `adjustments` (`exposure`, `white_balance`, `crop`, `rotation`, `local_contrast`, `sharpening`, `denoise`, `vignetting`, `lens_profile`, `tone_curve`, `color_correction`, `film_negative`; `crop` is checked against the image's size; a free rectangle needs `fixed_ratio: false`, see the crop entry of `describe_adjustments`) and/or `[Group] Key` raw edits; all or nothing. Returns the change set only (`changed`, `implied`, `created`, `drawn`, `warnings`; `full` adds the touched groups, and only then is there a `profile` field); `implied` lists the changes not asked for (a disabled tool gets enabled; White Balance switches to `CustomTemp`; `histogram_matching` turned off when a curve is set; a computed `RefOutput`, see `film_negative`); `created` names a new Color Correction region or mask shape with the number of its keys ART filled in at their defaults (`{"ColorCorrection": ["region 2 (78 keys at their defaults)"]}`), which `changed` doesn't list. The input schema is compact (about 16,600 characters, down from 30,000): no titles, defaults or ART keys, units folded into the descriptions, repeated shapes under `$defs`; `describe_adjustments` has the full documentation |
+| `edit_profile(path?, adjustments?, raw_edits?, full=false, paths?, items?)` | Changes the working profile of one image (`path`), the same change to several (`paths`: 1 to 50 open images) or a different change to each (`items`: 1 to 50 `{path, adjustments?, raw_edits?}`); exactly one of the three, else `out_of_range` (see below the table). Takes typed, range-checked `adjustments` (`exposure`, `white_balance`, `crop`, `rotation`, `local_contrast`, `sharpening`, `denoise`, `vignetting`, `lens_profile`, `tone_curve`, `color_correction`, `film_negative`; `crop` is checked against the image's size; a free rectangle needs `fixed_ratio: false`, see the crop entry of `describe_adjustments`) and/or `[Group] Key` raw edits; all or nothing. Returns the change set only (`changed`, `implied`, `created`, `drawn`, `warnings`; `full` adds the touched groups, and only then is there a `profile` field); `implied` lists the changes not asked for (a disabled tool gets enabled; White Balance switches to `CustomTemp`; `histogram_matching` turned off when a curve is set); `created` names a new Color Correction region or mask shape with the number of its keys ART filled in at their defaults (`{"ColorCorrection": ["region 2 (78 keys at their defaults)"]}`), which `changed` doesn't list. The input schema is compact (no titles, defaults or ART keys, units folded into the descriptions, repeated shapes under `$defs`); `describe_adjustments` has the full documentation |
 | `describe_adjustments()` | The curated adjustments with their full documentation: fields, ranges, units, defaults, the `[Group] Key` each sets, and the `PPVERSION` the schema targets |
 | `reset_profile(path?, to, paths?)` | Reloads the working profile from the `sidecar` or ART's `default` profile. `paths` (1 to 50 open images, instead of `path`; both or neither is `out_of_range`) resets each the same way, up to two at once, progress per image, and returns `{items, failed}`: per image, in request order, `{path, profile_from}` or `{path, error}` (`not_open`; `not_found` when `to` is `sidecar` and the image has none), the others still reset |
-| `apply_preset(paths, profile, exclude?)` | Lays the `.arp` at `profile` (partial or complete) over the working profile of each image in `paths` (all open): the file's keys win and every other value (crop, reference spot, rotation, earlier edits) stays, which `open_image`'s `profile` doesn't do (it starts over from the file). The file's keys are written over the working profile key by key, as the editor applies a partial profile, and `libART` loads the one merged profile (`apply` + `get-params`): a key the file doesn't list keeps its value even in a group the file has (ART's loader, given the file as a layer of its own, would reset some, such as `[Exposure] HLRecovery`). `[ColorCorrection]` is replaced whole (its regions are a list), and old Film Negative keys without `Method` select `power_law`, as in ART. A complete profile sets every key it has, its `[Crop]` included. The changes count as the agent's, like `edit_profile`'s: `save_sidecar` still compares with the sidecar the image was loaded from, and `save_partial_profile` includes them. Per image, in request order: `path`, `keys_changed`, the `groups` they are in (the values are not listed: `get_profile` reads them) or an `error` (`not_open`, a render failure) while the others still apply; counts `applied` and `failed`. A missing or unreadable `profile` is `not_found`, empty `paths` `out_of_range`. `exclude`: `"Group"` or `"Group/Key"` entries (the same as `save_partial_profile`'s) dropped from the preset before it is laid over the frames, so a preset made on a representative can go to the others without its per-frame settings (its `Exposure/Compensation`, its tone curve): the frames keep theirs. The file itself is not touched. The result's `excluded` says what each entry took out of the preset (0: it had none of that); an entry that is in neither the preset nor the image's profile is that image's `unknown_key`. Runs across up to `--workers` in-process `libART` engines (default 2), progress per image; for a roll, see the `film-negative` skill |
+| `apply_preset(paths, profile, exclude?)` | Lays the `.arp` at `profile` (partial or complete) over the working profile of each image in `paths` (all open): the file's keys win and every other value (crop, rotation, earlier edits) stays, which `open_image`'s `profile` doesn't do (it starts over from the file). The file's keys are written over the working profile key by key, as the editor applies a partial profile, and `libART` loads the one merged profile (`apply` + `get-params`): a key the file doesn't list keeps its value even in a group the file has (ART's loader, given the file as a layer of its own, would reset some, such as `[Exposure] HLRecovery`). `[ColorCorrection]` is replaced whole (its regions are a list). A complete profile sets every key it has, its `[Crop]` included. The changes count as the agent's, like `edit_profile`'s: `save_sidecar` still compares with the sidecar the image was loaded from, and `save_partial_profile` includes them. Per image, in request order: `path`, `keys_changed`, the `groups` they are in (the values are not listed: `get_profile` reads them) or an `error` (`not_open`, a render failure) while the others still apply; counts `applied` and `failed`. A missing or unreadable `profile` is `not_found`, empty `paths` `out_of_range`. `exclude`: `"Group"` or `"Group/Key"` entries (the same as `save_partial_profile`'s) dropped from the preset before it is laid over the frames, so a preset made on a representative can go to the others without its per-frame settings (its `Exposure/Compensation`, its tone curve): the frames keep theirs. The file itself is not touched. The result's `excluded` says what each entry took out of the preset (0: it had none of that); an entry that is in neither the preset nor the image's profile is that image's `unknown_key`. Runs across up to `--workers` in-process `libART` engines (default 2), progress per image; for a roll, see the `film-negative` skill |
 | `export_image(path, output, format, quality?, bit_depth?, write_profile=false, profile_name="output", overwrite=false)` | Renders the working profile at full size as `jpeg` (quality 1..100, 8 bit), `png` (8/16 bit) or `tiff` (8/16/16f/32 bit) to `output` (its folder must exist); an existing `output` is refused unless `overwrite`; `write_profile` also saves `<output>.arp`, otherwise none is written; `profile_name="source"` names that profile after the image instead (`IMG.ARW.arp`, or `IMG.arp` with ART's strip-extension option) in the output's folder, ready to reopen the image with; the image's own sidecar is never written (an output in the image's own folder is `out_of_range`, even with `overwrite`) |
 | `export_batch(items?, source?, pattern?, profiles?, folder, format, quality?, bit_depth?, name="{stem}", write_profile=false, profile_name="output", overwrite=false)` | Exports many images into `folder` as `<name>` (`{stem}` = image file name without extension). Give `items` or `source`. Each item `{path, profiles?}` exports its working profile (must be open), or the `profiles` `.arp` files laid over ART's default key by key, as `apply_preset` lays them (no need to open). `source` is a folder: every raw, jpeg or tiff image directly in it (ART's default parsed extensions; not subfolders), in file name order, narrowed by `pattern` (a glob on the file name, any case); the top-level `profiles` are layered over ART's default for each, else each is exported with its working profile (must be open). Per-image results: one failing image doesn't stop the others; colliding names fail the call before rendering; an image is never exported over itself (`exists`). With `write_profile` and `profile_name="source"` the folder ends up holding a ready-to-use sidecar set (`IMG.ARW.arp` beside each image's export); an image that lives in `folder` itself fails on its own (its real sidecar is never written). Runs across up to `--workers` in-process `libART` engines (default 2) via `ServerCore` `export` and reports progress per image; a full-size render takes about a second, so where the client's tool timeout is short (30 s) export 10 to 15 images per call (a call the client gave up on keeps running and writes its files) |
 | `contact_sheet(images, folder?, label?, columns?, thumb_size=400, record=true)` | `record=false`: a quick look at several frames, one image to read instead of a preview per frame: the same sheet saved as no pass (no number, JSON, `profiles.json` update or comparison; `folder` not needed or used) as a JPEG in the server's temp folder; `columns` defaults to a near-square grid (2 for 2 to 4 frames, 3 for 5 to 9, as wide as the 2576 px Claude shows allow), `index`, `json_path` and `changes` are null. Otherwise renders the open `images` (paths, or a folder standing for the open images in it) from their working profiles as small thumbnails and saves a labelled grid (file name under each frame) as the next numbered pass, `<folder>/sheets/pass-NN[-label].jpg`, with `pass-NN[-label].json` beside it: the images, label, time and per image the profile keys changed since the last pass it was in (numbers with at most 7 significant digits; the same 32-bit float, `6450.7` and `6450.7001953125`, is no change). The result carries a summary of those changes, not the per-frame lists: per image `changed` (a count) and `changes`, grouped by identical change with the frames it was made on. Earlier passes are never overwritten, so any two can be compared. `folder` is where the `sheets` subfolder is created: any existing folder you choose, for example your work folder; do not use the exports folder (the passes would mix with the exports). Without `folder` the call is `out_of_range`, unless an earlier `contact_sheet` call in this session used one (then that is the default); never an export folder; the result's `path` is the sheet to open (with `--inline-previews` the sheet also comes back as an image block). One failing image is a placeholder and an error in its entry. Same render pool and progress as `export_batch`; see [Contact sheets](#contact-sheets) |
 | `compare_passes(first, second, folder?, images?, columns=2)` | Puts the same frames of two passes side by side (cut from their sheets; `images`: paths or file names, default every frame rendered in both) and saves `compare-NN-MM.jpg` beside the passes (a repeat gets `-2`, `-3`); returns its `path`. `folder` is the folder that holds the `sheets` subfolder (the one given to `contact_sheet`, not `sheets` itself); default: the folder the last `contact_sheet` call in this session used, else `out_of_range`; with `--inline-previews` the image also comes back as an image block |
 | `save_sidecar(path, on_conflict?)` | The only tool that writes the sidecar (named per ART's strip-extension option): atomic, previous one kept as `<sidecar>.bak`. If the sidecar changed on disk since it was loaded, asks the user (merge / overwrite / cancel) when the client supports elicitation; else fails with `conflict` listing the changed keys, and the agent calls again with `on_conflict`. `merge` applies only the agent's changed keys onto the current sidecar. Afterwards the saved file is the new baseline |
 | `save_partial_profile(path, dest, overwrite?, exclude?, vs?, verbose=false)` | Writes a partial profile to `dest`; `exists` error if `dest` exists unless `overwrite`; writes nothing if there is nothing to write. The result's `keys` is compact: `{Group: number of keys written}` in file order, plus `total` (a frame with a Color Correction region has about 95 keys, about 7 KB as a list); `verbose=true` makes `keys` the list of every `[Group] Key` instead. `vs` (the result says which was used): `"opened"` (default) writes only the keys the agent changed since load or the last save, so keys the profile came with (its sidecar, or `open_image`'s `profile`) are not in it; `"default"` writes every key that differs from ART's default profile for the image (not `[Version]`), so a preset saved from a frame opened from another preset carries that preset's settings too (any other value: `out_of_range`). `exclude`: `"Group"` or `"Group/Key"` entries left out (unknown name: `unknown_key`); settings that belong to one image (e.g. `Crop`) are usually excluded from a preset for other images; set-wide presets: see the skills below |
-| `sample_spots(path, spots, size=32, space="working", stage="source")` | What ART's own spot pickers read: for 1 to 64 `{x, y}` frame pixels per call (the coordinates of `[Crop]`), `avg` and `max` `[r, g, b]` of the `size` x `size` square (2 to 256; a spot's own `size` overrides the call's, and one `sample-spots` call reads one size per run, so spots are grouped by size into runs and come back in request order, each with its `size`), linear 0..65535, white-balanced, before any film inversion; `space` `working` or `input`. Out-of-frame spots are `out_of_range`; more than 16 spots are sampled in runs of at most 16 (up to `--workers` in-process `libART` engines at once) and come back as one result in request order, the frame measured once; a failing run fails the call (no partial result) with its error, which says which spots it covered; `space` `working` is the working profile's working space, `input` camera space. Step-by-step workflows (film negatives, faded slides): see the skills below. For Live GUI sampling, use `art_sample_spots` in [`tools/mcp/art_mcp_server.py`](../mcp/art_mcp_server.py). Needs an ART build with `ServerCore` / `remotecmd` `sample-spots` (an upstream build without it gives `unsupported`: point `--art-dir` / `ART_DIR` / `ART_LIBRARY` at the fork) |
+| `sample_spots(path, spots, size=32, space="working", stage="source")` | What ART's own spot pickers read: for 1 to 64 `{x, y}` frame pixels per call (the coordinates of `[Crop]`), `avg` and `max` `[r, g, b]` of the `size` x `size` square (2 to 256; a spot's own `size` overrides the call's, and one `sample-spots` call reads one size per run, so spots are grouped by size into runs and come back in request order, each with its `size`), linear 0..65535 before film inversion and `InputGamma`; `space` `working` (white-balanced working profile space) or `input` (pre-matrix input space — RAW bypasses WB, non-RAW linearises input TRC only). Out-of-frame spots are `out_of_range`; more than 16 spots are sampled in runs of at most 16 (up to `--workers` in-process `libART` engines at once) and come back as one result in request order, the frame measured once; a failing run fails the call (no partial result) with its error, which says which spots it covered. Step-by-step workflows (film negatives, faded slides): see the skills below. For Live GUI sampling, use `art_sample_spots` in [`tools/mcp/art_mcp_server.py`](../mcp/art_mcp_server.py). Needs an ART build with `ServerCore` / `remotecmd` `sample-spots` (an upstream build without it gives `unsupported`: point `--art-dir` / `ART_DIR` / `ART_LIBRARY` at the fork) |
 | `image_stats(path?, paths?, max_size=1024, histogram=false, detail?, region?, bins?, lum_min?, lum_max?, stage="display")` | Renders like a whole-image preview (8-bit PNG, crop applied; a holder, a border or bright lamps in the image count in clipping and percentiles, so crop first, or give a `region`) and returns per channel `r`, `g`, `b`, `lum` (0.2126 R + 0.7152 G + 0.0722 B, rounded to the nearest 8-bit value): `clipped_high`/`clipped_low` (fraction at 255/0) and `percentiles` (nearest rank on the 256-bin histogram), as many numbers as `detail` says: `"compact"` (percentiles 0.1, 50, 99.9 %; about 450 characters), `"standard"` (the default for one `path`: adds `mean` and percentiles 1, 5, 95, 99; about 700) or `"full"` (adds `std`, `min`/`max` (lowest/highest value present) and `mode` (most frequent value, the lowest on a tie)). `bins` (only when asked: 8, 16, 32 or 64 fractions of pixels in equal groups of values, dark to light; 16 shows the shape, e.g. a clipped end or a second hump) and `histogram` (256 counts, only when asked) add their fields at any detail; a field that carries nothing (`bins`, `histogram`, `region`) is left out, never null. Also the rendered image's `width`/`height`. `region` `{x, y, w, h}` (fractions of the image as the tool shows it, the same rectangle as `render_preview`'s) measures just that part of the same render; the result's `region` is its pixel rectangle (at least 16 pixels, else `out_of_range`). `lum_min`/`lum_max` (0 to 255, the scale of `lum`; either alone is fine) limit every number to the pixels whose `lum` lies in that band, ends included, within the `region` when one is given: `lum_max` leaves out lamps and speculars so `clipped_high` judges the rest, `lum_min` a black border, and a band of the shadows or the mid-tones gives the colour cast of just that range; `in_band` is the fraction of the measured pixels that the band holds (left out without a band; at least 16 pixels, else `out_of_range`, as for a limit outside 0 to 255 or `lum_min` above `lum_max`). `paths` (1 to 50 images, instead of `path`: neither or both is `out_of_range`) measures many images in one call, the other arguments the same for all, and returns `{items: [{path, stats | error}], failed}` in request order; an image that fails (not open, a render error) is its item's error and the others still come back; `detail` then defaults to `"compact"`. The result's shape differs: with `path` the statistics are the result's top level (`r`, `g`, `b`, `lum`, `width`, `height`, ...); with `paths` they are under `items[i].stats` (each item `{path, stats}` or `{path, error}`). Renders across the in-process `libART` pool (default 2 workers) with progress per image |
 
 `image_stats(..., histogram_image=true)` also returns a viewable native PNG:
@@ -111,10 +111,12 @@ read at different points without extra tools:
   `converted`: `ServerCore` `stage-stats --stage converted --bins <n> --maxsize
   <n> [--region x0,y0,x1,y1]` (and `--preview <out.jpg>` for
   `render_preview(stage="converted")`) returns per channel `min`, `max`, `mean`,
-  `p01`, `p50`, `p99`, `below`, `above`, `nonfinite` and (with `histogram`)
-  `bins` counts (2..1024, default 256) over the fixed `range` [-6553.5, 131070],
-  plus `unit`, `w`, `width`/`height` (measured) and
-  `source_width`/`source_height`. `max_size` box-downscales in linear light
+  `p01`, `p50`, `p99`, `below`, `above`, `nonfinite`, `negative_frac`,
+  `above_one_frac`, `floor_hit_frac` and (with `histogram`) `bins` counts
+  (2..1024, default 256) over the fixed `range` [-6553.5, 131070], plus top-level
+  `unit`, `w`, `width`/`height` (measured), `source_width`/`source_height`,
+  `any_above_one_frac`, `all_above_one_frac`, `pre_tone_any_above_one_frac`, and
+  `pre_tone_all_above_one_frac`. `max_size` box-downscales in linear light
   (0 = full size); `region` is fractions of the cropped frame. `detail`,
   `lum_min` and `lum_max` are display-only. `histogram_image` draws R/G/B over
   the stage range. For headless `ART-cli --server` sessions through
@@ -135,7 +137,7 @@ the image is reopened or reset).
 `edit_profile` returns the change set, not the profile:
 
 ```json
-{"changed": {"Film Negative": {"RedRatio": "1.335"}, "RAW Bayer": {"Method": "amaze"}},
+{"changed": {"Film Negative": {"BlackMode": "luminance_black"}, "RAW Bayer": {"Method": "amaze"}},
  "implied": {"Film Negative": {"Enabled": "true"}},
  "drawn": {"curve1": [[0, 0], [0.125, 0.0112], "...", [1, 1]]},
  "warnings": []}
@@ -201,87 +203,58 @@ would skip an incomplete one), the ones the request doesn't set at ART's
 defaults, which the result counts under `created` instead of listing. Setting `r`/`g`/`b` switches the region to RGB mode
 and turns the tool on (listed as `implied`).
 
-`film_negative.method` selects `power_law` (default) or `namicolor`;
-`film_type` is `negative` or `reversal`. The Density method was removed in
-PPVERSION 1064: ART renders a stored `Method=density` (or `1`) as power-law,
-it reads back as `power_law`, `method="density"` is refused, and the old
-`DensityGamma`, `DensityDmax`, `RGBGains`, `ChannelGamma` and
-`OutputBlackOffset` keys are ignored. `color_space` (`working`/`input`) selects
-the conversion basis; `sample_spots` reads linear values in that basis.
+`film_negative` uses the upgraded physical **NamiColor** log-density engine as its
+sole inversion model (legacy power-law keys such as `Method`, `RedRatio`,
+`GreenExponent`, `BlueRatio`, `RefInput`, `RefOutput`, `BackCompat`, and
+`RedBase`/`GreenBase`/`BlueBase` were removed and are safely ignored when present
+in older `.arp` files). `film_type` is `negative` or `reversal`; `color_space`
+(`working`/`input`) selects the conversion basis (`sample_spots` reads linear
+values in that basis).
 
-For **power-law**, `red_ratio`, `green_exponent`, `blue_ratio` and the
-references `ref_input`/`ref_output` control `out = mult * in ^ exp` per
-channel, with `exp = -(green_exponent * (red_ratio, 1, blue_ratio))` and
-`mult_c = ref_output_c / ref_input_c ^ exp_c`. References are `[r, g, b]`
-in linear 0..65535; `[0, 0, 0]` is unset, so ART estimates channel medians
-and maps those to 65535/24 grey. While both current and requested methods
-are power-law, changing `ref_input` without `ref_output` implies grey
-`ref_output = (L, L, L)` to keep brightness; `L` is the Rec.709 luminance
-of the previous profile's rendering of the new reference. Unset references
-are estimated by sampling 64 spots in the central 60% of the frame
-(`sample-spots` via `libART`), with a warning; unavailable
-sampling implies grey 65535/24 with a warning. Explicit `ref_output` wins.
-NamiColor and transitions between methods do not invoke this rule.
-Legacy power-law profiles (`BackCompat`, `RedBase`) stay under `raw`;
-typed edits other than `enabled` are refused on those profiles.
+After pre-log veiling-flare subtraction (`flare`, `[r,g,b]` in `0..0.5`),
+transmission clamping (`transmission_floor`, `> 0` and `<= 0.5`, default
+`1/65535`, stored in `TransmissionFloor`), `-log10`, and optional 3x3 density
+decoupling (`matrix_preset` = `identity` | `status_m_reference` | `custom`,
+`matrix`: nine row-major coefficients in `-10..10`, with `matrix_basis` binding
+required for non-identity presets), each channel computes `log10` exposure `h`
+relative to `cineon_reference_white` (`W`, `1e-6..1e6`, default `0.9`):
 
-**NamiColor** follows the log-channel alignment in
-[NamiColor 3.1](https://github.com/Wavechaser/NamiColor/blob/main/NamiColor_dev/NamiColor_dev.c),
-not a power-law reference fit.
-For normalized positive transmittance `T`, negative mode starts with
-`q = 1 - namicolor_input_gain * log10(16*T)`; reversal starts with
-`q = 0.8 + namicolor_input_gain * log10(T)`. Each channel then uses
-`q = (q + channel_shift + master_shift + channel_black) /
-(1 - channel_gain - master_gain + channel_black)`. The typed fields are:
+- When `hd_curve_r`/`hd_curve_g`/`hd_curve_b` is non-empty (at least 2 `[d, h]`
+  pairs with strictly increasing `d`; `[]` = linear mid-scale), Fritsch-Carlson
+  PCHIP maps analytical density `D_ana` directly to `h` (with optional affine
+  trim via NamiColor shift/gain).
+- When `hd_curve_*` is empty (the default for uncalibrated rolls), NamiColor
+  computes `q` from `namicolor_input_gain` (`0..2`, strictly `> 0` when
+  `film_type` is `negative`, default `1`),
+  `namicolor_master_gain` (`-0.5..0.5`, default `0`), `namicolor_master_shift`
+  (`-1..1`, default `0`), `namicolor_black` (`[r,g,b]`, `-0.5..0.5`),
+  `namicolor_gain` and `namicolor_shift` (`[r,g,b]`, `-1..1`), and optional
+  `namicolor_fit_base` / `fit_base_anchor` (`code95`: `q=0 -> 95`; `legacy`:
+  `q=0 -> 85.25`), then `h = (1023*q - 685)/300`.
 
-- `namicolor_input_gain`: 0..2, default 1;
-- `namicolor_master_gain`: -0.5..0.5, default 0;
-- `namicolor_master_shift`: -1..1, default 0;
-- `namicolor_black`: `[r,g,b]`, each -0.5..0.5, default all 0;
-- `namicolor_gain` and `namicolor_shift`: `[r,g,b]`, each -1..1, default all 0;
-- `namicolor_fit_base`: default false; optionally remaps `q` as selected by
-  `fit_base_anchor`: `code95` (default; `(95 + 928*q)/1023`, so normalized 0
-  is code 95) or `legacy` (`(q + 93/1023)/(1 + 93/1023)`; the reading of a
-  sidecar below version 1058 without the key).
+Exposure recovery is controlled by `black_mode`:
 
-Typed edits check the effective stored-plus-requested settings together:
-all numbers must be finite and every denominator strictly positive. An
-invalid coupled edit changes nothing, even when its individual values are
-within range. NamiColor ignores retained power-law references; switching
-back to power-law makes its saved settings active again.
+- `open_linear` (default for new profiles): `E_film = W * 10^h` (strictly positive open-domain
+  linear).
+- `luminance_black`: hue-preserving working-space luminance black subtraction
+  (exact zero at `Y == c0`).
+- `cineon_channel`: per-channel Cineon black subtraction (also preserved as the
+  default when loading or overlaying legacy profiles that explicitly contain
+  `Method=namicolor` without `BlackMode`).
 
-ART decodes NamiColor's approximate Cineon code into its linear buffer using
-`b = 10^((95-685)/300)` and
-`L = cineon_reference_white * (10^((1023*q-685)/300)-b)/(1-b)`
-(`cineon_reference_white`: 1e-6..1e6, default 0.9, so code 685 is 90%
-diffuse white; 1 when absent below version 1058).
-Code 95 therefore means linear zero and code 685 means reference white;
-these are encoding anchors, not measured film black/white or a promise that
-NamiColor's fitted code obeys a calibrated Cineon scan. Finite negative
-linear values below code 95 come out of the conversion; Exposure clamps
-them at zero, as for every other source.
-The selected input/working basis may not match the basis assumed by a
-NamiColor source preset; there is no custom DCP/ICC calibration or automatic
-camera-to-film characterization here. Capture shutter settings are not a
-mandatory compensation recipe or proof of the film's original exposure.
+Finally, optional `color_matrix` (nine finite row-major floats, default identity)
+applies the linear scene-referred 3x3 colorimetric matrix `E_scene = color_matrix * E_film`.
 
-The editor exposes the same controls under Film Negative → Method →
-NamiColor. Use the rebuilt ART
-and restart existing MCP server processes to load the updated typed schema;
-an already-running server does not acquire the new fields automatically.
+Typed edits validate the complete effective NamiColor settings atomically: all
+numbers must be finite and every denominator `1 - gain - master_gain + black`
+strictly positive. `input_gamma` (`0.5..2.8`, default `1`) is a source decoding
+override for explicitly unprofiled non-RAW scans (`InputProfile=(none)`).
+`calibration_note` is optional free text kept with the profile.
 
-`input_gamma` (0.5..2.8, default 1) is a source decoding override for NamiColor: `sign(x)*abs(x)^input_gamma` before inversion. Only explicitly
-unprofiled non-RAW scans (`InputProfile=(none)`) may use a non-unity value;
-RAW and profile-linearized inputs require 1.
-
-`flare` (`[r,g,b]`, each 0..0.5, default all 0) is a veiling-light
-transmission fraction of full scale subtracted per channel before the log.
-`matrix_preset` (`identity`, `status_m_reference` or `custom`, with
-`matrix`: nine row-major coefficients) mixes the channels in density before
-NamiColor's alignment. A non-identity matrix needs `matrix_basis`, the
-binding of the colour space it was made in (input/working profile, input
-gamma, camera); ART refuses to render when the current basis does not match.
-`calibration_note` is free text kept with it.
+All new physical fields (`black_mode`, `color_matrix`, `hd_curve_r/g/b`) are
+strictly optional with clean defaults, keeping uncalibrated roll workflows
+minimal and ergonomic. Use the rebuilt ART and restart existing MCP server
+processes to load the updated typed schema.
 
 `tone_curve` takes `mode`, `mode2` (omitted = same as `mode`; `get_profile`
 always reports the effective one), `histogram_matching`, `contrast` (-100..100: ART's
@@ -317,13 +290,8 @@ folders in the temp folder whose process is gone.
 
 Results of `get_profile`, `edit_profile` and `describe_adjustments` carry a
 `warnings` list when ART's profile version is newer than the schema's
-(`PPVERSION` 1064; 1055 added the active NamiColor matrix mask, 1058 the 0.9
-reference white and `fit_base_anchor`, 1060 the transmission floor, 1061
-removed the print LUT, paper target and Cineon export, 1064 the Density
-method; `flare` is not version-gated); edits keep working. A film-negative
-edit never raises a sidecar's `[Version]`: one older than 1046 (matrix and film-type keys) or 1055
-(NamiColor mask) is refused until it has been opened and re-saved in ART; so is enabling
-`namicolor_fit_base` below 1058 without an explicit `fit_base_anchor`.
+(`PPVERSION` 1047); edits keep working. A film-negative edit never raises a
+sidecar's `[Version]`.
 
 ## Previews
 
@@ -507,7 +475,7 @@ give jobs that must not see each other their own `ART_AXI_HOME`.
 
 | Skill | For |
 |---|---|
-| `film-negative` | Agent-led, geometry-first negative conversion: shared Density estimation, exposure-normalized comparisons, scene adaptation and final positive rendering; preserves existing power-law sidecars when requested |
+| `film-negative` | Agent-led, physical NamiColor negative conversion: uncalibrated pooled roll-fit workflow with `luminance_black`/`open_linear`, optional ColorChecker calibration (`HDCurve*` + `Matrix` + `ColorMatrix`), exposure-normalized comparisons, scene adaptation and final positive rendering |
 | `faded-slide` | Restoring faded colour slides: per-channel power-law fit against neutrals with `color_correction`, edge fading with masked regions |
 
 The negative skill provides a general observation-and-comparison workflow

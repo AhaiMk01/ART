@@ -11,7 +11,7 @@ from art_mcp import keyfile
 from art_mcp.profile import WorkingChanges, read_format
 from art_mcp.schema import AdjustmentError, parse_adjustments
 
-BASE = "[Version]\nVersion=1055\n\n[Film Negative]\nEnabled=true\nMethod=namicolor\n"
+BASE = "[Version]\nVersion=1047\n\n[Film Negative]\nEnabled=true\n"
 WINDOWS_PATH = "C:\\Users\\x\\new.cube"
 
 
@@ -95,9 +95,9 @@ def test_a_matrix_basis_bound_to_an_input_profile_path_matches_that_profile():
     # InputProfile is a file path; ART stores it escaped, and the basis is JSON
     # whose own backslashes are JSON-escaped on top of that.
     profile = keyfile.loads(
-        "[Version]\nVersion=1055\n\n"
+        "[Version]\nVersion=1047\n\n"
         "[Color Management]\nInputProfile=C:\\\\profiles\\\\cam.icc\n\n"
-        "[Film Negative]\nEnabled=true\nMethod=namicolor\nColorSpace=0\n"
+        "[Film Negative]\nEnabled=true\nColorSpace=0\n"
     )
     basis = json.dumps(
         {

@@ -84,3 +84,66 @@ def test_config_dir_follows_arts_own_rules(tmp_path):
 
     (portable / "options").write_text("[General]\nMultiUser=true\n")
     assert artdir.user_config_dir(local, art_dir=portable) == tmp_path / "local" / "ART"
+
+
+def test_find_libart_probes_nested_libart_lib_from_root(tmp_path):
+    root = make_art(tmp_path / "ART-install")
+    nested = root / "libART" / "lib" / "libART.dll"
+    nested.parent.mkdir(parents=True)
+    nested.write_bytes(b"")
+
+    assert artdir.find_libart(root, "windows") == nested
+    assert artdir.locate_libart(root, {}, None, system="windows") == nested
+
+
+def test_windows_dll_dirs_prioritizes_explicit_and_skips_fallbacks_when_self_contained(tmp_path):
+    msys_ucrt = tmp_path / "msys64" / "ucrt64" / "bin"
+    msys_ucrt.mkdir(parents=True)
+    (msys_ucrt / "libglib-2.0-0.dll").write_bytes(b"")
+
+    conda_bin = tmp_path / "miniconda3" / "Library" / "bin"
+    conda_bin.mkdir(parents=True)
+    (conda_bin / "libglib-2.0-0.dll").write_bytes(b"")
+
+    other_gtk = tmp_path / "gtk-runtime" / "bin"
+    other_gtk.mkdir(parents=True)
+    (other_gtk / "libglib-2.0-0.dll").write_bytes(b"")
+
+    env_path = os.pathsep.join([str(conda_bin), str(other_gtk)])
+
+    # 1. Self-contained install root: <art_dir>/ART-cli.exe + libglib-2.0-0.dll + libART/lib/libART.dll
+    install_root = make_art(tmp_path / "install")
+    (install_root / "libglib-2.0-0.dll").write_bytes(b"")
+    install_lib = install_root / "libART" / "lib" / "libART.dll"
+    install_lib.parent.mkdir(parents=True)
+    install_lib.write_bytes(b"")
+
+    got_install = artdir.windows_dll_dirs(install_lib, {"PATH": env_path}, msys_dirs=(msys_ucrt,))
+    assert got_install == [install_lib.parent, install_root]
+
+    # 2. Self-contained beside libART.dll with explicit ART_DLL_DIR / ART_DIR priority order
+    standalone = tmp_path / "standalone"
+    standalone.mkdir()
+    standalone_lib = standalone / "libART.dll"
+    standalone_lib.write_bytes(b"")
+    (standalone / "libglib-2.0-0.dll").write_bytes(b"")
+    explicit_dll = tmp_path / "explicit_dll"
+    explicit_dll.mkdir()
+    explicit_art = tmp_path / "explicit_art"
+    explicit_art.mkdir()
+
+    got_standalone = artdir.windows_dll_dirs(
+        standalone_lib,
+        {"ART_DLL_DIR": str(explicit_dll), "ART_DIR": str(explicit_art), "PATH": env_path},
+        msys_dirs=(msys_ucrt,),
+    )
+    assert got_standalone == [standalone, explicit_dll, explicit_art]
+
+    # 3. Non-self-contained build tree: skips Conda Library/bin, falls back to non-Conda PATH + MSYS2
+    build_lib = tmp_path / "build" / "src" / "libart" / "libART.dll"
+    build_lib.parent.mkdir(parents=True)
+    build_lib.write_bytes(b"")
+
+    got_build = artdir.windows_dll_dirs(build_lib, {"PATH": env_path}, msys_dirs=(msys_ucrt,))
+    assert got_build == [build_lib.parent, other_gtk, msys_ucrt]
+    assert conda_bin not in got_build

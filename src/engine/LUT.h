@@ -472,10 +472,12 @@ public:
                                            std::is_same<U, float>::value>::type>
     T operator[](V index) const
     {
-        int idx = (int)index; // don't use floor! The difference in negative
-                              // space is no problems here
+        if (!std::isfinite(index)) {
+            return (index > 0) ? data[upperBound] : data[0];
+        }
 
-        if (index < 0.f || !(index == index) /* check for NaN */) {
+        int idx;
+        if (index < 0.f) {
             if (clip & LUT_CLIP_BELOW) {
                 return data[0];
             }
@@ -487,6 +489,8 @@ public:
             }
 
             idx = maxs;
+        } else {
+            idx = (int)index;
         }
 
         float diff = index - (float)idx;
@@ -501,9 +505,11 @@ public:
     T getVal01(float index) const
     {
         index *= (float)upperBound;
-        int idx = (int)index; // don't use floor! The difference in negative
-                              // space is no problems here
+        if (!std::isfinite(index)) {
+            return (index > 0) ? data[upperBound] : data[0];
+        }
 
+        int idx;
         if (index < 0.f) {
             if (clip & LUT_CLIP_BELOW) {
                 return data[0];
@@ -516,6 +522,8 @@ public:
             }
 
             idx = maxs;
+        } else {
+            idx = (int)index;
         }
 
         float diff = index - (float)idx;

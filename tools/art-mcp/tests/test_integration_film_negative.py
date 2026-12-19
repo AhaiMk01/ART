@@ -62,8 +62,8 @@ def base(tmp_path, scan):
     """ART's own default profile for the scan, as the Render server starts from."""
     result, loaded = render(tmp_path, scan, {}, "base")
     assert result.returncode == 0 and loaded is not None, result.stderr
-    if "Method" not in loaded.get("Film Negative", {}):
-        pytest.skip("this ART has no film negative method")
+    if "BlackMode" not in loaded.get("Film Negative", {}):
+        pytest.skip("this ART has no upgraded physical NamiColor film negative")
     return loaded
 
 
@@ -71,7 +71,7 @@ def film(base: dict, **fields):
     # WorkingChanges edits the dict it is given: copy, so one test's profile
     # never leaks into the next built from the same base.
     changes = WorkingChanges(copy.deepcopy(base))
-    changes.edit(parse_adjustments({"film_negative": {"enabled": True, "method": "namicolor", **fields}}), [])
+    changes.edit(parse_adjustments({"film_negative": {"enabled": True, **fields}}), [])
     return changes.profile
 
 
@@ -117,21 +117,43 @@ def test_a_default_namicolor_profile_loads(tmp_path, scan, base):
 
     assert result.returncode == 0, result.stderr
     assert loaded is not None
-    assert loaded["Film Negative"]["Method"] == "namicolor"
+    assert loaded["Film Negative"]["BlackMode"] == "open_linear"
+    assert "Method" not in loaded["Film Negative"]
 
 
-@pytest.mark.parametrize("stored", ["density", "1"])
-def test_a_removed_density_method_loads_as_power_law_and_ignores_its_keys(tmp_path, scan, base, stored):
-    profile = film(base, method="power_law")
-    profile["Film Negative"].update({"Method": stored, "DensityGamma": "1.4", "RGBGains": "0.5;0;0"})
+def test_legacy_power_law_keys_are_ignored_on_load(tmp_path, scan, base):
+    profile = film(base)
+    profile["Film Negative"].update({
+        "Method": "power_law",
+        "RedRatio": "1.36",
+        "GreenExponent": "1.5",
+        "BlueRatio": "0.86",
+        "RefInput": "100;100;100;",
+        "RefOutput": "1000;1000;1000;",
+        "BackCompat": "2",
+    })
 
-    result, loaded = render(tmp_path, scan, profile, "density-removed")
+    result, loaded = render(tmp_path, scan, profile, "legacy-power-law")
 
     assert result.returncode == 0, result.stderr
     assert loaded is not None
     film_group = loaded["Film Negative"]
-    assert film_group["Method"] == "power_law"
-    assert "DensityGamma" not in film_group and "RGBGains" not in film_group
+    for gone in ("Method", "RedRatio", "GreenExponent", "BlueRatio", "RefInput", "RefOutput", "BackCompat"):
+        assert gone not in film_group
+
+
+def test_physical_namicolor_fields_round_trip(tmp_path, scan, base):
+    cm = [1.05, -0.03, -0.02, -0.01, 1.02, -0.01, 0.0, -0.04, 1.04]
+    hd_r = [[0.2, -1.5], [1.0, -0.2], [2.2, 0.9]]
+    profile = film(base, black_mode="luminance_black", color_matrix=cm, hd_curve_r=hd_r)
+
+    result, loaded = render(tmp_path, scan, profile, "physical-namicolor")
+
+    assert result.returncode == 0, result.stderr
+    assert loaded is not None
+    assert loaded["Film Negative"]["BlackMode"] == "luminance_black"
+    assert numbers(loaded["Film Negative"]["ColorMatrix"]) == pytest.approx(cm, abs=1e-6)
+    assert numbers(loaded["Film Negative"]["HDCurveR"]) == pytest.approx([0.2, -1.5, 1.0, -0.2, 2.2, 0.9], abs=1e-6)
 
 
 @pytest.mark.parametrize(
@@ -153,7 +175,7 @@ def test_a_custom_matrix_comes_back_as_written(tmp_path, scan, base, matrix):
 
 def test_namicolor_rejects_an_invalid_denominator_in_a_sidecar(tmp_path, scan, base):
     """Raw sidecars must not bypass the coupled-control validation."""
-    profile = film(base, method="namicolor")
+    profile = film(base)
     profile["Film Negative"]["NamiColorGain"] = "1;0;0;"
     result, _ = render(tmp_path, scan, profile, "invalid-namicolor")
     assert result.returncode != 0
@@ -165,7 +187,7 @@ def test_transmission_floor_keeps_black_raw_values_finite_by_default(tmp_path, b
     # floor keeps them finite, while an explicit tiny floor (1e-10) overflows.
     black = tmp_path / "black.tif"
     Image.new("RGB", (32, 32), (0, 0, 0)).save(black)
-    profile = film(base, method="namicolor", namicolor_input_gain=1, namicolor_gain=[0.218, 0.218, 0.218])
+    profile = film(base, namicolor_input_gain=1, namicolor_gain=[0.218, 0.218, 0.218])
     profile["Film Negative"].pop("TransmissionFloor", None)
     result, written = render(tmp_path, black, profile, "floor-new")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -183,7 +205,7 @@ def test_transmission_floor_keeps_black_raw_values_finite_by_default(tmp_path, b
 @pytest.mark.parametrize("film_type", ["negative", "reversal"])
 def test_namicolor_identity_is_exact(tmp_path, scan, base, film_type):
     identity = film(
-        base, method="namicolor", film_type=film_type,
+        base, film_type=film_type,
         namicolor_input_gain=0.2, namicolor_master_shift=-0.35,
     )
     result, _ = render(tmp_path, scan, identity, "mask-identity")
@@ -198,7 +220,7 @@ def test_namicolor_identity_is_exact(tmp_path, scan, base, film_type):
     assert pixels(tmp_path / "mask-stale-identity.jpg") == expected
 
     custom_identity = film(
-        identity, method="namicolor", matrix_preset="custom",
+        identity, matrix_preset="custom",
         matrix=[1, 0, 0, 0, 1, 0, 0, 0, 1], matrix_basis=BASIS,
     )
     result, _ = render(tmp_path, scan, custom_identity, "mask-custom-identity")
@@ -215,7 +237,7 @@ def test_namicolor_identity_is_exact(tmp_path, scan, base, film_type):
 ])
 @pytest.mark.parametrize("preset", ["custom", "status_m_reference"])
 def test_namicolor_active_mask_rejects_missing_or_mismatched_basis(tmp_path, scan, base, basis, preset):
-    profile = film(base, method="namicolor", namicolor_input_gain=0.2)
+    profile = film(base, namicolor_input_gain=0.2)
     # Write raw sidecar fields as well as typed success cases above: engine validation
     # must protect GUI, CLI and profiles that bypass the MCP editing policy.
     profile["Film Negative"].update({
@@ -227,7 +249,7 @@ def test_namicolor_active_mask_rejects_missing_or_mismatched_basis(tmp_path, sca
 
 
 def test_namicolor_active_custom_mask_rejects_nonfinite_sidecar_coefficients(tmp_path, scan, base):
-    profile = film(base, method="namicolor")
+    profile = film(base)
     profile["Film Negative"].update({
         "MatrixPreset": "custom", "Matrix": "nan;0;0;0;1;0;0;0;1;", "MatrixBasis": BASIS,
     })
@@ -265,7 +287,7 @@ def test_real_raw_namicolor_typed_mask_changes_pixels_and_identity_preserves_the
     if source == " ":
         source = "Unknown"
     identity = film(
-        loaded, method="namicolor", color_space="working",
+        loaded, color_space="working",
         namicolor_input_gain=0.2, namicolor_master_shift=-0.35,
     )
     identity["Color Management"]["WorkingProfile"] = "Rec2020"
@@ -277,7 +299,7 @@ def test_real_raw_namicolor_typed_mask_changes_pixels_and_identity_preserves_the
         "input_gamma": "1", "source": source,
     })
     custom_identity = film(
-        identity, method="namicolor", matrix_preset="custom",
+        identity, matrix_preset="custom",
         matrix=[1, 0, 0, 0, 1, 0, 0, 0, 1], matrix_basis=basis,
     )
     result, _ = render(tmp_path, raw, custom_identity, "raw-custom-identity")
@@ -294,11 +316,11 @@ def test_real_raw_namicolor_typed_mask_changes_pixels_and_identity_preserves_the
 
 
 def _unit_white_profile(base, version=None, **fields):
-    """NamiColor with input gain 0 and a shift that puts every channel on Cineon code 685,
+    """NamiColor with reversal input gain 0 and a shift that puts every channel on Cineon code 685,
     exported as unprinted linear float: the pixel value is the decode's reference white."""
     profile = film(
-        base, method="namicolor", color_space="working", namicolor_input_gain=0,
-        namicolor_shift=[685 / 1023 - 1] * 3, **fields,
+        base, film_type="reversal", color_space="working", namicolor_input_gain=0,
+        namicolor_shift=[685 / 1023 - 0.8] * 3, **fields,
     )
     profile["Exposure"]["Enabled"] = "false"
     profile["Color Management"].update({"WorkingProfile": "sRGB", "OutputProfile": "(none)"})

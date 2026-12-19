@@ -319,9 +319,15 @@ private:
         } else {
             img = new Imagefloat(fw, fh);
         }
+        const bool rawFilmInput =
+            imgsrc->isRAW() && params.filmNegative.enabled &&
+            params.filmNegative.colorSpace ==
+                FilmNegativeParams::ColorSpace::INPUT;
+        const ColorTemp getImageWB = rawFilmInput ? ColorTemp() : currWB;
         {
             ART_PROFILE_SCOPE("raw:getImage");
-            imgsrc->getImage(currWB, tr, img, pp, params.exposure, params.raw);
+            imgsrc->getImage(getImageWB, tr, img, pp, params.exposure,
+                             params.raw);
         }
         img->assignColorSpace(params.icm.workingProfile);
 
@@ -401,19 +407,35 @@ private:
                       << std::endl;
         }
 
-        bool converted = false;
-        if (params.filmNegative.colorSpace !=
-            FilmNegativeParams::ColorSpace::INPUT) {
+        std::vector<uint8_t> floorHitMask;
+        if (!params.filmNegative.enabled) {
+            ART_PROFILE_SCOPE("input-profile");
+            imgsrc->convertColorSpace(img, params.icm, currWB);
+        } else if (params.filmNegative.colorSpace ==
+                   FilmNegativeParams::ColorSpace::WORKING) {
             {
                 ART_PROFILE_SCOPE("input-profile");
                 imgsrc->convertColorSpace(img, params.icm, currWB);
             }
-            converted = true;
-        }
-
-        if (params.filmNegative.enabled) {
-            FilmNegativeParams copy = params.filmNegative;
-            ipf.filmNegativeProcess(img, img, copy, params.raw, imgsrc, currWB);
+            ipf.filmNegativeProcess(img, img, params.filmNegative, params.raw,
+                                    imgsrc, currWB,
+                                    stats_req ? &floorHitMask : nullptr);
+            if (ipf.filmNegativeContractFailed()) {
+                if (stats_res) {
+                    stats_res->error = "the film negative conversion failed "
+                                       "(see the message above)";
+                }
+                return fail();
+            }
+        } else { // INPUT: linearize TRC only (non-RAW) or linear sensor RGB (RAW);
+                 // never push the inverted positive back through the input ICC TRC!
+            if (!imgsrc->isRAW()) {
+                ART_PROFILE_SCOPE("input-trc");
+                imgsrc->linearizeInputTRC(img, params.icm);
+            }
+            ipf.filmNegativeProcess(img, img, params.filmNegative, params.raw,
+                                    imgsrc, currWB,
+                                    stats_req ? &floorHitMask : nullptr);
             if (ipf.filmNegativeContractFailed()) {
                 if (stats_res) {
                     stats_res->error = "the film negative conversion failed "
@@ -422,18 +444,12 @@ private:
                 return fail();
             }
         }
-
-        if (!converted) {
-            {
-                ART_PROFILE_SCOPE("input-profile");
-                imgsrc->convertColorSpace(img, params.icm, currWB);
-            }
-        }
         sanitize("input");
 
         if (stats_req) {
             // the CONVERTED tap: nothing of the pipeline after this runs
-            filmStageStats(img, params, *stats_req, *stats_res);
+            filmStageStats(img, params, *stats_req, *stats_res,
+                           floorHitMask.empty() ? nullptr : &floorHitMask);
             ipf_p.reset(); // it points into job->pparams
             delete img;
             img = nullptr;
@@ -711,7 +727,8 @@ private:
         const procparams::ProcParams &params = job->pparams;
         ImProcFunctions &ipf = *(ipf_p.get());
 
-        if (!params.crop.enabled || is_fast || ipf.stage0NeedsFullImage()) {
+        if (!params.crop.enabled || is_fast || ipf.stage0NeedsFullImage() ||
+            stats_req) {
             return false;
         }
         // Not crop-local: denoise would change near the edges of the region,

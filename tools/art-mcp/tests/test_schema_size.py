@@ -92,7 +92,7 @@ async def test_the_input_schemas_of_a_server_together_stay_small(tools):
 async def test_the_adjustments_schema_has_no_pydantic_or_ART_bookkeeping_noise(tools):
     schema = tools["edit_profile"].input_schema
     noise = {"title", "default", "additionalProperties", "key", "art_default", "unit", "group",
-             "stored_as", "default_from", "curve", "read_as", "rgb"}  # fmt: skip
+             "stored_as", "default_from", "curve", "read_as", "rgb", "unbounded", "hd_curve"}  # fmt: skip
 
     for name, model in schema["$defs"].items():
         assert not noise & model.keys(), name
@@ -125,8 +125,10 @@ async def test_the_schema_keeps_what_a_caller_needs_to_form_a_request(tools):
     vignetting = tool_schema(schema, "vignetting")["properties"]
     assert "% of image width" in vignetting["center_x"]["description"]
     film = tool_schema(schema, "film_negative")
-    ref_input = film["properties"]["ref_input"]
-    assert ref_input["minItems"] == 3 and "linear value" in ref_input["description"]
+    flare = film["properties"]["flare"]
+    assert flare["minItems"] == 3 and "pre-log" in flare["description"]
+    assert film["properties"]["black_mode"]["enum"] == ["open_linear", "luminance_black", "cineon_channel"]
+    assert film["properties"]["color_matrix"]["minItems"] == 9
     assert "sample_spots" in film["description"]  # the tool's prose is kept
     assert "v*slope + offset/2" in tool_schema(schema, "color_correction")["description"]
     text = json.dumps(schema)
@@ -158,7 +160,8 @@ async def test_the_compact_schema_is_a_valid_schema_that_agrees_with_the_server_
             "curve1": {"type": "spline", "points": [[0, 0], [0.5, 0.6], [1, 1]]}, "curve2": {"type": "linear"}}},
         {"color_correction": {"regions": [
             None, {"b": {"slope": 0.85}, "mask": {"shapes": [None, {"type": "gradient"}]}}]}},
-        {"film_negative": {"ref_input": [1, 2, 3]}},
+        {"film_negative": {"flare": [0.01, 0.02, 0.03], "black_mode": "luminance_black",
+                           "transmission_floor": 0.0001, "hd_curve_r": [[0.2, -1.0], [1.5, 0.5]]}},
     ]  # fmt: skip
     rejected = [
         {"exposure": {"compensation": 12.5}},
@@ -167,7 +170,10 @@ async def test_the_compact_schema_is_a_valid_schema_that_agrees_with_the_server_
         {"tone_curve": {"curve1": {"type": "wavy", "points": [[0, 0], [1, 1]]}}},
         {"color_correction": {"regions": [{"r": {"slope": 11}}]}},
         {"color_correction": {"regions": [{"mask": {"shapes": [{"type": "rectangle", "mode": "xor"}]}}]}},
-        {"film_negative": {"ref_input": [1, 2]}},
+        {"film_negative": {"flare": [0.1, 0.2]}},
+        {"film_negative": {"black_mode": "bogus"}},
+        {"film_negative": {"transmission_floor": 0.0}},
+        {"film_negative": {"transmission_floor": 0.6}},
     ]  # fmt: skip
 
     for adjustments in accepted:

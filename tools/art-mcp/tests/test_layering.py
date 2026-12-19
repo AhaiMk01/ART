@@ -9,7 +9,11 @@ BASE = {
     "Crop": {"Enabled": "true", "X": "100"},
     "ColorCorrection": {"Enabled": "true", "LabRegionA_1": "0.1", "LabRegionA_2": "0.2"},
     "DynamicRangeCompression": {"Enabled": "false", "Threshold": "30", "Amount": "20", "SaturationControl": "false"},
-    "Film Negative": {"Enabled": "false", "Method": "namicolor", "RedRatio": "1.0"},
+    "Film Negative": {
+        "Enabled": "false",
+        "BlackMode": "open_linear",
+        "NamiColorMasterShift": "-0.2",
+    },
 }
 
 
@@ -39,40 +43,10 @@ def test_color_correction_regions_are_replaced_whole():
     assert merged["ColorCorrection"] == {"Enabled": "true", "LabRegionA_1": "0.5"}  # region 2 is gone
 
 
-def test_old_film_keys_without_a_method_select_power_law():
-    for version in ({}, {"Version": {"Version": "1045"}}):
-        merged = overlay(BASE, {**version, "Film Negative": {"RedRatio": "1.3"}})
-
-        assert merged["Film Negative"]["Method"] == "power_law"
-
-
-def test_a_method_or_fork_keys_keep_the_film_method():
-    with_method = overlay(BASE, {"Film Negative": {"RedRatio": "1.3", "Method": "namicolor"}})
-    no_old_keys = overlay(BASE, {"Film Negative": {"Enabled": "true"}})
-    color_space_only = overlay(BASE, {"Version": {"Version": "1047"}, "Film Negative": {"ColorSpace": "0"}})
-    with_nami = overlay(
-        BASE,
-        {"Version": {"Version": "1047"}, "Film Negative": {"RedRatio": "1.3", "NamiColorMasterGain": "0.1"}},
-    )
-    with_matrix = overlay(
-        BASE,
-        {"Version": {"Version": "1047"}, "Film Negative": {"RedRatio": "1.3", "MatrixPreset": "identity"}},
-    )
-    with_flare = overlay(
-        BASE,
-        {"Version": {"Version": "1047"}, "Film Negative": {"RedRatio": "1.3", "Flare": "0.01;0.01;0.01"}},
-    )
-
-    assert [
-        m["Film Negative"]["Method"]
-        for m in (with_method, no_old_keys, color_space_only, with_nami, with_matrix, with_flare)
-    ] == ["namicolor"] * 6
-
-
-def test_official_upstream_1046_and_1047_power_law_preset_overrides_namicolor():
-    for version in ("1046", "1047"):
-        upstream_preset = {
-            "Version": {"AppVersion": "1.26", "Version": version},
+def test_legacy_power_law_keys_in_old_layers_never_inject_method_or_crash():
+    for version in ({}, {"Version": {"Version": "1045"}}, {"Version": {"Version": "1047"}}):
+        legacy_layer = {
+            **version,
             "Film Negative": {
                 "Enabled": "true",
                 "RedRatio": "1.36",
@@ -80,13 +54,33 @@ def test_official_upstream_1046_and_1047_power_law_preset_overrides_namicolor():
                 "BlueRatio": "0.86",
                 "RefInput": "100;80;60",
                 "RefOutput": "2730;2730;2730",
-                "ColorSpace": "0",
+                "BackCompat": "2",
             },
         }
-        merged = overlay(BASE, upstream_preset)
+        merged = overlay(BASE, legacy_layer)
 
-        assert merged["Film Negative"]["Method"] == "power_law"
-        assert merged["Film Negative"]["RedRatio"] == "1.36"
+        assert "Method" not in merged["Film Negative"]
+        assert merged["Film Negative"]["BlackMode"] == "open_linear"
+        assert merged["Film Negative"]["NamiColorMasterShift"] == "-0.2"
+        assert merged["Film Negative"]["Enabled"] == "true"
+
+
+def test_physical_namicolor_partial_updates_only_listed_keys():
+    layer = {
+        "Film Negative": {
+            "Enabled": "true",
+            "BlackMode": "luminance_black",
+            "ColorMatrix": "1.1;-0.05;-0.05;0;1;0;0;-0.05;1.05",
+            "HDCurveR": "0.2;-1.2;1.6;0.6",
+        }
+    }
+    merged = overlay(BASE, layer)
+
+    assert merged["Film Negative"]["Enabled"] == "true"
+    assert merged["Film Negative"]["BlackMode"] == "luminance_black"
+    assert merged["Film Negative"]["NamiColorMasterShift"] == "-0.2"
+    assert merged["Film Negative"]["ColorMatrix"] == "1.1;-0.05;-0.05;0;1;0;0;-0.05;1.05"
+    assert merged["Film Negative"]["HDCurveR"] == "0.2;-1.2;1.6;0.6"
 
 
 def test_fattal_tone_mapping_partial_canonicalizes_into_dynamic_range_compression():

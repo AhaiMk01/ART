@@ -232,3 +232,25 @@ def test_the_fields_that_depend_on_which_camera_took_the_file_say_so():
         assert "THIS file" in fields[name]["description"], name
         assert "digitising camera" in fields[name]["description"], name
     assert "manual lens" in fields["aperture"]["description"]
+
+
+@pytest.mark.parametrize(
+    ("info", "expected_icc", "expected_trc"),
+    [
+        ({"embedded_icc": True, "resolved_input_trc": "embedded_icc"}, True, "embedded_icc"),
+        ({"embedded_icc": False, "resolved_input_trc": "srgb_fallback"}, False, "srgb_fallback"),
+        ({"embedded_icc": False, "resolved_input_trc": "raw_linear"}, False, "raw_linear"),
+        ({"embedded_icc": False, "resolved_input_trc": "none"}, False, "none"),
+        ({"embedded_icc": False, "resolved_input_trc": "explicit_profile"}, False, "explicit_profile"),
+        ({"embedded_icc": True, "resolved_input_trc": "linear_icc"}, True, "linear_icc"),
+        ({"embedded_icc": True, "resolved_input_trc": "unsupported_icc_trc"}, True, "unsupported_icc_trc"),
+        ({"embedded_icc": False, "resolved_input_trc": "ocio_profile"}, False, "ocio_profile"),
+        ({"embedded_icc": "yes", "resolved_input_trc": "  "}, None, None),
+        ({}, None, None),
+    ],
+)
+def test_embedded_icc_and_resolved_input_trc_are_parsed_from_get_info(info, expected_icc, expected_trc):
+    m = parse_art_metadata(SONY_META, info)
+
+    assert m.embedded_icc is expected_icc
+    assert m.resolved_input_trc == expected_trc

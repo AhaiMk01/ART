@@ -7,6 +7,7 @@ Changes arrive as *adjustments* (typed, range-checked, see ``schema``) and/or
 partial profile.
 """
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -26,16 +27,15 @@ from art_mcp.colorcorrection import compile_edits as compile_color_correction
 from art_mcp.curves import LinearCurve, PointCurve, curve_warnings, decode, drawn_points, encode
 from art_mcp.filmnegative import GROUP as FILM_GROUP
 from art_mcp.filmnegative import (
-    Estimate,
-    check_legacy,
     check_matrix_coefficients,
     check_namicolor,
     check_namicolor_matrix_basis,
+    default_black_mode,
+    format_float,
+    format_hd_curve,
     format_triple,
-    is_legacy,
     parse_triple,
-    picker_edits,
-    profile_version,
+    read_hd_curve_field,
     read_matrix_field,
     read_triple_field,
 )
@@ -273,7 +273,7 @@ def _arp_value(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float):
-        return f"{value:.10g}"
+        return format_float(value)
     if isinstance(value, str):
         return escape(value)
     return str(value)
@@ -320,7 +320,7 @@ class WorkingChanges:
     def _compile(
         self,
         adjustments: Adjustments,
-        film_estimate: Estimate | None = None,
+        post_raw: KeyFile | None = None,
     ) -> tuple[list[RawEdit], list[RawEdit], list[Created], list[str]]:
         """The (explicit, implied) edits an adjustments request amounts to,
         what it creates (with the keys ART gets at their defaults) and warnings
@@ -340,10 +340,10 @@ class WorkingChanges:
                 created += cc_created
                 continue
             if name == "film_negative":
-                check_legacy(tool, self.profile.get(group), profile_version(self.profile))
-                check_namicolor(tool, self.profile.get(group))
-                check_matrix_coefficients(tool, self.profile.get(group))
-                check_namicolor_matrix_basis(tool, self.profile)
+                effective = post_raw if post_raw is not None else self.profile
+                check_namicolor(tool, effective.get(group))
+                check_matrix_coefficients(tool, effective.get(group))
+                check_namicolor_matrix_basis(tool, effective)
             values = {f: getattr(tool, f) for f in model.model_fields if getattr(tool, f) is not None}
             if not values:
                 continue
@@ -357,10 +357,24 @@ class WorkingChanges:
                         f"{name}: {f} can't hold a line-break character other than "
                         f"a plain newline (found U+{ord(min(stray)):04X})",
                     )
-                if isinstance(v, list):  # a reference: r;g;b
-                    if parse_triple(self._value(group, field_key(model, f))) == tuple(v):
+                if isinstance(extra, dict) and extra.get("hd_curve"):
+                    key = field_key(model, f)
+                    if read_hd_curve_field(self._value(group, key)) == v:
+                        continue
+                    explicit.append(RawEdit(group=group, key=key, value=format_hd_curve(v)))
+                    continue
+                if isinstance(extra, dict) and extra.get("matrix"):
+                    key = field_key(model, f)
+                    bounded = not bool(extra.get("unbounded", False))
+                    if read_matrix_field(self._value(group, key), bounded=bounded) == [float(x) for x in v]:
+                        continue
+                    explicit.append(RawEdit(group=group, key=key, value=format_triple(v)))
+                    continue
+                if isinstance(v, list):  # rgb triple: r;g;b
+                    key = field_key(model, f)
+                    if parse_triple(self._value(group, key)) == tuple(v):
                         continue  # already that value: not a change
-                    explicit.append(RawEdit(group=group, key=field_key(model, f), value=format_triple(v)))
+                    explicit.append(RawEdit(group=group, key=key, value=format_triple(v)))
                     continue
                 edit = RawEdit(
                     group=field_group(model, f, group),
@@ -382,10 +396,6 @@ class WorkingChanges:
                 implied.append(RawEdit(group=group, key="Setting", value="CustomTemp"))
             if name == "tone_curve":
                 implied += self._tone_curve_implied(group, values)
-            if name == "film_negative":
-                picked, notes = picker_edits(tool, self.profile.get(group), film_estimate)
-                implied += picked
-                warnings += notes
         return explicit, implied, created, warnings
 
     def _tone_curve_implied(self, group: str, values: dict[str, Any]) -> list[RawEdit]:
@@ -407,7 +417,6 @@ class WorkingChanges:
         self,
         adjustments: Adjustments | None,
         raw_edits: list[RawEdit],
-        film_estimate: Estimate | None = None,
     ) -> EditOutcome:
         """Apply adjustments and raw edits together, all or nothing.
 
@@ -415,9 +424,7 @@ class WorkingChanges:
         do nothing in ART, silently); keys an adjustment sets are valid by
         definition (ART omits some, e.g. ``Equal`` at its default). A raw edit
         and an adjustment on the same key conflict, but a raw edit of a key an
-        adjustment only *implies* wins. ``film_estimate``: ART's current Film
-        Negative medians as sampled, for a request that needs them
-        (``filmnegative.current_estimate``)."""
+        adjustment only *implies* wins."""
         versioned = [e for e in raw_edits if e.group == VERSION_GROUP]
         if versioned:
             # Which ART version wrote the profile decides how ART migrates it.
@@ -430,8 +437,13 @@ class WorkingChanges:
         if broken:
             names = ", ".join(e.name for e in broken)
             raise AdjustmentError("out_of_range", f"a value can't hold a line break (write \\n for a newline): {names}")
+        post_raw = self.profile
+        if raw_edits and adjustments is not None:
+            post_raw = {group: dict(entries) for group, entries in self.profile.items()}
+            for e in raw_edits:
+                post_raw.setdefault(e.group, {})[e.key] = e.value
         explicit, implied, created, warnings = (
-            self._compile(adjustments, film_estimate) if adjustments else ([], [], [], [])
+            self._compile(adjustments, post_raw=post_raw) if adjustments else ([], [], [], [])
         )
         defaults = [e for c in created for e in c.defaults]
         raw_names = {e.name for e in raw_edits}
@@ -459,8 +471,6 @@ class WorkingChanges:
                     out.append(RawEdit(group=e.group, key=e.key, value=final))
             return out
 
-        if any(e.name == f"[{FILM_GROUP}] RefOutput" for e in raw_edits):
-            warnings = []  # a raw RefOutput overrides the computed one
         return EditOutcome(
             changed=changed_edits(edits), implied=changed_edits(implied), created=created, warnings=warnings
         )
@@ -600,8 +610,6 @@ def typed_adjustments(profile: KeyFile) -> tuple[dict[str, dict[str, Any]], set[
             typed[name], cc_consumed = read_color_correction(entries)
             consumed |= cc_consumed
             continue
-        if name == "film_negative" and is_legacy(entries, profile_version(profile)):
-            continue  # legacy forms stay raw
         values: dict[str, Any] = {}
         for field, info in model.model_fields.items():
             extra = info.json_schema_extra
@@ -623,14 +631,28 @@ def typed_adjustments(profile: KeyFile) -> tuple[dict[str, dict[str, Any]], set[
                     consumed.add((field_grp, key))
                 continue
             if extra.get("matrix"):
-                matrix = read_matrix_field(stored) if stored is not None else extra["art_default"]
+                bounded = not bool(extra.get("unbounded", False))
+                matrix = (
+                    read_matrix_field(stored, bounded=bounded) if stored is not None else extra["art_default"]
+                )
                 if matrix is None:
                     continue
                 values[field] = matrix
                 if stored is not None:
                     consumed.add((field_grp, key))
                 continue
+            if extra.get("hd_curve"):
+                curve_pts = read_hd_curve_field(stored) if stored is not None else extra["art_default"]
+                if curve_pts is None:
+                    continue
+                values[field] = curve_pts
+                if stored is not None:
+                    consumed.add((field_grp, key))
+                continue
             if stored is None:
+                if name == "film_negative" and field == "black_mode":
+                    values[field] = default_black_mode(entries)
+                    continue
                 source = extra.get("default_from")
                 if source is None:
                     values[field] = extra["art_default"]
@@ -650,9 +672,17 @@ def typed_adjustments(profile: KeyFile) -> tuple[dict[str, dict[str, Any]], set[
             if info.annotation == FREE_TEXT:
                 text = unescape(text)
             try:
-                values[field] = TypeAdapter(info.annotation).validate_python(text)
+                parsed_value = TypeAdapter(info.annotation).validate_python(text)
             except ValidationError:
                 continue
+            if name == "film_negative" and field == "transmission_floor":
+                if not (
+                    isinstance(parsed_value, (int, float))
+                    and math.isfinite(parsed_value)
+                    and 0.0 < parsed_value <= 0.5
+                ):
+                    continue
+            values[field] = parsed_value
             consumed.add((field_grp, key))
         typed[name] = values
     return typed, consumed

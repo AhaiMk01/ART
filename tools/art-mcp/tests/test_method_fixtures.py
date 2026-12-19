@@ -1,18 +1,17 @@
-"""Independent fixtures for the film-negative method-load rule and a few
-NamiColor reference literals.
+"""Independent fixtures for legacy Film Negative sidecars and NamiColor reference
+literals.
 
-These are reference-formula checks on literals: they do not call the engine.
+PowerLaw has been removed: legacy PowerLaw keys in old `.arp` files must load,
+overlay, and read cleanly without crashing or injecting `Method=power_law`.
 Engine coverage lives in test_integration_film_negative.py (needs ART_DIR).
-
-Profile method selection is implemented only in C++:
-ProcParams::load and KeyFilePartialProfile::applyTo in
-src/engine/procparams.cc. tools/art-mcp keyfile loading does not mirror that
-rule, so the sidecar cases below only lock the fixture files a human or
-art-cli can load. They do not pretend a Python merge selected the method.
 """
 
 import math
 from pathlib import Path
+
+from art_mcp import keyfile
+from art_mcp.layering import overlay
+from art_mcp.profile import read_format
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -27,18 +26,14 @@ R_DISPLACEMENT = (1.0197, -0.0052, 0.0131)
 # Colour: (685 + 300*log10(0.18*(1-b)+b)) with b = 10**((95-685)/300).
 CINEON_018_CODE = 467.837964
 
-OLD_KEYS = {
-    "RedRatio",
-    "GreenExponent",
-    "BlueRatio",
-    "RedBase",
-    "GreenBase",
-    "BlueBase",
-    "RefInput",
-    "RefOutput",
-    "ColorSpace",
-    "BackCompat",
-}
+FIXTURE_NAMES = (
+    "current_partial_no_method.arp",
+    "old_sidecar_no_method.arp",
+    "prefeature_partial_enabled_only.arp",
+    "prefeature_partial_old_keys.arp",
+    "versionless_new_fields_only.arp",
+    "versionless_old_keys.arp",
+)
 
 
 def test_reference_matrix_r_displacement_is_the_published_column():
@@ -60,61 +55,68 @@ def test_cineon_black_white_and_linear_018():
     assert abs(white - 685 / 1023.0) < 1e-12
 
 
-def _entries(name):
-    text = (FIXTURES / name).read_text(encoding="utf-8")
-    group = None
-    out = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            group = line[1:-1]
-            out.setdefault(group, {})
-            continue
-        key, value = line.split("=", 1)
-        out[group][key] = value
-    return out
+def test_all_legacy_fixtures_load_overlay_and_read_cleanly_without_power_law():
+    base = {
+        "Version": {"Version": "1047"},
+        "Film Negative": {"Enabled": "false", "BlackMode": "open_linear"},
+    }
+    for name in FIXTURE_NAMES:
+        layer = keyfile.loads((FIXTURES / name).read_text(encoding="utf-8"))
+        assert "Method" not in layer["Film Negative"]
+
+        merged = overlay(base, layer)
+        assert "Method" not in merged["Film Negative"]
+        assert merged["Film Negative"]["BlackMode"] == "open_linear"
+
+        view = read_format(merged)
+        assert "film_negative" in view.adjustments
+        assert "method" not in view.adjustments["film_negative"]
+        assert view.adjustments["film_negative"]["black_mode"] == "open_linear"
 
 
-def _spec_selects_power_law(entries):
-    """Issue #46 rule, written here so the fixtures stay honest.
+def test_legacy_method_namicolor_without_black_mode_preserves_cineon_channel():
+    base = {
+        "Version": {"Version": "1047"},
+        "Film Negative": {"Enabled": "false", "BlackMode": "open_linear"},
+    }
+    for spelling in ("namicolor", "NamiColor", "NAMICOLOR"):
+        legacy = {
+            "Version": {"Version": "1046"},
+            "Film Negative": {
+                "Enabled": "true",
+                "Method": spelling,
+                "NamiColorInputGain": "0.5",
+            },
+        }
+        # Reading directly treats missing BlackMode with Method=namicolor as cineon_channel.
+        assert read_format(legacy).adjustments["film_negative"]["black_mode"] == "cineon_channel"
 
-    This is not ProcParams::load. That function is the implementation.
-    """
-    film = entries.get("Film Negative", {})
-    if "Method" in film:
-        return False
-    if not OLD_KEYS.intersection(film):
-        return False
-    version = entries.get("Version", {}).get("Version")
-    if version is None:
-        return True
-    return int(version) < 1046
+        # Laying over a modern open_linear default preserves cineon_channel instead of switching.
+        merged = overlay(base, legacy)
+        assert merged["Film Negative"]["BlackMode"] == "cineon_channel"
+        assert read_format(merged).adjustments["film_negative"]["black_mode"] == "cineon_channel"
 
+        # Laying an unrelated partial over a legacy base also preserves cineon_channel.
+        base_merged = overlay(legacy, {"Exposure": {"Compensation": "0.5"}})
+        assert base_merged["Film Negative"]["BlackMode"] == "cineon_channel"
+        assert read_format(base_merged).adjustments["film_negative"]["black_mode"] == "cineon_channel"
 
-def test_old_sidecar_without_method_is_the_power_law_fixture():
-    entries = _entries("old_sidecar_no_method.arp")
-    assert "Method" not in entries["Film Negative"]
-    assert int(entries["Version"]["Version"]) < 1046
-    assert _spec_selects_power_law(entries)
+        # An explicit BlackMode in the same profile or a later layer wins.
+        explicit = {
+            "Version": {"Version": "1047"},
+            "Film Negative": {"Enabled": "true", "Method": spelling, "BlackMode": "open_linear"},
+        }
+        assert read_format(explicit).adjustments["film_negative"]["black_mode"] == "open_linear"
+        assert overlay(base, explicit)["Film Negative"]["BlackMode"] == "open_linear"
+        assert (
+            overlay(base, legacy, {"Film Negative": {"BlackMode": "luminance_black"}})["Film Negative"]["BlackMode"]
+            == "luminance_black"
+        )
 
-
-def test_partial_method_fixtures_match_the_spec_rule():
-    # C++: ProcParams::load, KeyFilePartialProfile::applyTo.
-    assert not _spec_selects_power_law(_entries("current_partial_no_method.arp"))
-    assert _spec_selects_power_law(_entries("prefeature_partial_old_keys.arp"))
-    assert not _spec_selects_power_law(
-        _entries("prefeature_partial_enabled_only.arp")
-    )
-    assert _spec_selects_power_law(_entries("versionless_old_keys.arp"))
-    assert not _spec_selects_power_law(_entries("versionless_new_fields_only.arp"))
-    for name in (
-        "current_partial_no_method.arp",
-        "prefeature_partial_old_keys.arp",
-        "prefeature_partial_enabled_only.arp",
-        "versionless_old_keys.arp",
-        "versionless_new_fields_only.arp",
-        "old_sidecar_no_method.arp",
-    ):
-        assert "Method" not in _entries(name)["Film Negative"]
+    # Non-namicolor legacy Method values keep the open_linear default.
+    power_law = {
+        "Version": {"Version": "1045"},
+        "Film Negative": {"Enabled": "true", "Method": "power_law"},
+    }
+    assert read_format(power_law).adjustments["film_negative"]["black_mode"] == "open_linear"
+    assert overlay(base, power_law)["Film Negative"]["BlackMode"] == "open_linear"

@@ -1,19 +1,9 @@
 {
  "groups": {
   "Film Negative": [
-   "Method",
    "Enabled",
    "FilmType",
-   "RedRatio",
-   "GreenExponent",
-   "BlueRatio",
-   "RedBase",
-   "GreenBase",
-   "BlueBase",
    "ColorSpace",
-   "RefInput",
-   "RefOutput",
-   "BackCompat",
    "InputGamma",
    "NamiColorInputGain",
    "NamiColorMasterGain",
@@ -25,8 +15,13 @@
    "NamiColorBlack",
    "NamiColorGain",
    "NamiColorShift",
+   "BlackMode",
    "MatrixPreset",
    "Matrix",
+   "ColorMatrix",
+   "HDCurveR",
+   "HDCurveG",
+   "HDCurveB",
    "MatrixBasis",
    "CalibrationNote",
    "CineonReferenceWhite"

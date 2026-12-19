@@ -1,128 +1,19 @@
-"""The typed ``film_negative`` adjustment: references as ``r;g;b`` lists, ART's
-reference-picker rule and the estimate of ART's channel medians (spec
-Appendix A).
+"""The typed ``film_negative`` adjustment: physical NamiColor log-density inversion,
+3x3 dye matrix, H&D sensitometric curves, black modes, and linear 3x3 scene matrix.
 
-Pure code: sampling is injected (a ``Sampler``), so nothing here runs libART
-or talks to ART; callers pass their own spot sampler.
-
-ART's maths (``src/engine/filmnegativeproc.cc``, ``doProcess``): per channel
-``out = min(mult * in ^ exp, 65535)`` with ``exp = -(green_exponent * (red_ratio,
-1, blue_ratio))`` and ``mult_c = ref_output_c / max(ref_input_c, 1) ^ exp_c``.
-A reference whose green is <= 0 is unset: ``ref_input`` then comes from the
-channel medians of the central 60% of the input (20% border cut) and
-``ref_output`` is 65535/24 grey.
+Pure validation and serialization helpers; nothing here runs libART or talks to ART.
 """
 
 import json
 import math
-import statistics
-from collections.abc import Callable
-from dataclasses import dataclass
 
 from art_mcp.keyfile import KeyFile, unescape
-from art_mcp.sampling import SpotSamples
-from art_mcp.schema import AdjustmentError, Adjustments, FilmNegative, RawEdit
+from art_mcp.schema import AdjustmentError, FilmNegative
 
 GROUP = "Film Negative"
-MAXVALF = 65535.0
-DEFAULT_OUTPUT = MAXVALF / 24.0
-"""The grey ART maps the median estimate to when ``RefOutput`` is unset."""
-LUMA = (0.2126729, 0.7151521, 0.0721750)
-"""Rec.709 luminance weights, as ``Color::rgbLuminance`` in ART's picker."""
-DEFAULTS = {"RedRatio": 1.36, "GreenExponent": 1.5, "BlueRatio": 0.86}
-
-GRID = 8
-"""The estimate samples a GRID x GRID grid (64 spots) of the central area."""
-BORDER_PERCENT = 20
-"""ART's median border cut (``getMedians(input, 20)``)."""
-SPOT_SIZE = 64
-SAMPLE_BATCH = 16
-"""Spots per sampling run (``MAX_SPOTS``, the most one ``sample-spots`` request takes)."""
 
 Triple = tuple[float, float, float]
 Group = dict[str, str]
-
-
-class SamplingUnsupported(Exception):
-    """The ART in use can't sample spots (a release ``art-cli``)."""
-
-
-Sampler = Callable[[list[tuple[int, int]], int, str], list[Triple]]
-"""Given spots (frame pixels), their size and the space (``working`` or
-``input``): each spot's average [r, g, b]. Raises ``SamplingUnsupported``."""
-
-
-@dataclass(frozen=True)
-class Estimate:
-    """What sampling found for a request that needs ART's current medians."""
-
-    medians: Triple | None
-    """The estimated channel medians; None when they couldn't be sampled."""
-    why: str | None = None
-    """Why they couldn't (when ``medians`` is None)."""
-
-
-def parse_triple(text: str | None) -> Triple | None:
-    """``r;g;b`` (a trailing ``;`` is fine) as three numbers; None if absent
-    or not three numbers."""
-    if text is None:
-        return None
-    parts = [p for p in text.strip().split(";") if p != ""]
-    if len(parts) != 3:
-        return None
-    try:
-        r, g, b = (float(p) for p in parts)
-    except ValueError:
-        return None
-    return r, g, b
-
-
-def format_triple(values: list[float] | Triple) -> str:
-    return ";".join(f"{v:.10g}" for v in values)
-
-
-def profile_version(profile: KeyFile) -> int | None:
-    """The stored ``[Version] Version``. ART treats a sidecar without one (or
-    with an unreadable one) as current, so None means "no migration"."""
-    text = (profile.get("Version") or {}).get("Version", "")
-    return int(text) if text.isdigit() else None
-
-
-def is_legacy(entries: Group, version: int | None = None) -> bool:
-    """An active power-law profile whose references ART upgrades from V1/V2.
-    Other methods retain this compatibility data inactive. Below Version 1039
-    ART ignores RefInput/RefOutput/ColorSpace and converts the references."""
-    if entries.get("Method") in ("namicolor", "2"):
-        return False
-    if version is not None and version < 1039:
-        return True
-    return entries.get("BackCompat", "0") not in ("0", "") or "RedBase" in entries
-
-
-def _number(entries: Group, key: str) -> float:
-    try:
-        return float(entries[key])
-    except (KeyError, ValueError):
-        return DEFAULTS[key]
-
-
-def _stored_triple(entries: Group, key: str) -> Triple:
-    return parse_triple(entries.get(key)) or (0.0, 0.0, 0.0)
-
-
-def exponents(entries: Group) -> Triple:
-    """(rexp, gexp, bexp) of the stored settings."""
-    green = _number(entries, "GreenExponent")
-    return (
-        -(green * _number(entries, "RedRatio")),
-        -green,
-        -(green * _number(entries, "BlueRatio")),
-    )
-
-
-def read_color_space(entries: Group) -> str:
-    return "input" if entries.get("ColorSpace") == "0" else "working"
-
 
 IDENTITY_MATRIX = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 STATUS_M_MATRIX = (
@@ -137,22 +28,123 @@ STATUS_M_MATRIX = (
     0.9712,
 )
 
+_PRESET = {
+    "0": "identity",
+    "1": "status_m_reference",
+    "2": "custom",
+    "identity": "identity",
+    "status_m_reference": "status_m_reference",
+    "custom": "custom",
+}
 
-def read_matrix_field(stored: str | None) -> list[float] | None:
-    """Nine semicolon-separated coefficients, or None if the stored text
-    is not nine finite numbers in -10..10."""
+_FILM_TYPE = {
+    "0": "negative",
+    "1": "reversal",
+    "negative": "negative",
+    "reversal": "reversal",
+}
+
+DEFAULT_TRANSMISSION_FLOOR = 1.0 / 65535.0
+
+
+def is_legacy_namicolor_method(entries: Group | None) -> bool:
+    """True when ``entries`` explicitly specifies legacy ``Method=namicolor`` (case-insensitive)."""
+    return bool(entries) and entries.get("Method", "").strip().lower() == "namicolor"
+
+
+def default_black_mode(entries: Group | None) -> str:
+    """Effective default ``BlackMode`` when absent: ``cineon_channel`` for legacy
+    ``Method=namicolor`` profiles (matching ART's ProcParams::load), else ``open_linear``."""
+    return "cineon_channel" if is_legacy_namicolor_method(entries) else "open_linear"
+
+
+def format_float(value: float) -> str:
+    """Full round-trip IEEE-754 float formatting without redundant ``.0`` on integers."""
+    v = float(value)
+    if v == 0.0:
+        return "0"
+    if v.is_integer() and abs(v) < 1e15:
+        return str(int(v))
+    return repr(v)
+
+
+def parse_triple(text: str | None) -> Triple | None:
+    """``r;g;b`` (a trailing ``;`` is fine) as three finite numbers; None if absent
+    or not three finite numbers."""
+    if text is None:
+        return None
+    parts = [p for p in text.strip().split(";") if p != ""]
+    if len(parts) != 3:
+        return None
+    try:
+        r, g, b = (float(p) for p in parts)
+    except ValueError:
+        return None
+    if not (math.isfinite(r) and math.isfinite(g) and math.isfinite(b)):
+        return None
+    return r, g, b
+
+
+def format_triple(values: list[float] | Triple) -> str:
+    return ";".join(format_float(v) for v in values)
+
+
+def read_color_space(entries: Group) -> str:
+    return "input" if entries.get("ColorSpace") == "0" else "working"
+
+
+def read_matrix_field(stored: str | None, *, bounded: bool = True) -> list[float] | None:
+    """Nine semicolon-separated finite coefficients (optionally bounded to -10..10),
+    or None if the stored text is malformed."""
     if stored is None:
         return None
-    parts = [p for p in stored.split(";") if p != ""]
+    parts = [p for p in stored.strip().split(";") if p != ""]
     if len(parts) != 9:
         return None
     try:
         values = [float(p) for p in parts]
     except ValueError:
         return None
-    if any(not (-10.0 <= v <= 10.0) for v in values):
+    if any(not math.isfinite(v) for v in values):
+        return None
+    if bounded and any(not (-10.0 <= v <= 10.0) for v in values):
         return None
     return values
+
+
+def read_hd_curve_field(stored: str | None) -> list[list[float]] | None:
+    """Flat ``d0;h0;d1;h1;...`` knot pairs as ``[[d0, h0], ...]`` (``[]`` when empty),
+    or None if malformed (odd length, 1 pair, non-finite, or non-increasing d)."""
+    if stored is None:
+        return None
+    parts = [p for p in stored.strip().split(";") if p != ""]
+    if not parts:
+        return []
+    if len(parts) < 4 or len(parts) % 2 != 0:
+        return None
+    try:
+        values = [float(p) for p in parts]
+    except ValueError:
+        return None
+    if any(not math.isfinite(v) for v in values):
+        return None
+    pairs: list[list[float]] = []
+    prev_d: float | None = None
+    for i in range(0, len(values), 2):
+        d, h = values[i], values[i + 1]
+        if prev_d is not None and d <= prev_d:
+            return None
+        prev_d = d
+        pairs.append([d, h])
+    return pairs
+
+
+def format_hd_curve(pairs: list[list[float]]) -> str:
+    """Format ``[[d0, h0], ...]`` as ``d0;h0;d1;h1;...`` (``""`` when empty)
+    with full round-trip float precision so close distinct knots never collide."""
+    if not pairs:
+        return ""
+    return ";".join(format_float(v) for pair in pairs for v in pair)
 
 
 def _stored_name(stored: str | None, mapping: dict[str, str], default: str) -> str:
@@ -162,49 +154,20 @@ def _stored_name(stored: str | None, mapping: dict[str, str], default: str) -> s
     return mapping.get(stored, stored)
 
 
-_PRESET = {
-    "0": "identity",
-    "1": "status_m_reference",
-    "2": "custom",
-    "identity": "identity",
-    "status_m_reference": "status_m_reference",
-    "custom": "custom",
-}
-_METHOD = {
-    "0": "power_law",
-    "1": "power_law",  # density: ART renders it as power_law
-    "2": "namicolor",
-    "power_law": "power_law",
-    "density": "power_law",
-    "namicolor": "namicolor",
-}
-_FILM_TYPE = {
-    "0": "negative",
-    "1": "reversal",
-    "negative": "negative",
-    "reversal": "reversal",
-}
-
-
 def _preset_name(tool: FilmNegative, entries: Group | None) -> str:
     if tool.matrix_preset is not None:
         return tool.matrix_preset
     return _stored_name((entries or {}).get("MatrixPreset"), _PRESET, "identity")
 
 
-def _method_name(tool: FilmNegative, entries: Group) -> str:
-    return tool.method or _stored_name(entries.get("Method"), _METHOD, "power_law")
-
-
 def check_namicolor(tool: FilmNegative, entries: Group | None) -> None:
     """Validate the complete effective NamiColor settings before any edit lands."""
     entries = entries or {}
-    if _method_name(tool, entries) != "namicolor":
-        return
     scalar_defaults = {
         "namicolor_input_gain": ("NamiColorInputGain", 1.0),
         "namicolor_master_gain": ("NamiColorMasterGain", 0.0),
         "namicolor_master_shift": ("NamiColorMasterShift", 0.0),
+        "transmission_floor": ("TransmissionFloor", DEFAULT_TRANSMISSION_FLOOR),
     }
     scalars: dict[str, float] = {}
     vectors: dict[str, list[float]] = {}
@@ -230,6 +193,19 @@ def check_namicolor(tool: FilmNegative, entries: Group | None) -> None:
         for value in list(scalars.values()) + [value for vector in vectors.values() for value in vector]
     ):
         raise AdjustmentError("out_of_range", "film_negative: NamiColor settings must be finite numbers")
+    film_type = (
+        tool.film_type if tool.film_type is not None else _stored_name(entries.get("FilmType"), _FILM_TYPE, "negative")
+    )
+    if film_type == "negative" and scalars["namicolor_input_gain"] <= 0.0:
+        raise AdjustmentError(
+            "out_of_range",
+            "film_negative: namicolor_input_gain must be positive (> 0) when film_type is negative",
+        )
+    if not (0.0 < scalars["transmission_floor"] <= 0.5):
+        raise AdjustmentError(
+            "out_of_range",
+            "film_negative: transmission_floor must be > 0 and <= 0.5",
+        )
     master = scalars["namicolor_master_gain"]
     if any(
         1.0 - gain - master + black <= 0.0
@@ -243,8 +219,8 @@ def check_namicolor(tool: FilmNegative, entries: Group | None) -> None:
 
 
 def check_matrix_coefficients(tool: FilmNegative, entries: Group | None) -> None:
-    """Coefficient edits require Custom. Sending the preset's own coefficients
-    is not a change and is dropped."""
+    """Density-matrix coefficient edits require Custom. Sending the preset's own
+    coefficients is not a change and is dropped."""
     if tool.matrix is None:
         return
     preset = _preset_name(tool, entries)
@@ -264,7 +240,7 @@ def check_matrix_coefficients(tool: FilmNegative, entries: Group | None) -> None
 def check_namicolor_matrix_basis(tool: FilmNegative, profile: KeyFile) -> None:
     """Validate the known binding fields; ART checks source identity and ICC content."""
     entries = profile.get(GROUP) or {}
-    if _method_name(tool, entries) != "namicolor" or _preset_name(tool, entries) == "identity":
+    if _preset_name(tool, entries) == "identity":
         return
     if _preset_name(tool, entries) == "custom":
         matrix = tool.matrix if tool.matrix is not None else read_matrix_field(entries.get("Matrix"))
@@ -310,173 +286,9 @@ def check_matrix_binding(tool: FilmNegative, profile: KeyFile, entries: Group) -
         )
 
 
-def check_legacy(tool: FilmNegative, entries: Group | None, version: int | None = None) -> None:
-    """Typed edits (other than ``enabled``) are refused on a legacy profile:
-    ART would read the references through its V1/V2 conversion."""
-    if entries is None or not is_legacy(entries, version):
-        return
-    if any(getattr(tool, f) is not None for f in FilmNegative.model_fields if f != "enabled"):
-        raise AdjustmentError(
-            "out_of_range",
-            "film_negative: this profile has a legacy Film Negative "
-            f"(BackCompat={entries.get('BackCompat', '?')}), which is raw-edit only "
-            "(ART reads its references through a conversion); use raw_edits",
-        )
-
-
-def _picker_applies(tool: FilmNegative, entries: Group) -> Triple | None:
-    """The new ``ref_input`` when the picker rule applies: it is set, not the
-    value already stored, and the request gives no ``ref_output``."""
-    current_method = _stored_name(entries.get("Method"), _METHOD, "power_law")
-    if current_method != "power_law" or _method_name(tool, entries) != "power_law":
-        return None
-    if tool.ref_input is None or tool.ref_output is not None:
-        return None
-    new = (tool.ref_input[0], tool.ref_input[1], tool.ref_input[2])
-    if new[1] <= 0 or new == _stored_triple(entries, "RefInput"):
-        return None
-    return new
-
-
-def estimate_space(tool: FilmNegative, entries: Group | None) -> str | None:
-    """The space (``working``/``input``) to sample ART's current medians in,
-    when this request needs them (the picker rule applies and the current
-    ``ref_input`` is unset); else None. It is the profile's current
-    ``ColorSpace``: the medians describe how it renders now."""
-    entries = entries or {}
-    if is_legacy(entries) or _picker_applies(tool, entries) is None:
-        return None
-    if _stored_triple(entries, "RefInput")[1] > 0:
-        return None
-    return read_color_space(entries)
-
-
-def grid_spots(width: int, height: int) -> list[tuple[int, int]]:
-    """GRID x GRID spot centres, one per equal cell of the frame minus ART's
-    20% border cut."""
-    x0 = width * BORDER_PERCENT // 100
-    y0 = height * BORDER_PERCENT // 100
-    cell_w = (width - 2 * x0) / GRID
-    cell_h = (height - 2 * y0) / GRID
-    return [(round(x0 + (i + 0.5) * cell_w), round(y0 + (j + 0.5) * cell_h)) for j in range(GRID) for i in range(GRID)]
-
-
-def estimate_medians(sampler: Sampler, frame: tuple[int, int], space: str) -> Triple:
-    """ART's channel medians, estimated: the per-channel median of the
-    averages of a grid of spots over the central 60% of the frame (median of
-    block means, not of pixels). Raises ``SamplingUnsupported``."""
-    spots = grid_spots(*frame)
-    averages: list[Triple] = []
-    for start in range(0, len(spots), SAMPLE_BATCH):
-        averages += sampler(spots[start : start + SAMPLE_BATCH], SPOT_SIZE, space)
-    r, g, b = (statistics.median(a[c] for a in averages) for c in range(3))
-    return r, g, b
-
-
-def current_estimate(
-    tool: FilmNegative | None,
-    entries: Group | None,
-    frame: Callable[[], tuple[int, int] | None],
-    sampler: Sampler,
-) -> Estimate | None:
-    """The estimate an edit needs (None when it needs none): samples through
-    ``sampler``. ``frame()`` is the frame's size, asked only when needed
-    (None: not known)."""
-    space = estimate_space(tool, entries) if tool is not None else None
-    if space is None:
-        return None
-    size = frame()
-    if size is None:
-        return Estimate(None, "ART hasn't reported the image's size yet")
-    try:
-        return Estimate(estimate_medians(sampler, size, space))
-    except SamplingUnsupported as e:
-        return Estimate(None, str(e))
-
-
-def estimate_for(
-    adjustments: Adjustments | None,
-    profile: KeyFile,
-    frame: Callable[[], tuple[int, int] | None],
-    fetch: Callable[[list[tuple[int, int]], int, str], SpotSamples],
-) -> Estimate | None:
-    """ART's current Film Negative medians for an edit that needs them (None
-    when it needs none), sampled through ``fetch(points, size, space)``, which
-    returns the spots' samples and raises ``SamplingUnsupported`` itself."""
-    tool = adjustments.film_negative if adjustments is not None else None
-
-    def sampler(spots: list[tuple[int, int]], size: int, space: str) -> list[Triple]:
-        return [(v.avg[0], v.avg[1], v.avg[2]) for v in fetch(spots, size, space).spots]
-
-    return current_estimate(tool, profile.get(GROUP), frame, sampler)
-
-
-def luminance(rgb: Triple) -> float:
-    return LUMA[0] * rgb[0] + LUMA[1] * rgb[1] + LUMA[2] * rgb[2]
-
-
-def rendered(entries: Group, reference: Triple, current_in: Triple, current_out: Triple) -> Triple:
-    """What the stored exponents render ``reference`` as, given the current
-    mapping ``current_in`` -> ``current_out``: ``mult_c * ref_c ^ exp_c``
-    with ``mult_c = out_c / max(in_c, 1) ^ exp_c``, clipped at 65535."""
-    exps = exponents(entries)
-    out = []
-    for c in range(3):
-        mult = current_out[c] / max(current_in[c], 1.0) ** exps[c]
-        out.append(min(mult * max(reference[c], 1.0) ** exps[c], MAXVALF))
-    return out[0], out[1], out[2]
-
-
-def _ref_output(value: Triple) -> RawEdit:
-    return RawEdit(group=GROUP, key="RefOutput", value=format_triple(value))
-
-
-def picker_edits(
-    tool: FilmNegative, entries: Group | None, estimate: Estimate | None
-) -> tuple[list[RawEdit], list[str]]:
-    """ART's picker rule as implied edits: the ``RefOutput`` (and warnings)
-    that keep the image's brightness when ``ref_input`` changes without a
-    ``ref_output``. ``L`` is the Rec.709 luminance of what the profile *as it
-    is before this request* (its exponents, ``RefInput``, ``RefOutput``)
-    renders the new ``ref_input`` as, clipped like ART's output; the new
-    reference is then mapped to grey ``L;L;L`` whatever exponents this
-    request sets. With an unset current ``RefInput``, ART's medians (the
-    ``estimate``) stand in for it and 65535/24 grey for an unset
-    ``RefOutput``; without an estimate ``RefOutput`` becomes 65535/24 grey."""
-    entries = entries or {}
-    new = _picker_applies(tool, entries)
-    if new is None or is_legacy(entries):
-        return [], []
-    current_in = _stored_triple(entries, "RefInput")
-    stored_out = _stored_triple(entries, "RefOutput")
-    current_out = stored_out if stored_out[1] > 0 else (DEFAULT_OUTPUT,) * 3
-    warnings: list[str] = []
-    if current_in[1] <= 0:
-        if estimate is not None and estimate.medians is not None:
-            current_in = estimate.medians
-            warnings.append(
-                "ref_input was unset (ART estimates it from the channel medians): the "
-                "current brightness is judged from medians estimated by sampling "
-                f"{GRID * GRID} spots over the central {100 - 2 * BORDER_PERCENT}% of the "
-                f"frame (median of block means, not of pixels): "
-                f"[{', '.join(f'{m:.0f}' for m in estimate.medians)}]; the new ref_output "
-                "keeps the brightness only approximately"
-            )
-        else:
-            why = estimate.why if estimate is not None and estimate.why else "sampling was not run"
-            warnings.append(
-                "ref_input was unset and ART's medians could not be estimated "
-                f"({why}): ref_output is set to grey 65535/24 = {DEFAULT_OUTPUT:.1f}, so the "
-                "image's brightness may change"
-            )
-            return [_ref_output((DEFAULT_OUTPUT,) * 3)], warnings
-    level = luminance(rendered(entries, new, current_in, current_out))
-    return [_ref_output((level,) * 3)], warnings
-
-
 def read_triple_field(stored: str | None, allow_negative: bool = False) -> list[float] | None:
-    """A ``RefInput``/``RefOutput``/triple value as typed, None if it isn't three
-    numbers (it then stays raw; if not allow_negative, each number must be >= 0)."""
+    """A triple value as typed, None if it isn't three finite numbers
+    (it then stays raw; if not allow_negative, each number must be >= 0)."""
     triple = parse_triple(stored)
     if triple is None:
         return None

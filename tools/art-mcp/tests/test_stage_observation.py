@@ -256,3 +256,31 @@ async def test_render_image_stats_stage_on_an_older_build_is_unsupported(render,
 
 def test_check_stage_stats_lets_display_keep_its_arguments():
     check_stage_stats("display", 16, "full", 1, 2, lambda code, msg: ValueError(msg))
+
+
+async def test_render_image_stats_stage_surfaces_clipping_and_headroom_diagnostics(render, image):  # noqa: F811
+    _, backend = render
+    backend.stage_stats_overrides = {
+        "film": "namicolor",
+        "any_above_one_frac": 0.045,
+        "all_above_one_frac": 0.012,
+        "pre_tone_any_above_one_frac": 0.08,
+        "pre_tone_all_above_one_frac": 0.025,
+        "channels": [
+            {"negative_frac": 0.01, "above_one_frac": 0.04, "floor_hit_frac": 0.001},
+            {"negative_frac": 0.0, "above_one_frac": 0.02, "floor_hit_frac": 0.0},
+            {"negative_frac": 0.02, "above_one_frac": 0.01, "floor_hit_frac": 0.002},
+        ],
+    }
+    result, _ = await stats(render, image, stage="converted", bins=32)
+
+    assert not result.is_error, result.content
+    data = result.structured_content
+    assert data["film"] == "namicolor"
+    assert data["any_above_one_frac"] == 0.045
+    assert data["all_above_one_frac"] == 0.012
+    assert data["pre_tone_any_above_one_frac"] == 0.08
+    assert data["pre_tone_all_above_one_frac"] == 0.025
+    assert [c["negative_frac"] for c in data["channels"]] == [0.01, 0.0, 0.02]
+    assert [c["above_one_frac"] for c in data["channels"]] == [0.04, 0.02, 0.01]
+    assert [c["floor_hit_frac"] for c in data["channels"]] == [0.001, 0.0, 0.002]

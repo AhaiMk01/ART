@@ -710,7 +710,6 @@ void ToolPanelCoordinator::initImage(art::engine::StagedImageProcessor *ipc_,
         ipc->setImageTypeListener(this);
         ipc->setAutoLogListener(logenc);
         ipc->setAutoDeconvRadiusListener(sharpening);
-        ipc->setFilmNegListener(filmNegative);
 
         auto dn = Glib::path_get_dirname(ipc->getInitialImage()->getFileName());
         flatfield->setShortcutPath(dn);
@@ -1297,15 +1296,6 @@ void ToolPanelCoordinator::setToolShortcutsManager(ToolShortcutsManager *mgr)
     static_cast<TPScrolledWindow *>(localPanelSW)->setToolShortcutsManager(mgr);
     static_cast<TPScrolledWindow *>(effectsPanelSW)
         ->setToolShortcutsManager(mgr);
-}
-
-bool ToolPanelCoordinator::getFilmNegativeSpot(art::engine::Coord spot,
-                                               int spotSize, RGB &refInput,
-                                               RGB &refOutput)
-{
-    return ipc &&
-           static_cast<art::engine::ImProcCoordinator *>(ipc)->getFilmNegativeSpot(
-               spot.x, spot.y, spotSize, refInput, refOutput);
 }
 
 Glib::ustring ToolPanelCoordinator::getFilmNegativeSourceId() const

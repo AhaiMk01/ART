@@ -652,35 +652,86 @@ void ImProcFunctions::toneCurve(Imagefloat *img)
         const auto adjust =
             [&expand](std::vector<double> c) -> std::vector<double> {
             std::map<double, double> m;
+            if (c.empty() || !std::isfinite(c[0])) {
+                return {art::utils::DCT_Linear};
+            }
             art::utils::DiagonalCurveType tp = art::utils::DiagonalCurveType(c[0]);
             bool add_c = (tp == art::utils::DCT_CatmullRom || tp == art::utils::DCT_Spline);
+            if (add_c) {
+                std::vector<double> clean;
+                clean.reserve(c.size());
+                clean.push_back(c[0]);
+                bool havePrev = false;
+                double prevX = 0.0;
+                const size_t nPts = (c.size() - 1) / 2;
+                for (size_t i = 0; i < nPts; ++i) {
+                    const double kx = c[2 * i + 1];
+                    const double ky = c[2 * i + 2];
+                    if (!std::isfinite(kx) || !std::isfinite(ky)) {
+                        continue;
+                    }
+                    if (havePrev && !(kx > prevX)) {
+                        continue;
+                    }
+                    clean.push_back(kx);
+                    clean.push_back(ky);
+                    prevX = kx;
+                    havePrev = true;
+                }
+                if (clean.size() < 5) {
+                    return {art::utils::DCT_Linear};
+                }
+                c = std::move(clean);
+            } else {
+                for (double v : c) {
+                    if (!std::isfinite(v)) {
+                        return {art::utils::DCT_Linear};
+                    }
+                }
+            }
+            const auto safeLut01 = [](const LUTf &lut, double val01) -> double {
+                const double clamped = std::min(std::max(val01, 0.0), 1.0);
+                return lut[clamped * 65535.0] / 65535.0;
+            };
             DiagonalCurve curve(c);
             for (int i = 0; i < 25; ++i) {
                 double x = double(i) / 100.0;
-                double v = Color::gammatab_srgb[x * 65535.0] / 65535.0;
+                double v = safeLut01(Color::gammatab_srgb, x);
                 double y = curve.getVal(v);
-                y = Color::igammatab_srgb[y * 65535.0] / 65535.0;
-                m[expand(x)] = expand(y);
+                if (std::isfinite(y)) {
+                    y = safeLut01(Color::igammatab_srgb, y);
+                    m[expand(x)] = expand(y);
+                }
             }
             for (int i = 25, j = 2; i < 100;) {
                 double x = double(i) / 100.0;
-                double v = Color::gammatab_srgb[x * 65535.0] / 65535.0;
+                double v = safeLut01(Color::gammatab_srgb, x);
                 double y = curve.getVal(v);
-                y = Color::igammatab_srgb[y * 65535.0] / 65535.0;
-                m[expand(x)] = expand(y);
+                if (std::isfinite(y)) {
+                    y = safeLut01(Color::igammatab_srgb, y);
+                    m[expand(x)] = expand(y);
+                }
                 i += j;
                 j *= 2;
             }
             if (add_c) {
                 for (size_t i = 0; i < (c.size() - 1) / 2; ++i) {
-                    double x = c[2 * i + 1];
-                    double v = Color::gammatab_srgb[x * 65535.0] / 65535.0;
-                    double y = curve.getVal(v);
-                    y = Color::igammatab_srgb[y * 65535.0] / 65535.0;
-                    m[expand(x)] = expand(y);
+                    double v = c[2 * i + 1];
+                    double cy = curve.getVal(v);
+                    if (std::isfinite(v) && std::isfinite(cy)) {
+                        double x = safeLut01(Color::igammatab_srgb, v);
+                        double y = safeLut01(Color::igammatab_srgb, cy);
+                        m[expand(x)] = expand(y);
+                    }
                 }
             } else {
-                m[expand(1.0)] = expand(curve.getVal(1.0));
+                double y1 = curve.getVal(1.0);
+                if (std::isfinite(y1)) {
+                    m[expand(1.0)] = expand(y1);
+                }
+            }
+            if (m.size() < 2) {
+                return {art::utils::DCT_Linear};
             }
             c = {art::utils::DCT_CatmullRom};
             for (auto &p : m) {

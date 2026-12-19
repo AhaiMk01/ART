@@ -1523,26 +1523,8 @@ struct RAWParams {
 struct FilmNegativeParams {
     bool enabled;
 
-    enum class Method { POWER_LAW = 0, NAMICOLOR };
-    Method method;
-
     enum class FilmType { NEGATIVE = 0, REVERSAL };
     FilmType filmType;
-
-    double redRatio;
-    double greenExp;
-    double blueRatio;
-
-    struct RGB {
-        float r, g, b;
-
-        bool operator==(const RGB &other) const;
-        bool operator!=(const RGB &other) const;
-        RGB operator*(const RGB &other) const;
-    };
-
-    RGB refInput;
-    RGB refOutput;
 
     enum class ColorSpace {
         INPUT = 0,
@@ -1551,9 +1533,6 @@ struct FilmNegativeParams {
     };
 
     ColorSpace colorSpace;
-
-    enum class BackCompat { CURRENT = 0, V1, V2 };
-    BackCompat backCompat;
 
     // Scanner source-transfer override, applied only to an explicitly
     // unprofiled non-RAW scan. 1 is a no-op. Range 0.5..2.8.
@@ -1570,15 +1549,23 @@ struct FilmNegativeParams {
     double transmissionFloor;
     // Veiling light / flare per channel: linear transmission fraction of full
     // scale (1 = 65535), 0..0.5, subtracted from the normalised, input-
-    // linearised transmission before the log in NamiColor.
-    // Power-law ignores it. 0 is no correction.
+    // linearised transmission before the log in NamiColor. 0 is no correction.
     std::array<double, 3> flare;
     // NamiColor FitBase mapping of normalized q (0 = film base, 1 = top):
-    // LEGACY q' = (q + 93/1023) / (1 + 93/1023), q = 0 -> code 93;
+    // LEGACY q' = (q + 93/1023) / (1 + 93/1023), q = 0 -> 85.25 codes
+    //   (93 / (1 + 93/1023) = 85.25);
     // CODE95 q' = 95/1023 + (1 - 95/1023) q, q = 0 -> code 95 exactly.
     // Both keep q = 1 -> code 1023. Only used when namicolorFitBase is set.
     enum class FitBaseAnchor { LEGACY = 0, CODE95 };
     FitBaseAnchor namicolorFitBaseAnchor;
+
+    // Exposure recovery / black-floor handling:
+    // OPEN_LINEAR: strictly positive open-domain linear E_c = W * 10^(h_c).
+    // LUMINANCE_BLACK: hue-preserving working-space luminance black subtraction
+    //   hitting exact 0 at Y == c0.
+    // CINEON_CHANNEL: per-channel Cineon subtraction decodeFilmCineon(q, W).
+    enum class BlackMode { OPEN_LINEAR = 0, LUMINANCE_BLACK, CINEON_CHANNEL };
+    BlackMode blackMode;
 
     enum MatrixPreset { IDENTITY = 0, STATUS_M_REFERENCE, CUSTOM };
     MatrixPreset matrixPreset;
@@ -1586,6 +1573,14 @@ struct FilmNegativeParams {
     Glib::ustring matrixBasis;
     Glib::ustring calibrationNote;
 
+    // Linear scene-referred 3x3 colorimetric matrix M_RGB (row-major), applied
+    // AFTER exponential exposure recovery: E_scene = colorMatrix * E_film.
+    std::array<double, 9> colorMatrix;
+
+    // Per-channel H&D sensitometric curves (flat d0;h0;d1;h1;... knot pairs
+    // mapping analytical density D_ana -> log10 exposure h relative to W).
+    // Empty means linear mid-scale NamiColor mapping.
+    std::array<std::vector<double>, 3> hdCurve;
 
     // Linear value encoded as Cineon code 685 (default 0.9 = 90% diffuse
     // white). One shared scale for the NamiColor decode.

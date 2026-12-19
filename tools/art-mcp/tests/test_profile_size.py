@@ -24,7 +24,9 @@ FILM_BASE = {
         "curve1": {"type": "linear"}, "curve2": {"type": "linear"},
     },
     "sharpening": {"enabled": False},
-    "film_negative": {"enabled": True, "color_space": "working", "red_ratio": 1.335, "blue_ratio": 0.759},
+    "film_negative": {
+        "enabled": True, "color_space": "working", "black_mode": "luminance_black", "namicolor_master_shift": -0.35,
+    },
 }  # fmt: skip
 """The film-negative skill's base settings (its step 2)."""
 FILM_RAW = [
@@ -86,7 +88,7 @@ async def test_get_profile_of_chosen_groups_holds_only_those(render, image):
     view = chosen.structured_content
     assert set(view["adjustments"]) == {"film_negative", "tone_curve"}
     assert set(view["raw"]) == {"ToneCurve"}  # what the tool doesn't type
-    assert view["adjustments"]["film_negative"]["red_ratio"] == 1.36
+    assert view["adjustments"]["film_negative"]["black_mode"] == "open_linear"
     assert view["ppversion"] == 1045
     assert tokens(chosen) * 9.5 < tokens(whole)
 
@@ -113,7 +115,7 @@ async def test_changed_only_holds_what_differs_from_arts_default_profile(render,
     assert untouched.structured_content["adjustments"] == {} and untouched.structured_content["raw"] == {}
     view = changed.structured_content
     assert view["adjustments"]["film_negative"] == {
-        "enabled": True, "color_space": "working", "red_ratio": 1.335, "blue_ratio": 0.759,
+        "enabled": True, "color_space": "working", "black_mode": "luminance_black", "namicolor_master_shift": -0.35,
     }  # fmt: skip
     assert view["adjustments"]["exposure"] == {"enabled": False}
     assert view["raw"]["RAW Bayer"] == {"Method": "amaze"} and view["raw"]["RAW"] == {"CAEnabled": "false"}
@@ -123,14 +125,14 @@ async def test_changed_only_holds_what_differs_from_arts_default_profile(render,
 
 
 async def test_changed_only_compares_with_the_default_not_the_sidecar(render, image):
-    sidecar = PROFILE.read_text().replace("RedRatio=1.3600000000000001", "RedRatio=1.5")
+    sidecar = PROFILE.read_text().replace("BlackMode=open_linear", "BlackMode=luminance_black")
     image.with_name(image.name + ".arp").write_text(sidecar)
     async with Client(render) as client:
         opened = await client.call_tool("open_image", {"path": str(image)})
         changed = await client.call_tool("get_profile", {"path": str(image), "changed_only": True})
 
     assert opened.structured_content["profile_from"] == "sidecar"
-    assert changed.structured_content["adjustments"] == {"film_negative": {"red_ratio": 1.5}}
+    assert changed.structured_content["adjustments"] == {"film_negative": {"black_mode": "luminance_black"}}
 
 
 async def test_the_default_profile_is_resolved_once_per_opened_image(render, backend, image):
@@ -186,7 +188,12 @@ async def test_edit_profile_reports_the_change_set_and_nothing_else(render, imag
         "Exposure": {"Enabled": "false"},
         "ToneCurve": {"HistogramMatching": "false"},
         "Sharpening": {"Enabled": "false"},
-        "Film Negative": {"Enabled": "true", "ColorSpace": "1", "RedRatio": "1.335", "BlueRatio": "0.759"},
+        "Film Negative": {
+            "Enabled": "true",
+            "ColorSpace": "1",
+            "BlackMode": "luminance_black",
+            "NamiColorMasterShift": "-0.35",
+        },
         "RAW Bayer": {"Method": "amaze"},
         "RAW": {"CAEnabled": "false"},
     }
@@ -227,9 +234,9 @@ async def test_full_echo_returns_the_touched_groups_in_the_read_format(render, i
         profile = await client.call_tool("get_profile", {"path": str(image), "groups": touched})
 
     out = result.structured_content
-    assert out["changed"]["Film Negative"]["RedRatio"] == "1.335"
+    assert out["changed"]["Film Negative"]["BlackMode"] == "luminance_black"
     assert out["profile"] == profile.structured_content
-    assert out["profile"]["adjustments"]["film_negative"]["red_ratio"] == 1.335
+    assert out["profile"]["adjustments"]["film_negative"]["black_mode"] == "luminance_black"
 
 
 async def test_a_film_negative_edit_result_is_over_five_times_smaller_than_its_full_echo(render, image):

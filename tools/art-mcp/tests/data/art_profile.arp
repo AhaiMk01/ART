@@ -624,12 +624,13 @@ PreBlackBlue=0
 
 [Film Negative]
 Enabled=false
-RedRatio=1.3600000000000001
-GreenExponent=1.5
-BlueRatio=0.85999999999999999
+FilmType=negative
 ColorSpace=0
-RefInput=0;0;0;
-RefOutput=0;0;0;
+BlackMode=open_linear
+NamiColorInputGain=1
+NamiColorMasterGain=0
+NamiColorMasterShift=0
+CineonReferenceWhite=0.9
 
 [MetaData]
 Mode=1

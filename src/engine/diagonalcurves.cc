@@ -50,9 +50,20 @@ DiagonalCurve::DiagonalCurve(const std::vector<double> &p, int poly_pn)
         hashSize = 10; // Arbitrary cut-off value, but multiple of 10
     }
 
-    if (p.size() < 3) {
+    if (p.size() < 3 || !std::isfinite(p[0])) {
         kind = art::utils::DCT_Empty;
     } else {
+        bool allFinite = true;
+        for (double v : p) {
+            if (!std::isfinite(v)) {
+                allFinite = false;
+                break;
+            }
+        }
+        if (!allFinite) {
+            kind = art::utils::DCT_Empty;
+            return;
+        }
         bool identity = true;
         kind = (art::utils::DiagonalCurveType)p[0];
 
@@ -82,17 +93,36 @@ DiagonalCurve::DiagonalCurve(const std::vector<double> &p, int poly_pn)
                 identity = false;
             }
 
-            if (x[0] == 0.f && x[1] == 0.f)
+            if (N >= 2 && x[0] == 0.f && x[1] == 0.f)
             // Avoid crash when first two points are at x = 0 (git Issue 2888)
             {
                 x[1] = 0.01f;
             }
 
-            if (x[0] == 1.f && x[1] == 1.f)
+            if (N >= 2 && x[0] == 1.f && x[1] == 1.f)
             // Avoid crash when first two points are at x = 1 (100 in gui) (git
             // Issue 2923)
             {
                 x[0] = 0.99f;
+            }
+
+            if (kind == art::utils::DCT_Spline ||
+                kind == art::utils::DCT_CatmullRom) {
+                bool ordered = (N >= 2);
+                for (int i = 1; ordered && i < N; ++i) {
+                    if (!(x[i] > x[i - 1])) {
+                        ordered = false;
+                    }
+                }
+                if (!ordered) {
+                    delete[] x;
+                    delete[] y;
+                    x = nullptr;
+                    y = nullptr;
+                    N = 0;
+                    kind = art::utils::DCT_Empty;
+                    return;
+                }
             }
 
             if (!identity) {

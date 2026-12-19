@@ -303,26 +303,31 @@ void Crop::updateImpl(int todo)
         params.denoise.enabled && (skip == 1 || art::gui::options.denoiseZoomedOut);
 
     const auto invert_negative = [&](Imagefloat *img) -> bool {
-        bool converted = false;
-        if (params.filmNegative.enabled) {
-            if (params.filmNegative.colorSpace ==
-                FilmNegativeParams::ColorSpace::WORKING) {
-                converted = true;
-                parent->imgsrc->convertColorSpace(
-                    img, params.icm, parent->currWB);
-            }
-            parent->ipf.filmNegativeProcess(img, img, params.filmNegative,
-                                            params.raw, parent->imgsrc,
-                                            parent->currWB);
-            if (parent->ipf.filmNegativeContractFailed()) {
-                return false;
-            }
-        }
-        if (!converted) {
+        if (!params.filmNegative.enabled) {
             parent->imgsrc->convertColorSpace(img, params.icm, parent->currWB);
+            return true;
+        }
+        if (params.filmNegative.colorSpace ==
+            FilmNegativeParams::ColorSpace::WORKING) {
+            parent->imgsrc->convertColorSpace(img, params.icm, parent->currWB);
+        } else if (!parent->imgsrc->isRAW()) {
+            parent->imgsrc->linearizeInputTRC(img, params.icm);
+        }
+        parent->ipf.filmNegativeProcess(img, img, params.filmNegative,
+                                        params.raw, parent->imgsrc,
+                                        parent->currWB);
+        if (parent->ipf.filmNegativeContractFailed()) {
+            return false;
         }
         return true;
     };
+
+    const bool rawFilmInput =
+        parent->imgsrc->isRAW() && params.filmNegative.enabled &&
+        params.filmNegative.colorSpace ==
+            FilmNegativeParams::ColorSpace::INPUT;
+    const ColorTemp getImageWB =
+        rawFilmInput ? ColorTemp() : parent->currWB;
 
     if (todo & M_INIT) {
         art::utils::MyMutex::MyLock lock(parent->minit); // Also used in improccoord
@@ -334,8 +339,8 @@ void Crop::updateImpl(int todo)
         }
 
         PreviewProps pp(trafx, trafy, trafw * skip, trafh * skip, skip);
-        parent->imgsrc->getImage(parent->currWB, tr, origCrop, pp,
-                                 params.exposure, params.raw);
+        parent->imgsrc->getImage(getImageWB, tr, origCrop, pp, params.exposure,
+                                 params.raw);
 
         if (!invert_negative(origCrop)) {
             return;
@@ -452,7 +457,7 @@ void Crop::updateImpl(int todo)
                 drCompCrop.reset(f);
                 PreviewProps pp(0, 0, parent->fw, parent->fh, skip);
                 int tr = getCoarseBitMask(params.coarse);
-                parent->imgsrc->getImage(parent->currWB, tr, f, pp,
+                parent->imgsrc->getImage(getImageWB, tr, f, pp,
                                          params.exposure, params.raw);
                 if (!invert_negative(f)) {
                     return;

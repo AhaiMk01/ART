@@ -5,9 +5,10 @@ exactly one ``[Group] Key`` of the processing profile, recorded in the field's
 ``key`` extra. Fields default to ``None`` = "not set in this request".
 """
 
+import math
 from typing import Annotated, Any, Literal, get_args
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, model_validator
 
 from art_mcp.compactschema import CompactModel, compact_model_schema, full_schema
 from art_mcp.curves import CurveSpec
@@ -22,6 +23,7 @@ def F(
     description: str,
     *,
     ge: float | None = None,
+    gt: float | None = None,
     le: float | None = None,
     unit: str | None = None,
     default: Any = None,
@@ -49,7 +51,7 @@ def F(
         extra["curve"] = True
     if read_as:
         extra["read_as"] = read_as
-    return Field(None, ge=ge, le=le, description=description, json_schema_extra=extra)
+    return Field(None, ge=ge, gt=gt, le=le, description=description, json_schema_extra=extra)
 
 
 class Exposure(CompactModel):
@@ -361,19 +363,46 @@ def rgb_field(
     )  # fmt: skip
 
 
+def _check_hd_curve(value: list[list[float]]) -> list[list[float]]:
+    if not value:
+        return value
+    if len(value) < 2:
+        raise ValueError("H&D curve needs at least 2 [d, h] points (or empty list for linear)")
+    prev_d: float | None = None
+    out: list[list[float]] = []
+    for pt in value:
+        if len(pt) != 2:
+            raise ValueError("each H&D curve point must be a [d, h] pair")
+        d, h = float(pt[0]), float(pt[1])
+        if not (math.isfinite(d) and math.isfinite(h)):
+            raise ValueError("H&D curve points must be finite numbers")
+        if prev_d is not None and d <= prev_d:
+            raise ValueError(f"H&D curve d values must be strictly increasing ({prev_d:g} >= {d:g})")
+        prev_d = d
+        out.append([d, h])
+    return out
+
+
+HdPoint = Annotated[list[float], Field(min_length=2, max_length=2)]
+HdCurve = Annotated[list[HdPoint], AfterValidator(_check_hd_curve)]
+
+
+def hd_curve_field(key: str, description: str) -> Any:
+    """An optional per-channel H&D sensitometric curve: list of [d, h] pairs
+    (strictly increasing d, at least 2 points when non-empty; [] = linear)."""
+    return Field(
+        None,
+        description=description,
+        json_schema_extra={"key": key, "art_default": [], "hd_curve": True},
+    )
+
+
 class FilmNegative(CompactModel):
-    """Film Negative: power_law or NamiColor (decode to signed linear RGB); references
-    are as `sample_spots` reads them. Legacy power-law profiles (`BackCompat`, `RedBase`) stay
-    raw: typed edits other than `enabled` are refused. Details: the film-negative skill."""
+    """Film Negative: physical NamiColor log-density inversion with optional 3x3 dye matrix,
+    H&D curves, black modes and linear 3x3 scene matrix; spot readings come from `sample_spots`.
+    Details: the film-negative skill."""
 
     enabled: bool | None = F("Enabled", "Turn the tool on or off", default=False)
-    method: Literal["power_law", "namicolor"] | None = F(
-        "Method",
-        "Conversion method",
-        # density was removed: ART loads it (text or 1) as power_law
-        read_as={"0": "power_law", "1": "power_law", "density": "power_law", "2": "namicolor"},
-        default="power_law",
-    )  # fmt: skip
     film_type: Literal["negative", "reversal"] | None = F(
         "FilmType",
         "negative or reversal",
@@ -381,24 +410,9 @@ class FilmNegative(CompactModel):
     )  # fmt: skip
     color_space: Literal["working", "input"] | None = F(
         "ColorSpace",
-        "Space of references",
+        "Space of inversion",
         stored_as={"working": "1", "input": "0"}, default="working",
     )  # fmt: skip
-    red_ratio: float | None = F("RedRatio", "Red/green exponent", ge=0.3, le=5, default=1.36)
-    green_exponent: float | None = F(
-        "GreenExponent", "Master exponent", ge=0.3, le=4, default=1.5
-    )
-    blue_ratio: float | None = F("BlueRatio", "Blue/green exponent", ge=0.3, le=5, default=0.86)
-    ref_input: list[Annotated[float, Field(ge=0)]] | None = rgb_field(
-        "RefInput",
-        "[r,g,b] 0..65535: spot's linear value; 0;0;0 = unset",
-        default=[0.0, 0.0, 0.0],
-    )
-    ref_output: list[Annotated[float, Field(ge=0)]] | None = rgb_field(
-        "RefOutput",
-        "[r,g,b] 0..65535: level it gets; 0;0;0 = unset",
-        default=[0.0, 0.0, 0.0],
-    )
     input_gamma: float | None = F(
         "InputGamma",
         'Source exponent; not 1 only for an unprofiled non-RAW scan (profile "(none)")',
@@ -440,8 +454,21 @@ class FilmNegative(CompactModel):
     )
     fit_base_anchor: Literal["legacy", "code95"] | None = F(
         "NamiColorFitBaseAnchor",
-        "code95: code 0 -> 95; legacy: 93/1023",
+        "code95: q=0 -> 95; legacy: 85.25",
         default="code95",
+    )
+    black_mode: Literal["open_linear", "luminance_black", "cineon_channel"] | None = F(
+        "BlackMode",
+        "Black handling mode",
+        read_as={"0": "open_linear", "1": "luminance_black", "2": "cineon_channel"},
+        default="open_linear",
+    )
+    transmission_floor: float | None = F(
+        "TransmissionFloor",
+        "Pre-log floor",
+        gt=0.0,
+        le=0.5,
+        default=1.0 / 65535.0,
     )
     flare: list[Annotated[float, Field(ge=0.0, le=0.5)]] | None = rgb_field(
         "Flare",
@@ -465,15 +492,28 @@ class FilmNegative(CompactModel):
         None,
         min_length=9,
         max_length=9,
-        description=(
-            "Nine row-major coefficients; edits need custom"
-        ),
+        description="Nine row-major density coefficients; edits need custom",
         json_schema_extra={
             "key": "Matrix",
             "art_default": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
             "matrix": True,
         },
     )
+    color_matrix: list[Annotated[float, Field(allow_inf_nan=False)]] | None = Field(
+        None,
+        min_length=9,
+        max_length=9,
+        description="Linear 3x3 scene matrix (row-major)",
+        json_schema_extra={
+            "key": "ColorMatrix",
+            "art_default": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            "matrix": True,
+            "unbounded": True,
+        },
+    )
+    hd_curve_r: HdCurve | None = hd_curve_field("HDCurveR", "Red H&D [d, h] knots ([] = linear)")
+    hd_curve_g: HdCurve | None = hd_curve_field("HDCurveG", "Green H&D [d, h] knots ([] = linear)")
+    hd_curve_b: HdCurve | None = hd_curve_field("HDCurveB", "Blue H&D [d, h] knots ([] = linear)")
     matrix_basis: str | None = F(
         "MatrixBasis",
         "Binding JSON; needed if non-identity",
@@ -484,6 +524,16 @@ class FilmNegative(CompactModel):
         "Capture note",
         default="",
     )
+
+    @model_validator(mode="after")
+    def _check_negative_input_gain(self) -> "FilmNegative":
+        if (
+            self.film_type == "negative"
+            and self.namicolor_input_gain is not None
+            and self.namicolor_input_gain <= 0.0
+        ):
+            raise ValueError("namicolor_input_gain must be positive (> 0) when film_type is negative")
+        return self
 
 
 class Adjustments(CompactModel):
@@ -615,7 +665,7 @@ def describe_adjustments() -> AdjustmentsDescription:
                 group=field_group(model, field, group),
                 key=prop["key"],
                 type=real.get("type") or "curve",
-                minimum=real.get("minimum"),
+                minimum=real.get("minimum") if "minimum" in real else real.get("exclusiveMinimum"),
                 maximum=real.get("maximum"),
                 unit=prop.get("unit"),
                 enum=real.get("enum"),
@@ -658,14 +708,19 @@ class AdjustmentError(Exception):
 
 def _range_text(model: type[BaseModel], name: str) -> str:
     info = model.model_fields[name]
-    lo = hi = None
+    lo = gt = hi = None
     for m in info.metadata:
         lo = getattr(m, "ge", lo)
+        gt = getattr(m, "gt", gt)
         hi = getattr(m, "le", hi)
     extra = info.json_schema_extra
     unit = f" {extra['unit']}" if isinstance(extra, dict) and "unit" in extra else ""
+    if gt is not None and hi is not None:
+        return f"> {gt:g}..{hi:g}{unit}"
     if lo is not None and hi is not None:
         return f"{lo:g}..{hi:g}{unit}"
+    if gt is not None:
+        return f"> {gt:g}{unit}"
     return f">= {lo:g}{unit}" if lo is not None else f"<= {hi:g}{unit}"
 
 
@@ -679,17 +734,17 @@ def _describe(error: Any) -> tuple[str, str]:
     if kind == "extra_forbidden":
         known = ", ".join(sorted(_known_names(loc[:-1])))
         return "unknown_key", f"{where} is not an adjustment (known here: {known})"
-    if kind in ("greater_than_equal", "less_than_equal") and len(loc) == 2:
+    if kind in ("greater_than", "greater_than_equal", "less_than_equal") and len(loc) == 2:
         model = TOOLS[loc[0]][1]
         return "out_of_range", f"{where}={error['input']!r} is outside {_range_text(model, loc[1])}"
     if kind == "literal_error" and len(loc) == 2:
         model = TOOLS[loc[0]][1]
         allowed = ", ".join(get_args(_literal_of(model, loc[1])))
         return "out_of_range", f"{where}={error['input']!r} is not one of: {allowed}"
-    if kind in ("greater_than_equal", "less_than_equal"):
+    if kind in ("greater_than", "greater_than_equal", "less_than_equal"):
         ctx = error.get("ctx", {})
-        lo, hi = ctx.get("ge"), ctx.get("le")
-        bound = f">= {lo}" if lo is not None else f"<= {hi}"
+        gt, lo, hi = ctx.get("gt"), ctx.get("ge"), ctx.get("le")
+        bound = f"> {gt}" if gt is not None else (f">= {lo}" if lo is not None else f"<= {hi}")
         return "out_of_range", f"{where}={error['input']!r} is outside the range ({bound})"
     return "out_of_range", f"{where}: {error['msg'].removeprefix('Value error, ')}"
 

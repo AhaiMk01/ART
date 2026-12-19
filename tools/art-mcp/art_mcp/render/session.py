@@ -103,9 +103,13 @@ class RenderSession:
     def parse_params(self, reply: dict[str, Any]) -> KeyFile:
         return ops.parse_params_reply(reply, render_error, bad_code="render_failed")
 
-    def apply_profile_text(self, eng: ArtBackend, image: Path, profile_text: str) -> None:
-        """Open ``image`` and apply ``profile_text`` on an exclusive engine handle."""
-        self.run_on(eng, "open", str(image))
+    def apply_profile_text(
+        self, eng: ArtBackend, image: Path, profile_text: str, *, open_image: bool = True
+    ) -> None:
+        """Open ``image`` (unless ``open_image=False``) and apply ``profile_text``
+        on an exclusive engine handle."""
+        if open_image:
+            self.run_on(eng, "open", str(image))
         temp = self.previews.new_file("profile", ".arp")
         try:
             temp.write_text(profile_text, encoding="utf-8")

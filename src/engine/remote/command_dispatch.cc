@@ -187,7 +187,7 @@ json::Value info_to_json(const Glib::ustring &txt)
             is_num = is_num || key == n;
         }
         double d;
-        if (key == "is_raw") {
+        if (key == "is_raw" || key == "embedded_icc") {
             ret.set(key, val == "true");
         } else if (is_num && parse_double(val, d)) {
             if (d == std::floor(d) && std::fabs(d) < 1e15) {

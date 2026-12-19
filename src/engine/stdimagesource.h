@@ -74,6 +74,19 @@ public:
         return (ImageMatrices *)nullptr;
     }
     bool isRAW() const override { return false; }
+    std::string
+    getResolvedInputTRC(const ColorManagementParams &cmp) const override;
+    void linearizeInputTRC(Imagefloat *image,
+                           const ColorManagementParams &cmp) override;
+    static std::string resolveInputTRC(const ColorManagementParams &cmp,
+                                       cmsHPROFILE embedded,
+                                       IIOSampleFormat sampleFormat);
+    static void linearizeInputTRC(Imagefloat *im,
+                                  const ColorManagementParams &cmp,
+                                  cmsHPROFILE embedded,
+                                  IIOSampleFormat sampleFormat,
+                                  ProgressListener *plistener = nullptr,
+                                  bool multithread = true);
 
     void setProgressListener(ProgressListener *pl) override { plistener = pl; }
 

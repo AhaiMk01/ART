@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, RootModel
 
 from art_mcp import ops as shared_ops
 from art_mcp.concurrency import image_key
-from art_mcp.filmnegative import Estimate
 from art_mcp.metadata import parse_art_metadata
 from art_mcp.profile import (
     EditBatch,
@@ -30,12 +29,9 @@ from art_mcp.profile import (
 )
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.metadata_ops import MetadataSummary, summarize
-from art_mcp.render.sampling_ops import sample_working_profile
 from art_mcp.render.session import OpenSource, ProfileSource, RenderSession
-from art_mcp.render.store import WorkingProfile
 from art_mcp.sampling import OmitNone
 from art_mcp.schema import (
-    Adjustments,
     AdjustmentsArg,
     AdjustmentsDescription,
     EditItem,
@@ -225,25 +221,6 @@ def get_profile(
         )
 
 
-def film_estimate(
-    session: RenderSession, wp: WorkingProfile, adjustments: Adjustments | None
-) -> Estimate | None:
-    """ART's current Film Negative medians, sampled with art-cli ``-x`` from
-    the working profile as it is before the edit, when the edit needs them."""
-
-    def frame() -> tuple[int, int] | None:
-        whole = session.whole_frame(wp)
-        return whole.w, whole.h
-
-    return shared_ops.estimate_film_negative(
-        adjustments,
-        wp.changes.profile,
-        frame,
-        lambda spots, size, space: sample_working_profile(session, wp, spots, size, space),
-        lambda e: e.message if isinstance(e, RenderError) and e.code == "unsupported" else None,
-    )
-
-
 def edit_profile(
     session: RenderSession,
     path: str | None = None,
@@ -340,7 +317,6 @@ def edit_one(
             adjustments,
             raw_edits,
             get_frame_size=frame,
-            get_film_estimate=lambda parsed, _profile: film_estimate(session, wp, parsed),
             error=render_error,
             allow_unknown_frame=False,
             full=full,

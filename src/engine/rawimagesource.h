@@ -214,6 +214,11 @@ public:
 
     ImageMatrices *getImageMatrices() override { return &imatrices; }
     bool isRAW() const override { return true; }
+    std::string
+    getResolvedInputTRC(const ColorManagementParams &cmp) const override
+    {
+        return "raw_linear";
+    }
 
     void setProgressListener(ProgressListener *pl) override { plistener = pl; }
     void getRAWHistogram(LUTu &histRedRaw, LUTu &histGreenRaw,

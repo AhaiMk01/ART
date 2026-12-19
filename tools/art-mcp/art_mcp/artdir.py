@@ -69,10 +69,12 @@ def find_libart(folder: Path, system: str | None = None) -> Path | None:
     search_dirs = (
         folder,
         folder / "lib",
+        folder / "libART" / "lib",
         folder / "lib64",
         folder / "Frameworks",
         folder / "src" / "libart",
         folder.parent / "lib",
+        folder.parent / "libART" / "lib",
         folder.parent / "lib64",
         folder.parent / "Frameworks",
         folder.parent / "src" / "libart",
@@ -131,10 +133,32 @@ def find_data_dir(
     return None
 
 
-def windows_dll_dirs(lib_path: Path | None, env: Environ) -> list[Path]:
+DEFAULT_MSYS2_DIRS = (Path(r"C:\msys64\ucrt64\bin"), Path(r"C:\msys64\usr\local\bin"))
+
+
+def _is_conda_dir(path: Path) -> bool:
+    """True for Conda/Mamba ``Library/bin`` (or conda-meta) runtime folders."""
+    parts = [p.lower() for p in path.parts]
+    if len(parts) >= 2 and parts[-2:] == ["library", "bin"]:
+        return True
+    return (path.parent / "conda-meta").is_dir() or (path.parent.parent / "conda-meta").is_dir()
+
+
+def windows_dll_dirs(
+    lib_path: Path | None,
+    env: Environ,
+    *,
+    msys_dirs: tuple[Path, ...] = DEFAULT_MSYS2_DIRS,
+) -> list[Path]:
     """Directories to register via ``os.add_dll_directory`` on Windows before
-    loading ``libART.dll`` (library folder, ``ART_DLL_DIR``, and existing PATH
-    or MSYS2 UCRT64 runtime folders)."""
+    loading ``libART.dll``.
+
+    Prioritizes ``lib_path.parent``, explicit ``ART_DLL_DIR`` / ``ART_DIR``, and
+    the matching ART install root. Only falls back to non-Conda ``PATH`` entries
+    carrying ART's GTK/Exiv2 runtime and MSYS2 UCRT64 folders when ``lib_path``
+    is not self-contained (i.e. ``libglib-2.0-0.dll`` is absent from those
+    primary directories).
+    """
     dirs: list[Path] = []
     seen: set[str] = set()
 
@@ -146,12 +170,29 @@ def windows_dll_dirs(lib_path: Path | None, env: Environ) -> list[Path]:
 
     if lib_path is not None:
         add(lib_path.parent)
-    for var in ("ART_DLL_DIR", "PATH"):
+    for var in ("ART_DLL_DIR", "ART_DIR"):
         for entry in env.get(var, "").split(os.pathsep):
             if entry:
                 add(Path(entry))
-    for msys in (Path(r"C:\msys64\ucrt64\bin"), Path(r"C:\msys64\usr\local\bin")):
-        add(msys)
+    if lib_path is not None:
+        # Installed layout: <art_dir>/libART/lib/libART.dll -> also register <art_dir>.
+        for ancestor in lib_path.parents[:3]:
+            if (ancestor / "ART-cli.exe").is_file() or (ancestor / "ART.exe").is_file():
+                add(ancestor)
+                break
+
+    self_contained = any((d / "libglib-2.0-0.dll").is_file() for d in dirs)
+    if not self_contained:
+        for entry in env.get("PATH", "").split(os.pathsep):
+            if not entry:
+                continue
+            p = Path(entry)
+            if _is_conda_dir(p):
+                continue
+            if (p / "libglib-2.0-0.dll").is_file() or (p / "libexiv2.dll").is_file():
+                add(p)
+        for msys in msys_dirs:
+            add(msys)
     return dirs
 
 

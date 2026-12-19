@@ -174,6 +174,19 @@ def stage_row(stats: dict[str, Any]) -> dict[str, Any]:
     for count_key in ("below", "above", "nonfinite"):
         vals = [v.get(count_key) for v in channels if isinstance(v, dict) and v.get(count_key) is not None]
         row[count_key] = sum(vals) if vals else 0
+    for frac_key in ("negative_frac", "above_one_frac", "floor_hit_frac"):
+        if any(isinstance(v, dict) and frac_key in v for v in channels):
+            for ch, values in zip(("r", "g", "b"), channels, strict=True):
+                if isinstance(values, dict):
+                    row[f"{frac_key}_{ch}"] = values.get(frac_key)
+    for frame_key in (
+        "any_above_one_frac",
+        "all_above_one_frac",
+        "pre_tone_any_above_one_frac",
+        "pre_tone_all_above_one_frac",
+    ):
+        if frame_key in stats:
+            row[frame_key] = stats[frame_key]
     return row
 
 

@@ -96,7 +96,7 @@ def rich_profile():
         "Rotation": {"Enabled": "false", "Degree": "0"},
         "Common Properties for Transformations": {"AutoFill": "true", "Method": "log"},
         "ToneCurve": {"Enabled": "true", "Curve": "0;", "Curve2": "0;", "WhitePoint": "1"},
-        "Film Negative": {"Enabled": "false", "RedRatio": "1.36", "BlueRatio": "0.86"},
+        "Film Negative": {"Enabled": "false", "BlackMode": "open_linear", "NamiColorMasterShift": "0"},
         "RAW": {"CAEnabled": "true", "CA": "true"},
         "RAW Bayer": {"Method": "rcd", "Border": "4"},
     }
@@ -131,7 +131,7 @@ def test_an_unknown_group_lists_the_valid_ones():
 def test_changed_only_holds_the_fields_and_keys_that_differ_from_the_default():
     changes = WorkingChanges(rich_profile())
     changes.edit(
-        parse_adjustments({"exposure": {"compensation": 0.5}, "film_negative": {"red_ratio": 1.4}}),
+        parse_adjustments({"exposure": {"compensation": 0.5}, "film_negative": {"namicolor_master_shift": -0.2}}),
         [edit("RAW Bayer", "Method", "amaze")],
     )
 
@@ -139,7 +139,7 @@ def test_changed_only_holds_the_fields_and_keys_that_differ_from_the_default():
 
     assert view.adjustments == {
         "exposure": {"compensation": 0.5},
-        "film_negative": {"enabled": True, "red_ratio": 1.4},  # adjusting a tool turned it on
+        "film_negative": {"enabled": True, "namicolor_master_shift": -0.2},  # adjusting a tool turned it on
     }
     assert view.raw == {"RAW Bayer": {"Method": "amaze"}}
 
@@ -181,17 +181,17 @@ def edited(adjustments=None, raw_edits=(), full=False):
 
 
 def test_edit_result_groups_the_changed_values_and_keeps_the_implied_ones_apart():
-    result = edited({"film_negative": {"red_ratio": 1.4}}, [edit("RAW Bayer", "Method", "amaze")])
+    result = edited({"film_negative": {"namicolor_master_shift": -0.2}}, [edit("RAW Bayer", "Method", "amaze")])
 
-    assert result.changed == {"Film Negative": {"RedRatio": "1.4"}, "RAW Bayer": {"Method": "amaze"}}
+    assert result.changed == {"Film Negative": {"NamiColorMasterShift": "-0.2"}, "RAW Bayer": {"Method": "amaze"}}
     assert result.implied == {"Film Negative": {"Enabled": "true"}}
     assert result.warnings == [] and result.profile is None
 
 
 def test_a_raw_edit_of_a_key_an_adjustment_only_implies_is_asked_for():
-    result = edited({"film_negative": {"red_ratio": 1.4}}, [edit("Film Negative", "Enabled", "false")])
+    result = edited({"film_negative": {"namicolor_master_shift": -0.2}}, [edit("Film Negative", "Enabled", "false")])
 
-    assert result.changed == {"Film Negative": {"RedRatio": "1.4"}}
+    assert result.changed == {"Film Negative": {"NamiColorMasterShift": "-0.2"}}
     assert result.implied == {}
 
 
@@ -211,12 +211,12 @@ def test_edit_result_without_a_curve_has_no_drawn_line():
 
 def test_full_edit_result_echoes_the_groups_the_request_touched():
     result = edited(
-        {"film_negative": {"red_ratio": 1.4}}, [edit("RAW Bayer", "Method", "amaze")], full=True
+        {"film_negative": {"namicolor_master_shift": -0.2}}, [edit("RAW Bayer", "Method", "amaze")], full=True
     )
 
     assert result.profile is not None
     assert set(result.profile.adjustments) == {"film_negative"}
-    assert result.profile.adjustments["film_negative"]["red_ratio"] == 1.4
+    assert result.profile.adjustments["film_negative"]["namicolor_master_shift"] == -0.2
     assert result.profile.raw == {"RAW Bayer": {"Method": "amaze", "Border": "4"}}
 
 
@@ -237,7 +237,7 @@ def test_an_edit_result_without_the_full_echo_leaves_the_profile_field_out_when_
 
 
 def test_a_batch_item_counts_the_asked_for_changes_and_keeps_the_implied_ones_and_the_warnings():
-    result = edited({"film_negative": {"red_ratio": 1.4}}, [edit("RAW Bayer", "Method", "amaze")])
+    result = edited({"film_negative": {"namicolor_master_shift": -0.2}}, [edit("RAW Bayer", "Method", "amaze")])
     result.warnings.append("a note")
 
     item = edit_item("a.ARW", result)
@@ -360,7 +360,7 @@ def test_exclusions_name_a_group_or_a_group_and_key_of_the_profile():
 
 
 def test_dropping_exclusions_removes_the_group_or_the_key_and_counts_what_went():
-    keys = {"Exposure": {"Compensation": "2", "Black": "5"}, "Film Negative": {"RedRatio": "1.3"}}
+    keys = {"Exposure": {"Compensation": "2", "Black": "5"}, "Film Negative": {"BlackMode": "luminance_black"}}
 
     dropped = drop_excluded(keys, ["Exposure/Black", "Film Negative", "Crop", "Exposure/Nope"])
 

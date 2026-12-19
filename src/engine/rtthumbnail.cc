@@ -1042,16 +1042,6 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
 
     Imagefloat *baseImg =
         resizeTo<Imagefloat>(rwidth, rheight, interp, thumbImg);
-    if (params.filmNegative.enabled &&
-        params.filmNegative.method == FilmNegativeParams::Method::POWER_LAW) {
-        if (params.filmNegative.backCompat ==
-            FilmNegativeParams::BackCompat::V1) {
-            processFilmNegative(params, baseImg, rwidth, rheight);
-        } else if (params.filmNegative.backCompat ==
-                   FilmNegativeParams::BackCompat::V2) {
-            processFilmNegativeV2(params, baseImg, rwidth, rheight);
-        }
-    }
     baseImg->assignColorSpace(params.icm.workingProfile);
 
     if (params.coarse.rotate) {
@@ -1072,24 +1062,78 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
         params.exposure.enabled &&
         params.exposure.hrmode != procparams::ExposureParams::HR_OFF;
 
-    // apply white balance and raw white point (simulated)
-    for (int i = 0; i < rheight; i++) {
+    const bool rawFilmInput =
+        isRaw && params.filmNegative.enabled &&
+        params.filmNegative.colorSpace == FilmNegativeParams::ColorSpace::INPUT;
+    // apply white balance and raw white point (simulated). For RAW
+    // film-negative INPUT mode, undo the cached channel pre-multipliers
+    // baked into thumbImg by loadFromRaw() and apply baseline exposure +
+    // optional raw white-point scaling so inversion sees un-WB'd linear
+    // sensor RGB matching RawImageSource::getImage(ColorTemp(), ...).
+    if (!rawFilmInput) {
+        for (int i = 0; i < rheight; i++) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-        for (int j = 0; j < rwidth; j++) {
-            float red = baseImg->r(i, j) * rmi;
-            float green = baseImg->g(i, j) * gmi;
-            float blue = baseImg->b(i, j) * bmi;
+            for (int j = 0; j < rwidth; j++) {
+                float red = baseImg->r(i, j) * rmi;
+                float green = baseImg->g(i, j) * gmi;
+                float blue = baseImg->b(i, j) * bmi;
 
-            // avoid magenta highlights if highlight recovery is enabled
-            if (hrenabled && red > MAXVALF && blue > MAXVALF) {
-                baseImg->r(i, j) = baseImg->g(i, j) = baseImg->b(i, j) =
-                    CLIP((red + green + blue) / 3.f);
-            } else {
-                baseImg->r(i, j) = CLIP(red);
-                baseImg->g(i, j) = CLIP(green);
-                baseImg->b(i, j) = CLIP(blue);
+                // avoid magenta highlights if highlight recovery is enabled
+                if (hrenabled && red > MAXVALF && blue > MAXVALF) {
+                    baseImg->r(i, j) = baseImg->g(i, j) = baseImg->b(i, j) =
+                        CLIP((red + green + blue) / 3.f);
+                } else {
+                    baseImg->r(i, j) = CLIP(red);
+                    baseImg->g(i, j) = CLIP(green);
+                    baseImg->b(i, j) = CLIP(blue);
+                }
+            }
+        }
+    } else {
+        double ur = (redMultiplier > 0.0 && camwbRed > 0.0)
+                        ? (camwbRed / redMultiplier)
+                        : 1.0;
+        double ug = (greenMultiplier > 0.0 && camwbGreen > 0.0)
+                        ? (camwbGreen / greenMultiplier)
+                        : 1.0;
+        double ub = (blueMultiplier > 0.0 && camwbBlue > 0.0)
+                        ? (camwbBlue / blueMultiplier)
+                        : 1.0;
+        if (!std::isfinite(ur) || ur <= 0.0) {
+            ur = 1.0;
+        }
+        if (!std::isfinite(ug) || ug <= 0.0) {
+            ug = 1.0;
+        }
+        if (!std::isfinite(ub) || ub <= 0.0) {
+            ub = 1.0;
+        }
+        const double maxU = std::max(ur, std::max(ug, ub));
+        const double minU = std::min(ur, std::min(ug, ub));
+        const double baseExp =
+            (maxU > 0.0 && std::isfinite(defGain) && defGain > 0.0)
+                ? (defGain * (minU / maxU))
+                : 1.0;
+        const double rawExpos =
+            (params.raw.enable_whitepoint && std::isfinite(params.raw.expos) &&
+             params.raw.expos > 0.0)
+                ? params.raw.expos
+                : 1.0;
+        const float rScale = static_cast<float>(ur * baseExp * rawExpos);
+        const float gScale = static_cast<float>(ug * baseExp * rawExpos);
+        const float bScale = static_cast<float>(ub * baseExp * rawExpos);
+        if (rScale != 1.f || gScale != 1.f || bScale != 1.f) {
+            for (int i = 0; i < rheight; i++) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int j = 0; j < rwidth; j++) {
+                    baseImg->r(i, j) *= rScale;
+                    baseImg->g(i, j) *= gScale;
+                    baseImg->b(i, j) *= bScale;
+                }
             }
         }
     }
@@ -1102,40 +1146,50 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
                                                // forHistogramMatching is true
     ipf.setPipeline(ImProcFunctions::Pipeline::THUMBNAIL);
 
-    if (params.filmNegative.enabled &&
-        (params.filmNegative.method != FilmNegativeParams::Method::POWER_LAW ||
-         params.filmNegative.backCompat ==
-             FilmNegativeParams::BackCompat::CURRENT) &&
-        params.filmNegative.colorSpace ==
-            FilmNegativeParams::ColorSpace::INPUT) {
+    const std::string resolvedTRC =
+        isRaw ? std::string("raw_linear")
+              : StdImageSource::resolveInputTRC(params.icm, embProfile,
+                                                thumbImg->getSampleFormat());
+
+    if (!params.filmNegative.enabled) {
+        if (isRaw) {
+            double pre_mul[3] = {redMultiplier, greenMultiplier,
+                                 blueMultiplier};
+            RawImageSource::colorSpaceConversion(
+                baseImg, params.icm, currWB, pre_mul, embProfile, camProfile,
+                cam2xyz, camName, metadata->getFileName());
+        } else {
+            StdImageSource::colorSpaceConversion(baseImg, params.icm,
+                                                 embProfile,
+                                                 thumbImg->getSampleFormat());
+        }
+    } else if (params.filmNegative.colorSpace ==
+               FilmNegativeParams::ColorSpace::INPUT) {
+        if (!isRaw) {
+            StdImageSource::linearizeInputTRC(baseImg, params.icm, embProfile,
+                                              thumbImg->getSampleFormat(),
+                                              nullptr, forHistogramMatching);
+        }
         ipf.filmNegativeProcess(baseImg, baseImg, params.filmNegative, isRaw,
-                                camName);
+                                camName, resolvedTRC);
         if (ipf.filmNegativeContractFailed()) {
             delete baseImg;
             return nullptr;
         }
-    }
-
-    // perform color space transformation
-
-    if (isRaw) {
-        double pre_mul[3] = {redMultiplier, greenMultiplier, blueMultiplier};
-        RawImageSource::colorSpaceConversion(
-            baseImg, params.icm, currWB, pre_mul, embProfile, camProfile,
-            cam2xyz, camName, metadata->getFileName());
-    } else {
-        StdImageSource::colorSpaceConversion(baseImg, params.icm, embProfile,
-                                             thumbImg->getSampleFormat());
-    }
-
-    if (params.filmNegative.enabled &&
-        (params.filmNegative.method != FilmNegativeParams::Method::POWER_LAW ||
-         params.filmNegative.backCompat ==
-             FilmNegativeParams::BackCompat::CURRENT) &&
-        params.filmNegative.colorSpace !=
-            FilmNegativeParams::ColorSpace::INPUT) {
+    } else { // WORKING
+        if (isRaw) {
+            double pre_mul[3] = {redMultiplier, greenMultiplier,
+                                 blueMultiplier};
+            RawImageSource::colorSpaceConversion(
+                baseImg, params.icm, currWB, pre_mul, embProfile, camProfile,
+                cam2xyz, camName, metadata->getFileName());
+        } else {
+            StdImageSource::colorSpaceConversion(baseImg, params.icm,
+                                                 embProfile,
+                                                 thumbImg->getSampleFormat());
+        }
         ipf.filmNegativeProcess(baseImg, baseImg, params.filmNegative, isRaw,
-                                camName);
+                                camName, resolvedTRC);
         if (ipf.filmNegativeContractFailed()) {
             delete baseImg;
             return nullptr;

@@ -54,11 +54,12 @@ several sizes) are sampled in several runs but come back as one
 result, in request order; if a run fails, so does the call (no partial result)
 and the error says which spots it covered.
 
-`stage` (what is read): "source" (default) = linear 0..65535 before any film inversion,
-white-balanced, in `space` ("working" = the working profile's working space,
-"input" = camera space; `space` is for source only); "converted" = linear
-working-space RGB right after film conversion and colour conversion, before
-exposure and grading; may be negative or above 65535 (same 0..65535 scale).
+`stage` (what is read): "source" (default) = linear 0..65535 before film inversion and
+`InputGamma`, in `space` ("working" = white-balanced working profile space;
+"input" = pre-matrix camera space — RAW bypasses WB, non-RAW linearises input TRC only;
+`space` is for source only); "converted" = linear working-space RGB right after film
+conversion and colour conversion, before exposure and grading; may be negative or above
+65535 (same 0..65535 scale).
 Result `unit`: "linear_65535". A square's `avg` is the mean of its pixels' values at that
 stage.
 
@@ -314,7 +315,9 @@ small one has few pixels (at least 16 are needed, else out_of_range): raise
 
 STAGE_STATS_DOC = """ `stage`: "display" (default) is all of the above. "converted" (Render only)
 measures the film pipeline's own float data instead, not the 8-bit display: per channel
-r, g, b `min`/`max`/`mean`/`p01`/`p50`/`p99`, `below`/`above`/`nonfinite` counts and a
+r, g, b `min`/`max`/`mean`/`p01`/`p50`/`p99`, `below`/`above`/`nonfinite` counts,
+`negative_frac`/`above_one_frac`/`floor_hit_frac`, frame-level `any_above_one_frac`/
+`all_above_one_frac`/`pre_tone_any_above_one_frac`/`pre_tone_all_above_one_frac`, and a
 `bins`-bin (2 to 1024, default 256) histogram over the fixed `range`: converted =
 linear working-space RGB after film + colour conversion, [-6553.5, 131070] on the
 0..65535 scale. `max_size` (0 = full size) box-downscales the cropped frame in linear
@@ -498,6 +501,12 @@ class StageChannel(OmitNone):
     """Pixels under `range`[0] / over `range`[1] (they are in min/max/mean, not in `hist`)."""
     nonfinite: int | float
     """NaN / infinite pixels, left out of everything else."""
+    negative_frac: float | None = None
+    """Fraction of finite pixels below 0."""
+    above_one_frac: float | None = None
+    """Fraction of finite pixels above 65535 (1.0 normalized)."""
+    floor_hit_frac: float | None = None
+    """Fraction of pixels that hit the pre-log transmission floor."""
     hist: list[int | float] | None = None
     """`bins` counts across `range`; only when asked."""
 
@@ -516,9 +525,18 @@ class StageStats(OmitNone):
     """The cropped frame before downscaling."""
     film: str | None = None
     """"disabled" when Film Negative is off: the stage is then the plain image."""
+    w: float | None = None
     range: list[float]
     """[lo, hi] the histogram spans (fixed per stage)."""
     bins: int | None = None
+    any_above_one_frac: float | None = None
+    """Fraction of pixels where any RGB channel exceeds 1.0 (65535)."""
+    all_above_one_frac: float | None = None
+    """Fraction of pixels where all RGB channels exceed 1.0 (65535)."""
+    pre_tone_any_above_one_frac: float | None = None
+    """Fraction of pixels where any channel exceeds 1.0 after active Exposure compensation."""
+    pre_tone_all_above_one_frac: float | None = None
+    """Fraction of pixels where all channels exceed 1.0 after active Exposure compensation."""
     channels: list[StageChannel]
     """r, g, b."""
 

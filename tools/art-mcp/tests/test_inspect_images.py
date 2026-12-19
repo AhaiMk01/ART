@@ -132,7 +132,9 @@ async def test_render_frame_size_is_null_unless_asked(tmp_path, roll):
     for item in result.structured_content["items"]:
         assert item["metadata"]["frame_width"] is None and item["metadata"]["frame_height"] is None
         assert (item["metadata"]["width"], item["metadata"]["height"]) == (6048, 4024)
-    assert backend.calls_for("apply") == []  # no working-profile frame probing
+    # Working profile is applied once per image for get-info (not a second time for frame probing).
+    assert len(backend.calls_for("apply")) == 3
+    assert len(backend.calls_for("get-info")) == 3
 
 
 async def test_render_frame_true_measures_each_frame(tmp_path, roll):
@@ -232,3 +234,86 @@ async def test_render_server_says_the_values_are_the_digitising_cameras(tmp_path
     description = " ".join(listed[tool].description.split())
     assert "digitising camera" in description and "not the original's own exposure" in description
     assert "manual lens" in description
+
+
+async def test_inspect_image_and_images_surface_embedded_icc_and_resolved_input_trc(tmp_path, roll):
+    backend = FakeArtBackend()
+    backend.embedded_icc = True
+    backend.resolved_input_trc = "embedded_icc"
+    async with Client(render_server(tmp_path, backend=backend)) as client:
+        await open_all(client, roll[:2])
+        single = await client.call_tool("inspect_image", {"path": str(roll[0])})
+        batch = await client.call_tool("inspect_images", {"paths": paths(roll[:2])})
+
+    assert not single.is_error, single.content
+    assert single.structured_content["embedded_icc"] is True
+    assert single.structured_content["resolved_input_trc"] == "embedded_icc"
+    assert not batch.is_error, batch.content
+    for item in batch.structured_content["items"]:
+        assert item["metadata"]["embedded_icc"] is True
+        assert item["metadata"]["resolved_input_trc"] == "embedded_icc"
+
+
+async def test_inspect_image_and_images_reflect_in_memory_working_profile_edits(tmp_path, roll):
+    profile_with_cm = (
+        "[Version]\nAppVersion=9.9.9\nVersion=1047\n\n"
+        "[Color Management]\nInputProfile=(cameraICC)\nWorkingProfile=Rec2020\n"
+    )
+    backend = FakeArtBackend(default_profile=profile_with_cm)
+
+    def dynamic_get_info(verb, args, handle):
+        if verb != "get-info":
+            return None
+        inp = handle.params.get("Color Management", {}).get("InputProfile", "(cameraICC)")
+        trc = "none" if inp == "(none)" else "srgb_fallback"
+        return {
+            "file": str(handle.image),
+            "is_raw": False,
+            "source_width": 6000,
+            "source_height": 4000,
+            "full_width": 6000,
+            "full_height": 4000,
+            "make": "",
+            "model": "",
+            "lens": "",
+            "iso": 0,
+            "f_number": 0,
+            "focal_length_mm": 0,
+            "shutter_s": 0,
+            "exposure_compensation": 0,
+            "orientation": "",
+            "embedded_icc": False,
+            "resolved_input_trc": trc,
+        }
+
+    backend.on_call = dynamic_get_info
+    async with Client(render_server(tmp_path, backend=backend)) as client:
+        await open_all(client, roll[:2])
+        before_single = await client.call_tool("inspect_image", {"path": str(roll[0]), "tags": ["Software"]})
+        assert before_single.structured_content["resolved_input_trc"] == "srgb_fallback"
+
+        # Edit InputProfile=(none) in memory on roll[0] only (never saved to disk).
+        edited = await client.call_tool(
+            "edit_profile",
+            {
+                "path": str(roll[0]),
+                "raw_edits": [{"group": "Color Management", "key": "InputProfile", "value": "(none)"}],
+            },
+        )
+        assert not edited.is_error, edited.content
+
+        after_single = await client.call_tool("inspect_image", {"path": str(roll[0]), "tags": ["Software"]})
+        after_batch = await client.call_tool("inspect_images", {"paths": paths(roll[:2]), "tags": ["Software"]})
+
+    assert not after_single.is_error, after_single.content
+    assert after_single.structured_content["resolved_input_trc"] == "none"
+    # File EXIF metadata stays independent of working-profile edits.
+    assert after_single.structured_content["make"] == "SONY"
+    assert after_single.structured_content["shutter_seconds"] == 0.625
+    assert after_single.structured_content["tags"] == {"Software": "v1"}
+
+    assert not after_batch.is_error, after_batch.content
+    items = after_batch.structured_content["items"]
+    assert items[0]["metadata"]["resolved_input_trc"] == "none"
+    assert items[1]["metadata"]["resolved_input_trc"] == "srgb_fallback"
+    assert items[0]["metadata"]["tags"] == {"Software": "v1"}

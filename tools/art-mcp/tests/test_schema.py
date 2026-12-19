@@ -76,7 +76,8 @@ SHAPE = {"type": "rectangle", "width": 110, "roundness": 100}
         {"color_correction": {"regions": [None, {"b": {"slope": 0.85}}]}},
         {"color_correction": {"regions": [{"r": None, "mask": None}]}},
         {"color_correction": {"regions": [{"mask": {"shapes": [None, SHAPE, {"type": "gradient", "x": 10}]}}]}},
-        {"film_negative": {"ref_input": [1, 2, 3], "ref_output": [0, 0, 0]}},
+        {"film_negative": {"black_mode": "luminance_black", "namicolor_shift": [0.1, 0.0, -0.1]}},
+        {"film_negative": {"color_matrix": [1, 0, 0, 0, 1, 0, 0, 0, 1], "hd_curve_r": [[0.2, -1.0], [1.5, 0.5]]}},
     ],
 )
 def test_valid_requests_are_accepted(data):
@@ -103,8 +104,10 @@ def test_valid_requests_are_accepted(data):
         ({"color_correction": {"regions": [{"mask": {"shapes": [{"type": "polygon"}]}}]}}, "out_of_range", "polygon"),
         ({"color_correction": {"regions": [{"mask": {"shapes": [{"type": "rectangle", "mode": "xor"}]}}]}},
          "out_of_range", "mode"),
-        ({"film_negative": {"ref_input": [1, 2]}}, "out_of_range", "at least 3 items"),
-        ({"film_negative": {"ref_input": [1, 2, -3]}}, "out_of_range", "ref_input.2=-3"),
+        ({"film_negative": {"flare": [0.1, 0.2]}}, "out_of_range", "at least 3 items"),
+        ({"film_negative": {"flare": [0.1, 0.2, -0.3]}}, "out_of_range", "flare.2=-0.3"),
+        ({"film_negative": {"black_mode": "bogus"}}, "out_of_range", "not one of: open_linear"),
+        ({"film_negative": {"hd_curve_r": [[0.5, 0.0], [0.5, 1.0]]}}, "out_of_range", "strictly increasing"),
         ({"crop": {"ratio": "7:3"}}, "out_of_range", "not one of: As Image, 3:2"),
         ({"vignetting": {"center_x": 101}}, "out_of_range", "-100..100 % of image width"),
     ],

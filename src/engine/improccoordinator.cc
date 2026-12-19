@@ -78,7 +78,7 @@ ImProcCoordinator::ImProcCoordinator()
       awbListener(nullptr), flatFieldAutoClipListener(nullptr),
       bayerAutoContrastListener(nullptr), xtransAutoContrastListener(nullptr),
       frameCountListener(nullptr), imageTypeListener(nullptr),
-      filmNegListener(nullptr), adnListener(nullptr), hListener(nullptr),
+      adnListener(nullptr), hListener(nullptr),
       autoLogListener(nullptr), autoRadiusListener(nullptr), resultValid(false),
       tweakOperator(nullptr), lastOutputProfile("BADFOOD"),
       lastOutputIntent(RI__COUNT), lastOutputBPC(false),
@@ -384,7 +384,12 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             }
 
             // setScale(scale);
-            imgsrc->getImage(currWB, tr, orig_prev, pp, params.exposure,
+            const bool rawFilmInput =
+                imgsrc->isRAW() && params.filmNegative.enabled &&
+                params.filmNegative.colorSpace ==
+                    FilmNegativeParams::ColorSpace::INPUT;
+            const ColorTemp getImageWB = rawFilmInput ? ColorTemp() : currWB;
+            imgsrc->getImage(getImageWB, tr, orig_prev, pp, params.exposure,
                              params.raw);
             // if (todo & M_INIT) {
             //     denoiseInfoStore.pparams = params;
@@ -393,29 +398,27 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             denoiseInfoStore.valid = denoiseInfoStore.update_pparams(params);
             // }
 
-            bool converted = false;
-            if (params.filmNegative.colorSpace ==
-                FilmNegativeParams::ColorSpace::WORKING) {
-                converted = true;
+            if (!params.filmNegative.enabled) {
                 imgsrc->convertColorSpace(orig_prev, params.icm, currWB);
-            }
-            // Perform negative inversion. If needed, upgrade filmNegative
-            // params for backwards compatibility with old profiles
-            if (params.filmNegative.enabled) {
-                if (ipf.filmNegativeProcess(orig_prev, orig_prev,
-                                            params.filmNegative, params.raw,
-                                            imgsrc, currWB) &&
-                    filmNegListener) {
-                    filmNegListener->filmRefValuesChanged(
-                        params.filmNegative.refInput,
-                        params.filmNegative.refOutput);
-                }
+            } else if (params.filmNegative.colorSpace ==
+                       FilmNegativeParams::ColorSpace::WORKING) {
+                imgsrc->convertColorSpace(orig_prev, params.icm, currWB);
+                ipf.filmNegativeProcess(orig_prev, orig_prev,
+                                        params.filmNegative, params.raw, imgsrc,
+                                        currWB);
                 if (ipf.filmNegativeContractFailed()) {
                     return;
                 }
-            }
-            if (!converted) {
-                imgsrc->convertColorSpace(orig_prev, params.icm, currWB);
+            } else { // INPUT: TRC-only (non-RAW) or linear sensor RGB (RAW)
+                if (!imgsrc->isRAW()) {
+                    imgsrc->linearizeInputTRC(orig_prev, params.icm);
+                }
+                ipf.filmNegativeProcess(orig_prev, orig_prev,
+                                        params.filmNegative, params.raw, imgsrc,
+                                        currWB);
+                if (ipf.filmNegativeContractFailed()) {
+                    return;
+                }
             }
 
             if (size_t bad = orig_prev->sanitize()) {

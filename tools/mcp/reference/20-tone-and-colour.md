@@ -154,70 +154,74 @@ Green=1.02
 ---
 
 ## Film Negative  —  `[Film Negative]`
-**What it does:** Inverts a photographed colour negative into a positive. Each
-channel is raised to a negative power (`value^-exponent`) and scaled so a
-reference input maps to a reference output. It runs in the raw stage, on the
-demosaiced white-balanced data, before the input colour profile (default,
-`ColorSpace=1` works after the input profile in the working space). Wrong
-exponents give a flat or crushed image with a colour cast.
+**What it does:** Inverts a photographed colour negative (or processes a reversal
+slide) into linear scene-referred RGB using the physical NamiColor log-density
+pipeline: pre-log flare subtraction and transmission floor, optional 3x3 dye
+decoupling matrix `Matrix` around pivot 0.7, per-channel H&D sensitometric PCHIP
+curves (`HDCurveR`/`HDCurveG`/`HDCurveB`) or linear NamiColor log-code alignment,
+selectable black handling (`BlackMode`), and post-exponential linear 3x3 scene
+colorimetric matrix `ColorMatrix`. Legacy power-law keys (`Method`, `RedRatio`,
+`GreenExponent`, `BlueRatio`, `RefInput`, `RefOutput`, `BackCompat`, `RedBase`,
+`GreenBase`, `BlueBase`) were removed and are ignored cleanly on load.
 **Typical requests:** "this is a negative, invert it", "convert film negative",
-"fix the orange mask", "more contrast on the negative".
+"fix the orange mask", "apply H&D curves / calibrated color matrix".
 **Keys:**
 | Key | Type | Default | Range / allowed values | Effect |
 |---|---|---|---|---|
 | `Enabled` | bool | `false` | | Turns the inversion on. |
-| `RedRatio` | double | `1.36` | GUI 0.3..5 | Ratio of the red exponent to `GreenExponent`. |
-| `GreenExponent` | double | `1.5` | GUI 0.3..4 | Reference exponent (applied to green). Raises overall contrast; raise for faint negatives, lower for contrasty ones. |
-| `BlueRatio` | double | `0.86` | GUI 0.3..5 | Ratio of the blue exponent to `GreenExponent`. |
-| `ColorSpace` | int | `1` | `0` = input colour space (invert before the input profile), `1` = working colour space (after it) | Space used for the inversion. |
-| `RefInput` | 3 floats `R;G;B;` | `0;0;0;` | | Input RGB of the reference (film base or sampled grey). If the green value is `<= 0`, ART computes it from the image (median of the central 80%). |
-| `RefOutput` | 3 floats `R;G;B;` | `0;0;0;` | | Output RGB corresponding to `RefInput`. If the green value is `<= 0`, defaults to 65535/24 for each channel (median mapped to roughly 4% of full scale), i.e. an automatic output level and balance. |
-| `BackCompat` | int | `0` (not written when 0) | 0 current, 1 v1, 2 v2 | Marks profiles from older ART versions so their reference values are upgraded on load. Never write it. |
-| `RedBase`, `GreenBase`, `BlueBase` | double | n/a | | Only read from old (profile version 1011..1038) files and only written when `BackCompat=2`. Do not write. |
-| `Method` | string | `power_law` | `power_law`, `namicolor` | Inversion model: `power_law` (standard per-channel negative power law) or `namicolor` (log-density, 3x3 dye matrix, and Cineon decode). |
 | `FilmType` | string | `negative` | `negative`, `reversal` | Film polarity (`negative` inverts; `reversal` for positive/slide film). |
+| `ColorSpace` | int | `1` | `0` = input colour space (invert before input colour matrix; non-RAW linearises input TRC only), `1` = working colour space | Space used for the inversion. |
 | `InputGamma` | double | `1.0` | `0.5..2.8` | Source-transfer linearisation override for explicitly unprofiled non-RAW scans (`1.0` = no-op). |
-| `NamiColorInputGain` | double | `1.0` | GUI `0..2` | Pre-log linear input gain multiplier (`namicolor`). |
-| `NamiColorMasterGain` | double | `0.0` | GUI `-0.5..0.5` | Shared master contrast/gain offset for all channels (`namicolor`). |
-| `NamiColorMasterShift` | double | `0.0` | GUI `-1..1` | Shared master density/exposure shift for all channels (`namicolor`). |
-| `NamiColorBlack` | 3 doubles `R;G;B;` | `0;0;0;` | GUI `-0.5..0.5` each | Per-channel film-base / black-point density adjustment (`namicolor`). |
-| `NamiColorGain` | 3 doubles `R;G;B;` | `0;0;0;` | GUI `-1..1` each | Per-channel contrast/gain adjustment (`namicolor`). |
-| `NamiColorShift` | 3 doubles `R;G;B;` | `0;0;0;` | GUI `-1..1` each | Per-channel density shift / colour balance (`namicolor`). |
-| `NamiColorFitBase` | bool | `false` | | When `true`, maps the film base anchor to the Cineon black code (`namicolor`). |
-| `NamiColorFitBaseAnchor` | string | `code95` | `code95`, `legacy` | Fit-base anchor when `NamiColorFitBase=true` (`code95` maps `q=0` to code 95; `legacy` maps to code 93). |
-| `TransmissionFloor` | double | `1/65535` (`~1.5259e-5`) | `> 0` | Lowest linear transmission fraction (`1` = full scale) clamped before the log (`namicolor`). |
-| `Flare` | 3 doubles `R;G;B;` | `0;0;0;` | `0..0.5` each | Per-channel veiling-flare transmission fraction subtracted before the log (`namicolor`; ignored by `power_law`). |
-| `MatrixPreset` | string | `identity` | `identity`, `status_m_reference`, `custom` | 3x3 dye cross-talk / unmixing matrix preset (`namicolor`). |
-| `Matrix` | 9 doubles `m00;...;m22;` | `1;0;0;0;1;0;0;0;1;` | 9 numbers (row-major) | Custom 3x3 matrix coefficients used when `MatrixPreset=custom`. |
-| `MatrixBasis` | string | `""` | | Optional calibration basis label stored with `Matrix`. |
+| `NamiColorInputGain` | double | `1.0` | GUI `0..2` (`> 0` for `negative`) | Pre-log linear input slope multiplier (used when `HDCurve*` is empty). |
+| `NamiColorMasterGain` | double | `0.0` | GUI `-0.5..0.5` | Shared master contrast/gain offset for all channels. |
+| `NamiColorMasterShift` | double | `0.0` | GUI `-1..1` | Shared master density/exposure shift for all channels. |
+| `NamiColorBlack` | 3 doubles `R;G;B;` | `0;0;0;` | GUI `-0.5..0.5` each | Per-channel film-base / black-point density adjustment. |
+| `NamiColorGain` | 3 doubles `R;G;B;` | `0;0;0;` | GUI `-1..1` each | Per-channel contrast/gain adjustment. Every denominator `1 - gain - master_gain + black` must be `> 0`. |
+| `NamiColorShift` | 3 doubles `R;G;B;` | `0;0;0;` | GUI `-1..1` each | Per-channel density shift / colour balance. |
+| `NamiColorFitBase` | bool | `false` | | When `true`, remaps `q` using `NamiColorFitBaseAnchor` (used when `HDCurve*` is empty). |
+| `NamiColorFitBaseAnchor` | string | `code95` | `code95`, `legacy` | Fit-base anchor when `NamiColorFitBase=true` (`code95` maps `q=0` to code 95; `legacy` maps `q=0` to code 85.25). |
+| `BlackMode` | string | `open_linear` (or `cineon_channel` for legacy `Method=namicolor` profiles without `BlackMode`) | `open_linear`, `luminance_black`, `cineon_channel` | Black handling after log-exposure recovery: `open_linear` (`W * 10^h`, strictly positive open-domain linear), `luminance_black` (hue-preserving luminance black subtraction, exact 0 at `Y = c0`), or `cineon_channel` (per-channel Cineon black subtraction). |
+| `TransmissionFloor` | double | `1/65535` (`~1.5259e-5`) | `> 0..0.5` | Lowest linear transmission fraction (`1` = full scale) clamped before the log. |
+| `Flare` | 3 doubles `R;G;B;` | `0;0;0;` | `0..0.5` each | Per-channel veiling-flare transmission fraction subtracted before the log. |
+| `MatrixPreset` | string | `identity` | `identity`, `status_m_reference`, `custom` | 3x3 density dye-unmixing matrix preset. |
+| `Matrix` | 9 doubles `m00;...;m22;` | `1;0;0;0;1;0;0;0;1;` | 9 finite numbers `-10..10` (row-major) | Custom 3x3 density matrix coefficients used when `MatrixPreset=custom`. |
+| `ColorMatrix` | 9 doubles `c00;...;c22;` | `1;0;0;0;1;0;0;0;1;` | 9 finite numbers (row-major) | Linear scene-referred 3x3 colorimetric matrix applied after exposure recovery (`E_scene = ColorMatrix * E_film`). |
+| `HDCurveR` | double list `d0;h0;d1;h1;...` | empty | empty (linear) or `>= 2` `[d, h]` pairs with strictly increasing `d` | Red channel H&D sensitometric PCHIP curve mapping analytical density `D_ana` to `log10` exposure `h` relative to `CineonReferenceWhite`. |
+| `HDCurveG` | double list `d0;h0;d1;h1;...` | empty | empty (linear) or `>= 2` `[d, h]` pairs with strictly increasing `d` | Green channel H&D sensitometric PCHIP curve (`D_ana -> log10_H`). |
+| `HDCurveB` | double list `d0;h0;d1;h1;...` | empty | empty (linear) or `>= 2` `[d, h]` pairs with strictly increasing `d` | Blue channel H&D sensitometric PCHIP curve (`D_ana -> log10_H`). |
+| `MatrixBasis` | string | `""` | | Calibration basis binding JSON required when `MatrixPreset` is non-identity. |
 | `CalibrationNote` | string | `""` | | Optional free-text calibration note stored with the profile. |
-| `CineonReferenceWhite` | double | `0.9` | `1e-6..1e6` | Linear reflectance mapped to Cineon code 685 in the `namicolor` decode (`0.9` = 90% diffuse white). |
-**How to write it:** leave `RefInput`/`RefOutput` out (or `0;0;0;`) to get the
-automatic estimate; when the GUI has been used it writes the sampled values:
-`RefInput=2450.5;1800.2;1100.7;` and `RefOutput=2730;2730;2730;` (the output
-level and Cool/Warm, Magenta/Green sliders are expressed through `RefOutput`:
-scale all three for brightness, change the R:B ratio for warmth).
+| `CineonReferenceWhite` | double | `0.9` | `1e-6..1e6` | Linear reflectance `W` at `h = 0` / Cineon code 685 (`0.9` = 90% diffuse white). |
+**How to write it:** enable `[Film Negative]` and set either NamiColor alignment
+sliders (`NamiColorInputGain`, `NamiColorGain`, `NamiColorShift`, `BlackMode`)
+or calibrated H&D curves (`HDCurveR`/`G`/`B`), density matrix (`Matrix`), and
+linear scene matrix (`ColorMatrix`).
 **Interactions & pitfalls:**
-* Meant for raw files of photographed negatives (linear camera data). On a
-  non-raw input the same formula runs on already gamma-encoded values and the
-  result is usually wrong (unverified); the tool is not restricted to raw in the
-  code.
-* Auto reference estimation assumes the frame contains mostly the picture; a
-  dark film holder border biases it (the central 80% is used). For consistency
-  across a roll, take `RefInput` from one frame and write it to all.
-* Disable or neutralise `[White Balance]` oddities: the inversion sees the
-  white-balanced data, and changing WB afterwards changes the result.
-* After inversion, brightness/contrast are adjusted with the normal tools.
+* For RAW files with `ColorSpace=0` (`input`), inversion runs on demosaiced
+  linear sensor RGB before camera WB/matrix (`resolved_input_trc=raw_linear`).
+  For non-RAW scans with `ColorSpace=0`, ART linearises using only the input TRC
+  (`embedded_icc`, `explicit_profile`, `linear_icc`, `srgb_fallback`, or `none`
+  with optional `InputGamma`) without double-applying an input matrix or TRC;
+  `unsupported_icc_trc` (LUT-only / non-separable ICC) and `ocio_profile` fail
+  cleanly on `ColorSpace=0` (`input`) and `source`+`input` spot sampling, while
+  `ColorSpace=1` (`working`) supports full ICC/OCIO transforms (`InputGamma=1.0`).
+  Check `resolved_input_trc` and `embedded_icc` in `art_get_info`.
+* Prefer `BlackMode=open_linear` or `BlackMode=luminance_black` over
+  `cineon_channel` to avoid negative-channel shadow clipping; check
+  `art_stage_stats` (`negative_frac`, `above_one_frac`, `floor_hit_frac`,
+  `pre_tone_any_above_one_frac`) before grading with `[Exposure]` and `[ToneCurve]`.
+* Disable or neutralise `[White Balance]` oddities when using `ColorSpace=1`:
+  changing WB afterwards changes the pre-inversion data.
 **Example:**
 ```ini
 [Film Negative]
 Enabled=true
-GreenExponent=1.5
-RedRatio=1.36
-BlueRatio=0.86
+FilmType=negative
+ColorSpace=1
+BlackMode=luminance_black
+NamiColorInputGain=0.48875855
+NamiColorMasterShift=-0.35
 ```
-**Suggested starting values:** the defaults for an average negative;
-`GreenExponent` 1.8..2.2 for flat/underexposed, 1.2..1.4 for contrasty.
 
 ---
 

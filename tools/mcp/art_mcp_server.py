@@ -876,9 +876,11 @@ TOOLS = [
      _obj({"path": {"type": "string"}}, ["path"]), t_open_image),
     ("art_list_open_images", "Paths of the images open in the editor; the first one is the "
      "visible tab (the one edits apply to).", _obj({}), t_list_open),
-    ("art_get_info", "Size, camera, lens, ISO, aperture, shutter, focal length and raw/non-raw "
-     "of the image visible in the editor. full_width/full_height are the coordinates for "
-     "Crop and for preview crops.", _obj({}), t_info),
+    ("art_get_info", "Size, camera, lens, ISO, aperture, shutter, focal length, raw/non-raw, "
+     "embedded_icc and resolved_input_trc (raw_linear, none, srgb_fallback, embedded_icc, "
+     "explicit_profile, linear_icc, unsupported_icc_trc, ocio_profile) of the image visible in "
+     "the editor. full_width/full_height are the coordinates for Crop and for preview crops.",
+     _obj({}), t_info),
     ("art_get_edit", "The current processing parameters (.arp text) of the visible image: "
      "read this before editing. Pass groups to get only some groups (the full output is long).",
      _obj({"groups": {"type": "array", "items": {"type": "string"}}}), t_get_edit),
@@ -1135,9 +1137,10 @@ def t_queue_status(a):
 _FORK_TOOLS = [
     ("art_sample_spots", "Sample linear RGB squares of the visible image (1..64 {x, y, size?} "
      "points in full-image pixels; optional per-spot size overrides top-level size). "
-     "space: 'working' (default), 'input', or 'camera'. "
-     "stage: 'source' (default, pre-inversion) or 'converted' (post film-negative conversion). "
-     "Returns JSON spot values.",
+     "space: 'working' (default, white-balanced working space), 'input' (pre-matrix input space: "
+     "RAW bypasses WB, non-RAW linearises input TRC only; fails on unsupported_icc_trc/ocio_profile), "
+     "or 'camera'. stage: 'source' (default, before film inversion and InputGamma) or 'converted' "
+     "(post film-negative conversion). Returns JSON spot values.",
      _obj({"spots": {"type": "array", "minItems": 1, "maxItems": 64,
                      "items": _obj({"x": {"type": "integer"}, "y": {"type": "integer"},
                                     "size": {"type": "integer", "minimum": 1, "maximum": 256}},
@@ -1148,7 +1151,9 @@ _FORK_TOOLS = [
            "stage": {"type": "string", "enum": ["source", "converted"],
                      "default": "source"}}, ["spots"]),
      t_sample_spots),
-    ("art_stage_stats", "Whole-image float statistics and histogram of a pipeline stage "
+    ("art_stage_stats", "Whole-image float statistics, clipping/headroom fractions "
+     "(negative_frac, above_one_frac, floor_hit_frac, any_above_one_frac, all_above_one_frac, "
+     "pre_tone_any_above_one_frac, pre_tone_all_above_one_frac) and histogram of a pipeline stage "
      "(server backend only). stage: 'converted' (default); bins: 2..1024 (default 256); "
      "maxsize: longest edge downscale or 0 for full resolution; region: optional [x0,y0,x1,y1] "
      "fractions in 0..1; preview_path: optional absolute path for a diagnostic JPEG "

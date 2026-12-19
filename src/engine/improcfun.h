@@ -302,15 +302,18 @@ public:
                      const procparams::ColorManagementParams *cmp, int tr,
                      DenoiseInfoStore *dnstore);
 
-    bool filmNegativeProcess(Imagefloat *input, Imagefloat *output,
-                             FilmNegativeParams &fnp,
+    void filmNegativeProcess(Imagefloat *input, Imagefloat *output,
+                             const FilmNegativeParams &fnp,
                              const RAWParams &rawParams,
                              const ImageSource *imgsrc,
-                             const ColorTemp &currWB);
+                             const ColorTemp &currWB,
+                             std::vector<uint8_t> *floorHitMask = nullptr);
     void filmNegativeProcess(art::engine::Imagefloat *input,
                              art::engine::Imagefloat *output,
                              const procparams::FilmNegativeParams &params,
-                             bool rawSource, const Glib::ustring &sourceId);
+                             bool rawSource, const Glib::ustring &sourceId,
+                             const std::string &resolvedInputTRC = std::string(),
+                             std::vector<uint8_t> *floorHitMask = nullptr);
     /// True after a film conversion contract failure.
     bool filmNegativeContractFailed() const { return filmNegContractFailed; }
 
@@ -440,6 +443,7 @@ SpotStatus sampleSpots(ImProcFunctions &ipf, ImageSource *imgsrc,
  * failure.
  */
 bool filmStageStats(Imagefloat *img, const ProcParams &params,
-                    const StageStatsRequest &req, StageStatsResult &res);
+                    const StageStatsRequest &req, StageStatsResult &res,
+                    const std::vector<uint8_t> *floorHitMask = nullptr);
 
 }} // namespace art::engine

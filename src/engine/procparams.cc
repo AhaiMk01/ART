@@ -2900,10 +2900,8 @@ bool FilmNegativeParams::matrixBasisMatches(const Glib::ustring &stored,
 }
 
 FilmNegativeParams::FilmNegativeParams()
-    : enabled(false), method(Method::POWER_LAW), filmType(FilmType::NEGATIVE),
-      redRatio(1.36), greenExp(1.5), blueRatio(0.86),
-      refInput({0.0, 0.0, 0.0}), refOutput({0.0, 0.0, 0.0}),
-      colorSpace(ColorSpace::WORKING), backCompat(BackCompat::CURRENT),
+    : enabled(false), filmType(FilmType::NEGATIVE),
+      colorSpace(ColorSpace::WORKING),
       inputGamma(1.0),
       namicolorInputGain(1.0), namicolorMasterGain(0.0),
       namicolorMasterShift(0.0), namicolorBlack({0.0, 0.0, 0.0}),
@@ -2911,36 +2909,19 @@ FilmNegativeParams::FilmNegativeParams()
       namicolorFitBase(false),
       transmissionFloor(1.0 / 65535.0),
       flare({0.0, 0.0, 0.0}),
-      namicolorFitBaseAnchor(FitBaseAnchor::CODE95), matrixPreset(IDENTITY), matrix(identityMatrix()), matrixBasis(),
-      calibrationNote(), cineonReferenceWhite(0.9)
+      namicolorFitBaseAnchor(FitBaseAnchor::CODE95),
+      blackMode(BlackMode::OPEN_LINEAR),
+      matrixPreset(IDENTITY), matrix(identityMatrix()), matrixBasis(),
+      calibrationNote(), colorMatrix(identityMatrix()), hdCurve(),
+      cineonReferenceWhite(0.9)
 {
-}
-
-bool FilmNegativeParams::RGB::operator==(
-    const FilmNegativeParams::RGB &other) const
-{
-    return r == other.r && g == other.g && b == other.b;
-}
-
-bool FilmNegativeParams::RGB::operator!=(
-    const FilmNegativeParams::RGB &other) const
-{
-    return !(*this == other);
-}
-
-FilmNegativeParams::RGB
-FilmNegativeParams::RGB::operator*(const FilmNegativeParams::RGB &other) const
-{
-    return {(*this).r * other.r, (*this).g * other.g, (*this).b * other.b};
 }
 
 bool FilmNegativeParams::operator==(const FilmNegativeParams &other) const
 {
-    return enabled == other.enabled && method == other.method &&
-           filmType == other.filmType && redRatio == other.redRatio &&
-           greenExp == other.greenExp && blueRatio == other.blueRatio &&
-           refInput == other.refInput && refOutput == other.refOutput &&
-           colorSpace == other.colorSpace && backCompat == other.backCompat &&
+    return enabled == other.enabled &&
+           filmType == other.filmType &&
+           colorSpace == other.colorSpace &&
            inputGamma == other.inputGamma &&
            namicolorInputGain == other.namicolorInputGain &&
            namicolorMasterGain == other.namicolorMasterGain &&
@@ -2952,9 +2933,12 @@ bool FilmNegativeParams::operator==(const FilmNegativeParams &other) const
            transmissionFloor == other.transmissionFloor &&
            flare == other.flare &&
            namicolorFitBaseAnchor == other.namicolorFitBaseAnchor &&
+           blackMode == other.blackMode &&
            matrixPreset == other.matrixPreset && matrix == other.matrix &&
            matrixBasis == other.matrixBasis &&
            calibrationNote == other.calibrationNote &&
+           colorMatrix == other.colorMatrix &&
+           hdCurve == other.hdCurve &&
            cineonReferenceWhite == other.cineonReferenceWhite;
 }
 
@@ -3222,81 +3206,6 @@ bool load_lut_params(const KeyFile &keyFile, const Glib::ustring &group,
         return true;
     }
     return false;
-}
-
-// Pre-density Film Negative keys. Enabled alone is not one: an Enabled-only
-// partial changes only Enabled (issue #46).
-const char *const kFilmNegativeOldKeys[] = {
-    "RedRatio",     "GreenExponent", "BlueRatio", "RedBase",
-    "GreenBase",    "BlueBase",      "RefInput",  "RefOutput",
-    "ColorSpace",   "BackCompat",    nullptr};
-
-// Power-law-specific Film Negative keys (excludes ColorSpace, which is shared
-// with NamiColor).
-const char *const kFilmNegativePowerLawKeys[] = {
-    "RedRatio",  "GreenExponent", "BlueRatio", "RedBase",
-    "GreenBase", "BlueBase",      "RefInput",  "RefOutput",
-    "BackCompat", nullptr};
-
-// Fork-specific Film Negative keys (other than Method). A profile carrying any
-// of these targets the fork's extended model rather than an official upstream
-// power-law profile.
-const char *const kFilmNegativeNewKeys[] = {
-    "FilmType",
-    "InputGamma",
-    "NamiColorInputGain",
-    "NamiColorMasterGain",
-    "NamiColorMasterShift",
-    "NamiColorFitBase",
-    "TransmissionFloor",
-    "Flare",
-    "NamiColorFitBaseAnchor",
-    "NamiColorBlack",
-    "NamiColorGain",
-    "NamiColorShift",
-    "MatrixPreset",
-    "Matrix",
-    "MatrixBasis",
-    "CalibrationNote",
-    "CineonReferenceWhite",
-    nullptr};
-
-template <typename KF>
-bool filmNegativeHasAnyKey(const KF &keyFile, const char *const *keys)
-{
-    if (!keyFile.has_group("Film Negative")) {
-        return false;
-    }
-    for (const char *const *key = keys; *key; ++key) {
-        if (keyFile.has_key("Film Negative", *key)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Missing Method selects power_law for:
-// - a pre-1046 or versionless profile/partial with old Film Negative keys and
-//   no fork-specific keys;
-// - an official upstream 1046+ profile/preset that omits Method, carries
-//   power-law keys (RedRatio/GreenExponent/BlueRatio/RefInput/RefOutput/etc.),
-//   and carries no fork-specific (NamiColor/Matrix/Flare/etc.) keys.
-// Explicit Method, Enabled-only partials, ColorSpace-only 1046+ partials, and
-// partials carrying fork-specific keys keep the method already loaded.
-template <typename KF>
-bool filmNegativeMissingMethodSelectsPowerLaw(const KF &keyFile)
-{
-    if (!keyFile.has_group("Film Negative") ||
-        keyFile.has_key("Film Negative", "Method") ||
-        filmNegativeHasAnyKey(keyFile, kFilmNegativeNewKeys)) {
-        return false;
-    }
-    if (!keyFile.has_group("Version") ||
-        !keyFile.has_key("Version", "Version") ||
-        keyFile.get_integer("Version", "Version") < 1046) {
-        return filmNegativeHasAnyKey(keyFile, kFilmNegativeOldKeys);
-    }
-    return filmNegativeHasAnyKey(keyFile, kFilmNegativePowerLawKeys);
 }
 
 } // namespace
@@ -4306,48 +4215,14 @@ int ProcParams::save(ProgressListener *pl, bool save_general, KeyFile &keyFile,
             saveToKeyfile("Film Negative", "Enabled", filmNegative.enabled,
                           keyFile);
             saveToKeyfile(
-                "Film Negative", "Method",
-                Glib::ustring(filmNegative.method == FilmNegativeParams::Method::NAMICOLOR
-                                  ? "namicolor"
-                                  : "power_law"),
-                keyFile);
-            saveToKeyfile(
                 "Film Negative", "FilmType",
                 Glib::ustring(filmNegative.filmType ==
                                       FilmNegativeParams::FilmType::REVERSAL
                                   ? "reversal"
                                   : "negative"),
                 keyFile);
-            saveToKeyfile("Film Negative", "RedRatio", filmNegative.redRatio,
-                          keyFile);
-            saveToKeyfile("Film Negative", "GreenExponent",
-                          filmNegative.greenExp, keyFile);
-            saveToKeyfile("Film Negative", "BlueRatio", filmNegative.blueRatio,
-                          keyFile);
-            if (filmNegative.backCompat == FilmNegativeParams::BackCompat::V2) {
-                saveToKeyfile("Film Negative", "RedBase",
-                              filmNegative.refInput.r, keyFile);
-                saveToKeyfile("Film Negative", "GreenBase",
-                              filmNegative.refInput.g, keyFile);
-                saveToKeyfile("Film Negative", "BlueBase",
-                              filmNegative.refInput.b, keyFile);
-            }
             saveToKeyfile("Film Negative", "ColorSpace",
                           toUnderlying(filmNegative.colorSpace), keyFile);
-            {
-                std::vector<double> v = {filmNegative.refInput.r,
-                                         filmNegative.refInput.g,
-                                         filmNegative.refInput.b};
-                saveToKeyfile("Film Negative", "RefInput", v, keyFile);
-                v = {filmNegative.refOutput.r, filmNegative.refOutput.g,
-                     filmNegative.refOutput.b};
-                saveToKeyfile("Film Negative", "RefOutput", v, keyFile);
-            }
-            if (filmNegative.backCompat !=
-                FilmNegativeParams::BackCompat::CURRENT) {
-                saveToKeyfile("Film Negative", "BackCompat",
-                              toUnderlying(filmNegative.backCompat), keyFile);
-            }
             saveToKeyfile("Film Negative", "InputGamma",
                           filmNegative.inputGamma, keyFile);
             saveToKeyfile("Film Negative", "NamiColorInputGain", filmNegative.namicolorInputGain, keyFile);
@@ -4366,6 +4241,17 @@ int ProcParams::save(ProgressListener *pl, bool save_general, KeyFile &keyFile,
                                       FilmNegativeParams::FitBaseAnchor::LEGACY
                                   ? "legacy"
                                   : "code95"),
+                keyFile);
+            saveToKeyfile(
+                "Film Negative", "BlackMode",
+                Glib::ustring(
+                    filmNegative.blackMode ==
+                            FilmNegativeParams::BlackMode::LUMINANCE_BLACK
+                        ? "luminance_black"
+                        : filmNegative.blackMode ==
+                                  FilmNegativeParams::BlackMode::CINEON_CHANNEL
+                              ? "cineon_channel"
+                              : "open_linear"),
                 keyFile);
             saveToKeyfile("Film Negative", "NamiColorBlack",
                           std::vector<double>(filmNegative.namicolorBlack.begin(), filmNegative.namicolorBlack.end()), keyFile);
@@ -4393,6 +4279,17 @@ int ProcParams::save(ProgressListener *pl, bool save_general, KeyFile &keyFile,
                 saveToKeyfile("Film Negative", "CalibrationNote",
                               filmNegative.calibrationNote, keyFile);
             }
+            {
+                std::vector<double> cmx(filmNegative.colorMatrix.begin(),
+                                        filmNegative.colorMatrix.end());
+                saveToKeyfile("Film Negative", "ColorMatrix", cmx, keyFile);
+            }
+            saveToKeyfile("Film Negative", "HDCurveR", filmNegative.hdCurve[0],
+                          keyFile);
+            saveToKeyfile("Film Negative", "HDCurveG", filmNegative.hdCurve[1],
+                          keyFile);
+            saveToKeyfile("Film Negative", "HDCurveB", filmNegative.hdCurve[2],
+                          keyFile);
             saveToKeyfile("Film Negative", "CineonReferenceWhite",
                           filmNegative.cineonReferenceWhite, keyFile);
         }
@@ -6609,22 +6506,8 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
         }
 
         if (keyFile.has_group("Film Negative") && RELEVANT_(filmNegative)) {
-            const bool replaceFilmMethod =
-                keyFile.has_key("Film Negative", "Method") ||
-                filmNegativeMissingMethodSelectsPowerLaw(keyFile);
-            if (replaceFilmMethod) {
-                filmNegative.namicolorInputGain = 1.0;
-                filmNegative.namicolorMasterGain = 0.0;
-                filmNegative.namicolorMasterShift = 0.0;
-                filmNegative.namicolorBlack = {{0.0, 0.0, 0.0}};
-                filmNegative.namicolorGain = {{0.0, 0.0, 0.0}};
-                filmNegative.namicolorShift = {{0.0, 0.0, 0.0}};
-                filmNegative.namicolorFitBase = false;
-                filmNegative.transmissionFloor = 1.0 / 65535.0;
-                filmNegative.namicolorFitBaseAnchor =
-                    FilmNegativeParams::FitBaseAnchor::CODE95;
-                filmNegative.cineonReferenceWhite = 0.9;
-            }
+            assignFromKeyfile(keyFile, "Film Negative", "Enabled",
+                              filmNegative.enabled);
             assignFromKeyfile(keyFile, "Film Negative", "NamiColorInputGain", filmNegative.namicolorInputGain);
             assignFromKeyfile(keyFile, "Film Negative", "NamiColorMasterGain", filmNegative.namicolorMasterGain);
             assignFromKeyfile(keyFile, "Film Negative", "NamiColorMasterShift", filmNegative.namicolorMasterShift);
@@ -6659,6 +6542,27 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                     }
                 }
             }
+            {
+                Glib::ustring mode;
+                if (assignFromKeyfile(keyFile, "Film Negative", "BlackMode",
+                                      mode)) {
+                    const FilmNegId ids[] = {{"open_linear", 0},
+                                             {"luminance_black", 1},
+                                             {"cineon_channel", 2}};
+                    if (!assignFilmNegEnum(mode, filmNegative.blackMode,
+                                           keyFile, "BlackMode", ids, 3, 2)) {
+                        filmNegIdError = true;
+                    }
+                } else {
+                    Glib::ustring legacyMethod;
+                    if (assignFromKeyfile(keyFile, "Film Negative", "Method",
+                                          legacyMethod) &&
+                        filmNegLower(legacyMethod) == "namicolor") {
+                        filmNegative.blackMode =
+                            FilmNegativeParams::BlackMode::CINEON_CHANNEL;
+                    }
+                }
+            }
             const char *const namiKeys[] = {"NamiColorBlack", "NamiColorGain", "NamiColorShift"};
             std::array<double, 3> *const namiArrays[] = {
                 &filmNegative.namicolorBlack, &filmNegative.namicolorGain, &filmNegative.namicolorShift};
@@ -6674,98 +6578,17 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                     }
                 }
             }
-            assignFromKeyfile(keyFile, "Film Negative", "Enabled",
-                              filmNegative.enabled);
-            assignFromKeyfile(keyFile, "Film Negative", "RedRatio",
-                              filmNegative.redRatio);
-            assignFromKeyfile(keyFile, "Film Negative", "GreenExponent",
-                              filmNegative.greenExp);
-            assignFromKeyfile(keyFile, "Film Negative", "BlueRatio",
-                              filmNegative.blueRatio);
-            if (ppVersion >= 1039) {
-                std::vector<float> v;
-                if (assignFromKeyfile(keyFile, "Film Negative", "RefInput",
-                                      v)) {
-                    filmNegative.refInput.r = v[0];
-                    filmNegative.refInput.g = v[1];
-                    filmNegative.refInput.b = v[2];
-                }
-                if (assignFromKeyfile(keyFile, "Film Negative", "RefOutput",
-                                      v)) {
-                    filmNegative.refOutput.r = v[0];
-                    filmNegative.refOutput.g = v[1];
-                    filmNegative.refOutput.b = v[2];
-                }
-
+            // Legacy PowerLaw keys (Method, RedRatio, GreenExponent, BlueRatio,
+            // RedBase, GreenBase, BlueBase, RefInput, RefOutput, BackCompat)
+            // are intentionally ignored so old .arp files load cleanly.
+            {
                 int cs = 0;
                 if (assignFromKeyfile(keyFile, "Film Negative", "ColorSpace",
                                       cs)) {
-                    filmNegative.colorSpace =
-                        static_cast<FilmNegativeParams::ColorSpace>(cs);
-                }
-
-                if (keyFile.has_key("Film Negative", "BackCompat")) {
-                    filmNegative.backCompat = FilmNegativeParams::BackCompat(
-                        keyFile.get_integer("Film Negative", "BackCompat"));
-                }
-            } else if (ppVersion >= 1011) {
-                filmNegative.backCompat = FilmNegativeParams::BackCompat::V2;
-                filmNegative.colorSpace = FilmNegativeParams::ColorSpace::INPUT;
-                double d;
-                if (assignFromKeyfile(keyFile, "Film Negative", "RedBase", d)) {
-                    filmNegative.refInput.r = d;
-                }
-                if (assignFromKeyfile(keyFile, "Film Negative", "GreenBase",
-                                      d)) {
-                    filmNegative.refInput.g = d;
-                }
-                if (assignFromKeyfile(keyFile, "Film Negative", "BlueBase",
-                                      d)) {
-                    filmNegative.refInput.b = d;
-                }
-            } else {
-                filmNegative.backCompat = FilmNegativeParams::BackCompat::V1;
-                filmNegative.colorSpace = FilmNegativeParams::ColorSpace::INPUT;
-                // Backwards compatibility: use special film base value -1
-                filmNegative.refInput.r = -1.f;
-                filmNegative.refInput.g = -1.f;
-                filmNegative.refInput.b = -1.f;
-            }
-
-            {
-                Glib::ustring s;
-                if (assignFromKeyfile(keyFile, "Film Negative", "Method", s)) {
-                    // Density (text or integer 1) was removed in 1064: such
-                    // profiles render with the power law, as a positive to
-                    // start again from, and say so.
-                    const FilmNegId methodIds[] = {
-                        {"power_law", 0},
-                        {"density", 1},
-                        {"namicolor", 2},
-                    };
-                    int m = 0;
-                    if (!assignFilmNegEnum(s, m, keyFile, "Method", methodIds,
-                                           3, 2)) {
-                        filmNegIdError = true;
-                    } else if (m == 1) {
-                        filmNegative.method =
-                            FilmNegativeParams::Method::POWER_LAW;
-                        const Glib::ustring msg =
-                            art::utils::M("TP_FILMNEGATIVE_WARN_DENSITY_REMOVED");
-                        std::cerr << msg << "\n";
-                        if (keyFile.progressListener()) {
-                            keyFile.progressListener()->error(msg);
-                        }
-                    } else {
-                        filmNegative.method =
-                            m == 2 ? FilmNegativeParams::Method::NAMICOLOR
-                                   : FilmNegativeParams::Method::POWER_LAW;
+                    if (cs == 0 || cs == 1) {
+                        filmNegative.colorSpace =
+                            static_cast<FilmNegativeParams::ColorSpace>(cs);
                     }
-                } else if (filmNegativeMissingMethodSelectsPowerLaw(keyFile)) {
-                    // ProcParams::load: old sidecar / pre-feature partial
-                    // with old Film Negative keys and no Method.
-                    filmNegative.method =
-                        FilmNegativeParams::Method::POWER_LAW;
                 }
             }
 
@@ -6823,6 +6646,77 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
                                   filmNegative.matrixBasis);
                 assignFromKeyfile(keyFile, "Film Negative", "CalibrationNote",
                                   filmNegative.calibrationNote);
+            }
+            {
+                std::vector<double> cm;
+                NumberList cmList = {cm};
+                if (assignFromKeyfile(keyFile, "Film Negative", "ColorMatrix",
+                                      cmList)) {
+                    if (cm.size() == 9) {
+                        bool allFinite = true;
+                        for (int i = 0; i < 9; ++i) {
+                            if (!std::isfinite(cm[i])) {
+                                allFinite = false;
+                                break;
+                            }
+                        }
+                        if (allFinite) {
+                            std::copy(cm.begin(), cm.end(),
+                                      filmNegative.colorMatrix.begin());
+                        } else {
+                            filmNegLoadError(keyFile, "ColorMatrix",
+                                             "non-finite values");
+                            filmNegIdError = true;
+                        }
+                    } else {
+                        filmNegLoadError(keyFile, "ColorMatrix",
+                                         Glib::ustring::compose("%1 values",
+                                                                (int)cm.size()));
+                        filmNegIdError = true;
+                    }
+                }
+            }
+            {
+                const char *const hdKeys[] = {"HDCurveR", "HDCurveG",
+                                              "HDCurveB"};
+                for (int c = 0; c < 3; ++c) {
+                    std::vector<double> knots;
+                    NumberList kList = {knots};
+                    if (assignFromKeyfile(keyFile, "Film Negative", hdKeys[c],
+                                          kList)) {
+                        if (knots.empty()) {
+                            filmNegative.hdCurve[c].clear();
+                        } else if (knots.size() >= 4 &&
+                                   (knots.size() % 2) == 0) {
+                            bool ok = true;
+                            for (size_t k = 0; k < knots.size(); ++k) {
+                                if (!std::isfinite(knots[k])) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            for (size_t k = 2; ok && k < knots.size(); k += 2) {
+                                if (!(knots[k] > knots[k - 2])) {
+                                    ok = false;
+                                }
+                            }
+                            if (ok) {
+                                filmNegative.hdCurve[c] = std::move(knots);
+                            } else {
+                                filmNegLoadError(
+                                    keyFile, hdKeys[c],
+                                    "knots must be finite with strictly "
+                                    "increasing density");
+                                filmNegIdError = true;
+                            }
+                        } else {
+                            filmNegLoadError(
+                                keyFile, hdKeys[c],
+                                "expected empty or >= 2 (d, h) pairs");
+                            filmNegIdError = true;
+                        }
+                    }
+                }
             }
             assignFromKeyfile(keyFile, "Film Negative", "InputGamma",
                               filmNegative.inputGamma);
@@ -7142,12 +7036,6 @@ bool KeyFilePartialProfile::applyTo(ProcParams &pp) const
                     merged.get_value("DynamicRangeCompression", key));
             }
             merged.remove_group("DynamicRangeCompression");
-        }
-        // The saved profile already has Method. A pre-feature, versionless, or
-        // official upstream 1046+ power-law partial/profile without Method must
-        // still select power_law (KeyFilePartialProfile::applyTo, issue #46).
-        if (filmNegativeMissingMethodSelectsPowerLaw(given)) {
-            merged.set_string("Film Negative", "Method", "power_law");
         }
         KeyFile result;
         if (!result.load_from_data(merged.to_data())) {

@@ -20,32 +20,26 @@
 #pragma once
 
 #include <array>
+#include <vector>
 
 #include <gtkmm.h>
 
 #include "adjuster.h"
-#include "edit.h"
 #include "guiutils.h"
 #include "toolpanel.h"
 
-#include "../engine/colortemp.h"
-
 namespace art { namespace gui {
 
-
 namespace {
-using RGB = art::engine::procparams::FilmNegativeParams::RGB;
 using ColorSpace = art::engine::procparams::FilmNegativeParams::ColorSpace;
-using BackCompat = art::engine::procparams::FilmNegativeParams::BackCompat;
-using Method = art::engine::procparams::FilmNegativeParams::Method;
 using FilmType = art::engine::procparams::FilmNegativeParams::FilmType;
+using BlackMode = art::engine::procparams::FilmNegativeParams::BlackMode;
 } // namespace
+
 class FilmNegProvider {
 public:
     virtual ~FilmNegProvider() = default;
 
-    virtual bool getFilmNegativeSpot(art::engine::Coord spot, int spotSize,
-                                     RGB &refInput, RGB &refOutput) = 0;
     virtual Glib::ustring getFilmNegativeSourceId() const
     {
         return "Unknown";
@@ -54,9 +48,7 @@ public:
 
 class FilmNegative final: public ToolParamBlock,
                           public AdjusterListener,
-                          public FoldableToolPanel,
-                          public EditSubscriber,
-                          public art::engine::FilmNegListener {
+                          public FoldableToolPanel {
 public:
     FilmNegative();
     ~FilmNegative() override;
@@ -75,90 +67,38 @@ public:
     void registerShortcuts(ToolShortcutsManager *mgr) override;
     void enabledChanged() override;
     void colorSpaceChanged();
-    void methodChanged();
     void filmTypeChanged();
+    void blackModeChanged();
     void matrixPresetChanged();
     void matrixEdited();
+    void colorMatrixEdited();
     void calibrationNoteEdited();
     void applyMatrixPresetDisplay();
     void namicolorFitBaseChanged();
-    void updateVisibility();
-    void filmRefValuesChanged(const RGB &refInput,
-                              const RGB &refOutput) override;
 
     void setFilmNegProvider(FilmNegProvider *provider);
 
-    void setEditProvider(EditDataProvider *provider) override;
-
-    // EditSubscriber interface
-    CursorShape getCursor(int objectID) override;
-    bool mouseOver(int modifierKey) override;
-    bool button1Pressed(int modifierKey) override;
-    bool button1Released() override;
-    bool button3Pressed(int modifierKey) override;
-    void switchOffEditMode() override;
-
 private:
-    void editToggled();
-    void refSpotToggled();
-
-    void readOutputSliders(RGB &refOutput);
-    void writeOutputSliders(const RGB &refOutput);
-
-    // ColorTemp value corresponding to neutral RGB multipliers (1,1,1). Should
-    // be around 6500K.
-    const art::engine::ColorTemp NEUTRAL_TEMP;
-
-    const art::engine::ProcEvent evFilmNegativeExponents;
     const art::engine::ProcEvent evFilmNegativeEnabled;
-    const art::engine::ProcEvent evFilmNegativeRefSpot;
-    const art::engine::ProcEvent evFilmNegativeBalance;
     const art::engine::ProcEvent evFilmNegativeColorSpace;
-    const art::engine::ProcEvent evFilmNegativeMethod;
+    const art::engine::ProcEvent evFilmNegativeFilmType;
+    const art::engine::ProcEvent evFilmNegativeBlackMode;
+    const art::engine::ProcEvent evFilmNegativeFitBase;
     const art::engine::ProcEvent evFilmNegativeDensity;
     const art::engine::ProcEvent evFilmNegativeCineon;
     const art::engine::ProcEvent evFilmNegativeMatrix;
+    const art::engine::ProcEvent evFilmNegativeColorMatrix;
+    const art::engine::ProcEvent evFilmNegativeCalibrationNote;
     const art::engine::ProcEvent evFilmNegativeFlare;
-    std::vector<art::engine::Coord> refSpotCoords;
-
-    RGB refInputValues;
-    bool paramsUpgraded;
-
-    /**
-     * Luminance reference: these input RGB values must produce this output
-     * luminance. This allows keeping constant luminance when picking several
-     * white balance  spot samples in sequence; values are set on the initial
-     * white balance spot sampling, and reset every time params are read, or the
-     * output sliders are changed.
-     */
-    struct {
-        RGB input;
-        float lum;
-    } refLuminance;
 
     FilmNegProvider *fnp;
-    MyComboBoxText *const method;
-    Gtk::Grid *methodGrid;
     MyComboBoxText *const filmType;
     Gtk::Grid *filmTypeGrid;
 
+    MyComboBoxText *const blackMode;
+    Gtk::Grid *blackModeGrid;
+
     MyComboBoxText *const colorSpace;
-
-    Adjuster *const greenExp;
-    Adjuster *const redRatio;
-    Adjuster *const blueRatio;
-
-    Gtk::ToggleButton *const spotButton;
-    MyComboBoxText *spotsize;
-
-    Gtk::Label *const refInputLabel;
-    Gtk::ToggleButton *const refSpotButton;
-    MyComboBoxText *refspotsize;
-
-    Adjuster *const outputLevel;
-    Adjuster *const greenBalance;
-    Adjuster *const blueBalance;
-
     Gtk::Grid *csGrid;
 
     Adjuster *const inputGamma;
@@ -175,22 +115,23 @@ private:
     Gtk::Grid *matrixPresetGrid;
     Gtk::Label *const matrixCustomNote;
     Gtk::Entry *const matrixCoeffs;
+    Gtk::Entry *const colorMatrixCoeffs;
     Gtk::Entry *const calibrationNote;
     // inputProfile + "\n" + workingProfile as of read() or the last rebind
     Glib::ustring boundProfiles;
 
-    Gtk::Widget *spotPickerBox;
-    Gtk::Widget *refSpotPickerBox;
-    Gtk::Separator *sep;
-
-    IdleRegister idle_register;
-
     art::engine::procparams::FilmNegativeParams initial_params;
+    art::engine::procparams::FilmNegativeParams stored_params;
+    bool inputGammaEdited;
+    std::array<bool, 12> namiEdited;
+    std::array<bool, 3> flareEdited;
+    bool cineonRefWhiteEdited;
     std::array<double, 9> storedMatrix;
+    std::array<double, 9> storedColorMatrix;
+    std::array<std::vector<double>, 3> storedHDCurve;
     Glib::ustring matrixBasis;
     bool captureMatrixBasis;
     bool suppressMatrixEdit;
 };
-
 
 } } // namespace art::gui

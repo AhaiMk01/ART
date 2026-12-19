@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from art_mcp import keyfile
 from art_mcp import ops as shared_ops
 from art_mcp.backend import BackendError, BackendTimeout, BackendUnsupported
 from art_mcp.concurrency import image_key
@@ -35,15 +36,35 @@ def summarize(m: Metadata) -> MetadataSummary:
     )
 
 
-def read_backend_metadata(session: RenderSession, image: Path, tags: Sequence[str] = ()) -> Metadata:
-    """Read metadata via ServerCore ``get-metadata --no-edits`` (+ ``get-info``)."""
+def read_backend_metadata(
+    session: RenderSession,
+    image: Path,
+    tags: Sequence[str] = (),
+    *,
+    profile_text: str | None = None,
+) -> Metadata:
+    """Read metadata via ServerCore ``get-metadata --no-edits`` (+ ``get-info``).
+
+    When ``profile_text`` is provided, applies that working-profile snapshot on
+    the engine session before ``get-info`` so ``resolved_input_trc`` reflects
+    in-memory edits while EXIF metadata from ``get-metadata --no-edits`` stays
+    independent.
+    """
     tag_list = shared_ops.validate_metadata_tags(tags, render_error)
     try:
         with session.backend.session(image) as eng:
             eng.run("open", str(image))
             meta = eng.run("get-metadata", "--no-edits")
             try:
+                if profile_text is not None:
+                    session.apply_profile_text(eng, image, profile_text, open_image=False)
                 info = eng.run("get-info")
+            except BackendTimeout:
+                raise
+            except RenderError as e:
+                if e.code == "timeout":
+                    raise
+                info = {}
             except BackendError:
                 info = {}
     except BackendUnsupported as e:
@@ -58,11 +79,12 @@ def read_backend_metadata(session: RenderSession, image: Path, tags: Sequence[st
 def inspect_image(session: RenderSession, path: str, tags: list[str] | None = None) -> Metadata:
     with session.image(path) as wp:
         image = wp.image
+        profile_text = keyfile.dumps(wp.changes.profile)
         try:
             frame = session.whole_frame(wp)
         except RenderError:
             frame = None  # the metadata is still worth returning
-    metadata = read_backend_metadata(session, image, tags or [])
+    metadata = read_backend_metadata(session, image, tags or [], profile_text=profile_text)
     if frame is not None:
         metadata.frame_width, metadata.frame_height = frame.w, frame.h
     return metadata
@@ -77,14 +99,16 @@ def inspect_images(
 ) -> ImagesMetadata:
     """``inspect_image`` for every path in ``paths``, each of which must be
     open. Reads each unique open image once via ServerCore ``get-metadata`` (+
-    ``get-info``). A problem with the call as a whole fails it; a problem with
-    one image is that image's ``error`` and the others still come back. Frame
-    size is measured with ``frame`` via ``get-info`` (cached), else left null.
+    ``get-info`` with the active working profile applied). A problem with the
+    call as a whole fails it; a problem with one image is that image's
+    ``error`` and the others still come back. Frame size is measured with
+    ``frame`` via ``get-info`` (cached), else left null.
     ``on_progress(done, total)`` is called as each frame is measured."""
-    def resolve(path: str) -> tuple[str, Path] | str:
+
+    def resolve(path: str) -> tuple[str, tuple[Path, str]] | str:
         try:
             with session.image(path) as wp:
-                return image_key(wp.image), wp.image
+                return image_key(wp.image), (wp.image, keyfile.dumps(wp.changes.profile))
         except RenderError as e:
             return str(e)
 
@@ -92,7 +116,9 @@ def inspect_images(
         paths,
         tags,
         resolve_target=resolve,
-        read_one=lambda target, tag_list: read_backend_metadata(session, target, tag_list),
+        read_one=lambda target, tag_list: read_backend_metadata(
+            session, target[0], tag_list, profile_text=target[1]
+        ),
         is_fatal=lambda e: isinstance(e, RenderError) and e.code in ("metadata_unavailable", "invalid_tag", "timeout"),
         error=render_error,
         error_types=(RenderError,),

@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from art_mcp import keyfile
-from art_mcp.filmnegative import Estimate, SamplingUnsupported, estimate_for
 from art_mcp.frame import Rect
 from art_mcp.keyfile import KeyFile
 from art_mcp.marks import Mark, mark_file
@@ -117,34 +116,12 @@ def build_profile_view(
         raise error("unknown_key", str(e)) from e
 
 
-def estimate_film_negative(
-    adjustments: Adjustments | None,
-    profile: KeyFile,
-    get_frame_size: Callable[[], tuple[int, int] | None],
-    fetch_spots: Callable[[list[tuple[int, int]], int, str], SpotSamples],
-    unsupported_message: Callable[[Exception], str | None],
-) -> Estimate | None:
-    """Sample ART's Film Negative medians before an edit when needed."""
-
-    def fetch(spots: list[tuple[int, int]], size: int, space: str) -> SpotSamples:
-        try:
-            return fetch_spots(spots, size, space)
-        except Exception as e:
-            msg = unsupported_message(e)
-            if msg is not None:
-                raise SamplingUnsupported(msg) from e
-            raise
-
-    return estimate_for(adjustments, profile, get_frame_size, fetch)
-
-
 def apply_profile_edit(
     changes: WorkingChanges,
     adjustments: AdjustmentsArg,
     raw_edits: list[RawEdit] | None,
     *,
     get_frame_size: Callable[[], tuple[int, int] | None],
-    get_film_estimate: Callable[[Adjustments | None, KeyFile], Estimate | None],
     error: ErrorFactory,
     allow_unknown_frame: bool = False,
     full: bool = False,
@@ -169,7 +146,7 @@ def apply_profile_edit(
                 problem = crop_problem(changes.profile, parsed.crop, lambda: size)
                 if problem:
                     raise AdjustmentError("out_of_range", problem)
-        outcome = changes.edit(parsed, raw_list, get_film_estimate(parsed, changes.profile))
+        outcome = changes.edit(parsed, raw_list)
     except AdjustmentError as e:
         raise error(e.code, str(e)) from e
     except UnknownKey as e:
