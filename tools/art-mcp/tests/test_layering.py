@@ -1,7 +1,15 @@
 """layering.overlay: a partial profile laid over a complete one key by key, as
-the fork's KeyFilePartialProfile::applyTo does in the editor."""
+the fork's KeyFilePartialProfile::applyTo does in the editor; and the file
+references ART stores relative to a profile's own folder."""
 
-from art_mcp.layering import overlay
+import pytest
+from fake_backend import DEFAULT_PROFILE, FakeArtBackend
+from mcp.client.client import Client
+
+from art_mcp import keyfile
+from art_mcp.layering import overlay, resolve_beside_refs, resolve_layer_uris
+from art_mcp.preview import PreviewFolder
+from art_mcp.render.server import build_server
 
 BASE = {
     "Version": {"AppVersion": "1.26", "Version": "1047"},
@@ -144,3 +152,88 @@ def test_current_drc_layer_over_1045_base_canonicalizes_to_dynamic_range_compres
         "Amount": "60",
         "SaturationControl": "false",
     }
+
+
+# -- file://B/ references: files beside the profile ---------------------------
+
+BESIDE = {
+    "Color Management": {"InputProfile": "file://B/my%20rig.icc", "WorkingProfile": "Rec2020"},
+    "RAW": {"FlatFieldEnabled": "true", "FlatFieldFile": "file://B/flat.ARW", "DarkFrame": ""},
+    "ColorCorrection": {"LUTFilename_1": "file://B/look.clf"},
+    "LensProfile": {"LCPFile": "file://H/profiles/lens.lcp"},
+    "Film Simulation": {"ClutFilename": "file:///E:/luts/a.clf"},
+}
+
+
+def test_references_beside_the_profile_become_absolute_uris(tmp_path):
+    resolved = resolve_beside_refs(BESIDE, tmp_path)
+
+    assert resolved["Color Management"]["InputProfile"] == (tmp_path / "my rig.icc").resolve().as_uri()
+    assert resolved["Color Management"]["InputProfile"].startswith("file:///")
+    assert resolved["RAW"]["FlatFieldFile"] == (tmp_path / "flat.ARW").resolve().as_uri()
+    assert resolved["ColorCorrection"]["LUTFilename_1"] == (tmp_path / "look.clf").resolve().as_uri()
+    # home-relative, absolute and non-file values do not depend on the folder
+    assert resolved["LensProfile"] == BESIDE["LensProfile"]
+    assert resolved["Film Simulation"] == BESIDE["Film Simulation"]
+    assert resolved["Color Management"]["WorkingProfile"] == "Rec2020"
+    assert BESIDE["RAW"]["FlatFieldFile"] == "file://B/flat.ARW"
+
+
+def test_a_profile_without_such_references_is_returned_as_it_is(tmp_path):
+    plain = {"Color Management": {"InputProfile": "(camera)"}, "RAW": {"FlatFieldFile": "file://B/"}}
+
+    assert resolve_beside_refs(plain, tmp_path) is plain
+    assert resolve_layer_uris(BASE, tmp_path) is BASE
+
+
+@pytest.fixture
+def beside_setup(tmp_path):
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    image = photos / "FILM_1.ARW"
+    image.write_bytes(b"raw")
+    backend = FakeArtBackend()
+    config = tmp_path / "config"
+    config.mkdir()
+    return photos, image, backend, build_server(backend, config, PreviewFolder(tmp_path / "previews"))
+
+
+BESIDE_KEYS = "\n[Color Management]\nInputProfile=file://B/my%20rig.icc\n\n[RAW]\nFlatFieldFile=file://B/flat.ARW\n"
+
+
+@pytest.mark.anyio
+async def test_a_sidecars_input_profile_beside_the_image_survives_the_temporary_copy(beside_setup):
+    photos, image, backend, server = beside_setup
+    (photos / "FILM_1.ARW.arp").write_text(DEFAULT_PROFILE + BESIDE_KEYS, encoding="utf-8")
+
+    async with Client(server) as client:
+        opened = await client.call_tool("open_image", {"path": str(image)})
+        assert not opened.is_error, opened.content
+
+    # ART loads a copy in the preview folder: file://B/ would name a file there
+    applied = backend.applied[-1][1]
+    assert applied["Color Management"]["InputProfile"] == (photos / "my rig.icc").resolve().as_uri()
+    assert applied["RAW"]["FlatFieldFile"] == (photos / "flat.ARW").resolve().as_uri()
+
+
+@pytest.mark.anyio
+async def test_a_presets_input_profile_beside_the_preset_survives_too(beside_setup, tmp_path):
+    _photos, image, backend, server = beside_setup
+    rig = tmp_path / "rig"
+    rig.mkdir()
+    preset = rig / "rig.arp"
+    preset.write_text(BESIDE_KEYS.lstrip(), encoding="utf-8")
+
+    async with Client(server) as client:
+        opened = await client.call_tool("open_image", {"path": str(image)})
+        assert not opened.is_error, opened.content
+        applied = await client.call_tool("apply_preset", {"paths": [str(image)], "profile": str(preset)})
+        assert not applied.is_error, applied.content
+        excluding = await client.call_tool(
+            "apply_preset", {"paths": [str(image)], "profile": str(preset), "exclude": ["RAW"]}
+        )
+        assert not excluding.is_error, excluding.content
+
+    for _path, loaded in backend.applied[-2:]:
+        assert loaded["Color Management"]["InputProfile"] == (rig / "my rig.icc").resolve().as_uri()
+    assert keyfile.dumps(backend.applied[-1][1]).count("file://B/") == 0

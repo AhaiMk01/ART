@@ -7,7 +7,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from art_mcp import keyfile
-from art_mcp.printprojection import resolve_profile_stock_uris
+from art_mcp.layering import resolve_layer_uris
 from art_mcp.profile import UnknownKey, check_exclusions, drop_excluded
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.session import RenderSession
@@ -67,7 +67,7 @@ def without_excluded(session: RenderSession, preset: Path, exclude: list[str]) -
     the ``exclude`` entries left out (``save_partial_profile``'s: `Group` or
     `Group/Key`), and what each took out. The preset file is not touched."""
     try:
-        keys = resolve_profile_stock_uris(keyfile.loads(preset.read_text(encoding="utf-8")), preset.resolve().parent)
+        keys = resolve_layer_uris(keyfile.loads(preset.read_text(encoding="utf-8")), preset.resolve().parent)
     except ValueError as e:
         raise render_error("out_of_range", f"profile {preset} is not a processing profile (.arp): {e}") from e
     excluded = drop_excluded(keys, exclude)

@@ -19,10 +19,9 @@ from art_mcp.backend import ArtBackend, BackendError, BackendTimeout, BackendUns
 from art_mcp.concurrency import ImageLocks, image_key
 from art_mcp.frame import Rect
 from art_mcp.keyfile import KeyFile
-from art_mcp.layering import overlay
+from art_mcp.layering import overlay, resolve_layer_uris
 from art_mcp.preview import PreviewFolder
 from art_mcp.printprojection import GROUP as PRINT_PROJECTION_GROUP
-from art_mcp.printprojection import resolve_profile_stock_uris
 from art_mcp.profile import WorkingChanges, crop_problem, crop_rect, ppversion_of
 from art_mcp.render.errors import render_error
 from art_mcp.render.store import MemoryStore, ProfileStore, WorkingProfile
@@ -49,11 +48,11 @@ def frame_signature(profile: KeyFile) -> str:
 
 
 def read_preset(path: Path) -> KeyFile:
-    """The keys of the ``.arp`` at ``path`` (partial or complete), with any
-    relative ``[Print Projection] StockURI`` resolved against ``path``'s folder."""
+    """The keys of the ``.arp`` at ``path`` (partial or complete), with the
+    file references that depend on ``path``'s folder made absolute."""
     try:
         loaded = keyfile.loads(path.read_text(encoding="utf-8"))
-        return resolve_profile_stock_uris(loaded, path.resolve().parent)
+        return resolve_layer_uris(loaded, path.resolve().parent)
     except FileNotFoundError as e:
         raise render_error("not_found", f"profile {path} does not exist") from e
     except ValueError as e:
@@ -292,10 +291,11 @@ class RenderSession:
             elif origin == "sidecar" and sidecar_bytes is not None:
                 # Apply the exact bytes hashed above so a concurrent sidecar
                 # edit on disk cannot make the baseline and loaded profile disagree.
-                # Resolve relative [Print Projection] StockURI against the sidecar's
-                # original directory before copying into the temp previews folder.
+                # Resolve file references relative to the sidecar's own folder
+                # (a custom stock, an input ICC or flat-field beside the image)
+                # before copying into the temp previews folder.
                 parsed_sidecar = sidecar.parse(sidecar_bytes)
-                resolved_sidecar = resolve_profile_stock_uris(parsed_sidecar, sidecar_file.resolve().parent)
+                resolved_sidecar = resolve_layer_uris(parsed_sidecar, sidecar_file.resolve().parent)
                 pp_sidecar = resolved_sidecar.get(PRINT_PROJECTION_GROUP, {})
                 pp_enabled = pp_sidecar.get("Enabled") == "true"
                 if pp_enabled:

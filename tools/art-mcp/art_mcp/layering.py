@@ -9,12 +9,13 @@ which keeps every key the preset doesn't name. This is what the fork's
 ``KeyFilePartialProfile::applyTo`` does for the editor (procparams.cc).
 """
 
+import urllib.parse
 from pathlib import Path
 
 from art_mcp.colorcorrection import GROUP as COLOR_CORRECTION
 from art_mcp.filmnegative import GROUP as FILM_NEGATIVE
 from art_mcp.filmnegative import is_legacy_namicolor_method
-from art_mcp.keyfile import KeyFile
+from art_mcp.keyfile import KeyFile, escape, unescape
 from art_mcp.printprojection import GROUP as PRINT_PROJECTION
 from art_mcp.printprojection import is_view_compatible, resolve_profile_stock_uris
 
@@ -79,7 +80,40 @@ def overlay(base: KeyFile, *layers: KeyFile) -> KeyFile:
     return merged
 
 
+BESIDE_PROFILE = "file://B/"
+"""How ART stores a file that sits in the profile's own folder
+(``filenameToUri`` in procparams.cc): an input ICC, flat-field, dark frame,
+LCP, CLUT, LUT or external mask."""
+
+
+def resolve_beside_refs(profile: KeyFile, base_dir: Path) -> KeyFile:
+    """``profile`` with every ``file://B/<name>`` value replaced by the
+    ``file:///`` URI of ``base_dir/<name>``. ART resolves the short form
+    against the folder of the file it loads, so a profile handed to ART as a
+    copy elsewhere would name a file that isn't there, and ART then falls back
+    without an error (a missing input profile becomes the camera matrix). A
+    folder with no ``file:///`` form (a network share) is left as it is. Does
+    not mutate ``profile``."""
+    updated: KeyFile | None = None
+    for group, entries in profile.items():
+        for key, stored in entries.items():
+            value = unescape(stored)
+            if not value.startswith(BESIDE_PROFILE):
+                continue
+            name = urllib.parse.unquote(value[len(BESIDE_PROFILE) :]).lstrip("/\\")
+            if not name:
+                continue
+            uri = (base_dir / name).resolve().as_uri()
+            if not uri.startswith("file:///"):
+                continue
+            if updated is None:
+                updated = {g: dict(v) for g, v in profile.items()}
+            updated[group][key] = escape(uri)
+    return profile if updated is None else updated
+
+
 def resolve_layer_uris(profile: KeyFile, base_dir: Path) -> KeyFile:
-    """Resolve relative ``[Print Projection] StockURI`` references in ``profile``
-    against ``base_dir`` before overlaying into a temporary profile."""
-    return resolve_profile_stock_uris(profile, base_dir)
+    """``profile``, read from a file in ``base_dir``, with the file references
+    that depend on that folder made absolute: do this before ART loads it from
+    a temporary copy. Returns ``profile`` itself when nothing changes."""
+    return resolve_beside_refs(resolve_profile_stock_uris(profile, base_dir), base_dir)
