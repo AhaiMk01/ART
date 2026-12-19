@@ -3,6 +3,8 @@ ART_MCP_TEST_RAW names a raw file (copied to a temp folder, never touched)."""
 
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -50,6 +52,36 @@ async def test_real_raw_opens_and_previews_at_1024(tmp_path):
         with Image.open(preview.structured_content["path"]) as jpeg:
             assert jpeg.format == "JPEG"
             assert max(jpeg.size) == 1024
+
+
+def test_two_frames_sharing_a_flat_field_open_side_by_side(tmp_path):
+    """ART loads a flat-field once and shares it. Two pipelines that asked for
+    it at the same moment ended the process: the second one read it before its
+    pixels were there. art-axi opens several images on two engines at once."""
+    config = artdir.user_config_dir(os.environ)
+    flat = tmp_path / ("flat" + Path(RAW).suffix)
+    shutil.copyfile(RAW, flat)
+    frames = [tmp_path / (name + Path(RAW).suffix) for name in ("a", "b")]
+    for frame in frames:
+        shutil.copyfile(RAW, frame)
+        artdir.sidecar_path(frame, config).write_text(
+            f"[RAW]\nFlatFieldEnabled=true\nFlatFieldAutoSelect=false\nFlatFieldFile={flat.as_uri()}\n"
+        )
+
+    for attempt in range(3):
+        home = tmp_path / f"home{attempt}"
+        result = subprocess.run(
+            [sys.executable, "-m", "art_mcp.axi.main", "open", *map(str, frames)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=Path(__file__).parents[1],
+            env={**os.environ, "ART_AXI_HOME": str(home)},
+            check=False,
+        )
+
+        assert result.returncode == 0, result
+        assert "opened: 2 of 2" in result.stdout
 
 
 def mean_brightness(path):

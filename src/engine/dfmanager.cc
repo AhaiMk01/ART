@@ -530,6 +530,7 @@ RawImage *DFManager::searchDarkFrame(const std::string &mak,
                                      const std::string &mod, int iso,
                                      double shut, time_t t)
 {
+    art::utils::MyMutex::MyLock lock(mutex_);
     DFInfo *df = find(((Glib::ustring)mak).uppercase(),
                       ((Glib::ustring)mod).uppercase(), iso, shut, t);
 
@@ -542,6 +543,7 @@ RawImage *DFManager::searchDarkFrame(const std::string &mak,
 
 RawImage *DFManager::searchDarkFrame(const Glib::ustring filename)
 {
+    art::utils::MyMutex::MyLock lock(mutex_);
     for (dfList_t::iterator iter = dfList.begin(); iter != dfList.end();
          ++iter) {
         if (iter->second.pathname.compare(filename) == 0) {
@@ -559,6 +561,7 @@ RawImage *DFManager::searchDarkFrame(const Glib::ustring filename)
 }
 std::vector<badPix> *DFManager::getHotPixels(const Glib::ustring filename)
 {
+    art::utils::MyMutex::MyLock lock(mutex_);
     for (dfList_t::iterator iter = dfList.begin(); iter != dfList.end();
          ++iter) {
         if (iter->second.pathname.compare(filename) == 0) {
@@ -572,6 +575,7 @@ std::vector<badPix> *DFManager::getHotPixels(const std::string &mak,
                                              const std::string &mod, int iso,
                                              double shut, time_t t)
 {
+    art::utils::MyMutex::MyLock lock(mutex_);
     DFInfo *df = find(((Glib::ustring)mak).uppercase(),
                       ((Glib::ustring)mod).uppercase(), iso, shut, t);
 
