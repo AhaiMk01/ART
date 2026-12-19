@@ -25,6 +25,7 @@ from art_mcp.sampling import (
     check_spots,
     check_stage_stats,
     check_stats_call,
+    parse_stage_stats_reply,
     stats_detail,
 )
 
@@ -213,6 +214,7 @@ def render_stage_stats(
 ) -> StageStats:
     """One image's statistics of a film pipeline stage (ServerCore ``stage-stats``;
     the request is already checked)."""
+    session.require_stage_stats_stage(stage)
     count = DEFAULT_STAGE_BINS if bins is None else bins
     box = None if region is None else (region.x, region.y, min(region.x + region.w, 1.0), min(region.y + region.h, 1.0))
     args = ["--stage", stage, "--bins", str(count), "--maxsize", str(max_size)]
@@ -227,10 +229,9 @@ def render_stage_stats(
                 if e.code == "unsupported":
                     raise render_error("unsupported", UNSUPPORTED_STAGE) from e
                 raise
+    if not isinstance(reply, dict):
+        raise render_error("render_failed", f"malformed stage-stats reply: {reply!r:.300}")
     try:
-        result = StageStats.model_validate({"bins": count, **reply})
+        return parse_stage_stats_reply(reply, stage, count)
     except (ValueError, TypeError, ValidationError) as e:
         raise render_error("render_failed", f"malformed stage-stats reply: {e}") from e
-    if result.stage != stage or len(result.channels) != 3 or len(result.range) != 2:
-        raise render_error("render_failed", f"unexpected stage-stats content: {reply!r}")
-    return result

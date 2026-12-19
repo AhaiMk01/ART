@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from art_mcp import artdir, keyfile, sidecar
 from art_mcp.concurrency import image_key
+from art_mcp.printprojection import rebase_profile_stock_uris
 from art_mcp.profile import UnknownKey, WorkingChanges, check_exclusions, drop_excluded, partial_vs_default
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.session import RenderSession
@@ -176,10 +177,10 @@ def commit_save(
             # renders include what the user changed there.
             profile = sidecar.merge(profile, merged)
             how = "merged"
-            text = keyfile.dumps(merged)
+            text = keyfile.dumps(rebase_profile_stock_uris(merged, target.parent))
         else:
             how = "overwritten" if plan.changed_on_disk else "written"
-            text = keyfile.dumps(profile)
+            text = keyfile.dumps(rebase_profile_stock_uris(profile, target.parent))
         data = text.encode("utf-8")
         sidecar.write_with_backup(target, text)
         wp.changes = WorkingChanges(profile)
@@ -237,7 +238,7 @@ def save_partial_profile(
         drop_excluded(partial, exclude)
         written = bool(partial)
         if written:
-            sidecar.write_atomic(target, keyfile.dumps(partial))
+            sidecar.write_atomic(target, keyfile.dumps(rebase_profile_stock_uris(partial, target.parent)))
         counts = {group: len(entries) for group, entries in partial.items()}
         keys: dict[str, int] | list[str] = sidecar.changed_keys({}, partial) if verbose else counts
         return PartialProfileResult(

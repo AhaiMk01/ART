@@ -26,6 +26,7 @@ from art_mcp.render import (
     metadata_tools,
     preset_tools,
     preview_tools,
+    print_stock_tools,
     profile_tools,
     sampling_tools,
     save_tools,
@@ -69,7 +70,7 @@ def build_server(
     )
     for feature in (
         profile_tools, preset_tools, preview_tools, export_tools, save_tools, metadata_tools, sampling_tools,
-        sheet_tools,
+        sheet_tools, print_stock_tools,
     ):
         feature.register(server, session)
     calllog.install(server)

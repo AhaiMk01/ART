@@ -3,8 +3,8 @@
 Groups covered: `[White Balance]`, `[Film Negative]`, `[Color Management]`,
 `[Dehaze]`, `[DynamicRangeCompression]`, `[Channel Mixer]`, `[Exposure]`,
 `[HSL Equalizer]`, `[ToneEqualizer]`, `[Grain]`, `[LogEncoding]`,
-`[Saturation]`, `[Film Simulation]`, `[ToneCurve]`, `[RGB Curves]`,
-`[Luminance Curve]`, `[SoftLight]`, `[Black & White]`.
+`[Saturation]`, `[Film Simulation]`, `[ToneCurve]`, `[Print Projection]`,
+`[RGB Curves]`, `[Luminance Curve]`, `[SoftLight]`, `[Black & White]`.
 
 General rules for every group below:
 * Syntax is GLib keyfile: `Key=value`, booleans are `true`/`false`, the decimal
@@ -94,6 +94,8 @@ Dynamic Range Compression, Channel Mixer, Exposure compensation/black, HSL
 Equalizer, Tone Equalizer, (sharpening, colour correction, smoothing, gradients,
 texture boost), Grain, Log Encoding, Saturation/Vibrance, DCP look (if "later"),
 Film Simulation (before the tone curve unless `AfterToneCurve=true`), Tone Curve,
+Print Projection (when enabled, suppresses Log Encoding, Film Simulation in both
+slots, and Tone Curve / Histogram Matching so only one DRT runs),
 RGB Curves, Luminance (L\*a\*b\*) Curve, Soft Light, local contrast, Black &
 White, then output profile conversion. So Black & White comes after almost
 everything and desaturates whatever colour work was done before it, and
@@ -688,6 +690,63 @@ Curve=4;0;0;0.25;0.2;0.75;0.8;1;1;
 ```
 **Suggested starting values:** Contrast +10 subtle, +25 moderate, +50 strong;
 S curve handle offset 0.03, 0.06, 0.1 from the diagonal.
+
+---
+
+## Print Projection  —  `[Print Projection]`
+**What it does:** Optional Stage 3 display rendering transform (DRT) that maps
+edited, positive, linear working-space RGB into media-relative display-linear RGB
+using either a versioned spectral print film / RA-4 paper stock model, a neutral
+open-domain AgX transform (`agx_neutral_v1`), or a validated custom
+`art.print-stock` v1 JSON profile. Output ICC conversion, soft proofing, and
+destination gamut compression remain downstream.
+**Typical requests:** "Kodak 2383 print film look", "RA-4 Endura / Fuji Crystal
+Archive paper print", "neutral open-domain AgX tone mapping without hue shifts",
+"printer lights / preflash / viewing flare trim".
+**Keys:**
+| Key | Type | Default | Range / allowed values | Effect |
+|---|---|---|---|---|
+| `Version` | int | `1` | `1` | Schema version of the `[Print Projection]` block. |
+| `Enabled` | bool | `false` | `true`/`false` | Turns Print Projection on. When `true`, ART bypasses `[ToneCurve]` (including `HistogramMatching`), `[LogEncoding]` (including auto-log), and `[Film Simulation]` (both slots) without mutating their saved settings. |
+| `Target` | string | `agx_neutral_v1` | `agx_neutral_v1`, `kodak_2383_v1`, `kodak_2393_v1`, `kodak_endura_premier_v1`, `fuji_crystal_archive_typeii_v1`, `custom` | Built-in derived spectral print stock approximation, neutral AgX DRT, or `custom` JSON stock. Use `art_list_print_stocks` to inspect all 5 built-in targets (including `allowed_views`, `approximation`, availability, and digests). |
+| `StockURI` | string | empty | file path or `file:` URI | Custom `art.print-stock` v1 JSON location (required when `Enabled=true` and `Target=custom`; preserved dormant when disabled; relative `file://B/...` references resolve against the `.arp` directory). |
+| `StockSHA256` | string | empty | 64 lowercase hex chars | Exact SHA-256 of the custom stock JSON bytes (required when `Enabled=true` and `Target=custom`; obtain via `art_validate_print_stock` inside an authorized local root). |
+| `View` | string | `stock` | `stock`, `xenon`, `d50`, `d65`, `embedded`, `fixed` | Viewing illuminant (`stock` = profile default; `agx_neutral_v1` allows `stock`/`fixed`; film stocks `kodak_2383_v1`/`kodak_2393_v1` allow `stock`/`xenon` ONLY; paper stocks `kodak_endura_premier_v1`/`fuji_crystal_archive_typeii_v1` allow `stock`/`d50`/`d65`; `embedded`/`fixed` are also available for custom stocks declaring them). |
+| `PrintExposureEV` | double (stops) | `0` | `-8..8` | Print exposure offset (**positive darkens** the positive, opposite to scene `[Exposure] Compensation`). Ignored by `agx_neutral_v1`. |
+| `LightsRGB` | 3 doubles `R;G;B;` | `0;0;0;` | `-100..100` each (printer points) | Printer light trims (0.025 log10 exposure per point; `+12.04` common points ≈ `+1` print EV; increasing red adds cyan dye). Ignored by `agx_neutral_v1`. |
+| `Preflash` | double | `0` | `0..1` | Additive preflash fraction relative to untrimmed gray exposure; softens highlight toe. Ignored by `agx_neutral_v1`. |
+| `PrintGamma` | double | `1` | `0.25..4.0` | Synthetic scene contrast multiplier around 18% middle gray. Ignored by `agx_neutral_v1`. |
+| `ViewingFlare` | double | `0` | `0..0.2` | Neutral veiling flare fraction lifting viewed blacks (`(U + v*P)/(1 + v)`). Ignored by `agx_neutral_v1`. |
+**Interactions & pitfalls:**
+* **Single-DRT precedence:** when `Enabled=true`, competing Stage 3 DRTs
+  (`[ToneCurve]` including `HistogramMatching`, `[LogEncoding]` including `Auto`,
+  and `[Film Simulation]`) are suppressed automatically; disabling
+  `[Print Projection]` restores them verbatim.
+* **Inspection stages:** use `art_stage_stats` with `stage="projection_input"`
+  (`scene_edited`) and `stage="projected"` (`display_linear`) to inspect values
+  entering and leaving Print Projection, including regional `pixel_count`, hit
+  counts, fractions, wire `bins`, and resolved `actual_view`/`effective_drt`/
+  `stock_sha256`/`standards_sha256`.
+* **Scene-linear export & metadata:** use `art_export` with
+  `render_intent="scene_linear"`, `format="tif"` (`bits` defaults to `32`), and
+  `[Color Management] OutputProfile=(none)` to export unbounded signed converted
+  linear RGB bypassing Print Projection. Both `display` and `scene_linear`
+  exports report rich metadata (`render_intent`, `effective_drt`, `actual_view`,
+  `stock_sha256`, `standards_sha256`, `output_profile`, `gamut_compressed`,
+  `suppressed_tools`).
+**Example:**
+```ini
+[Print Projection]
+Version=1
+Enabled=true
+Target=kodak_2383_v1
+View=stock
+PrintExposureEV=0
+LightsRGB=0;0;0;
+Preflash=0
+PrintGamma=1
+ViewingFlare=0
+```
 
 ---
 

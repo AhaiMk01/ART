@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Annotated, Any, Protocol
 
 from mcp.types import CallToolResult, ImageContent, TextContent
-from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, ValidationError, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, ValidationError, model_serializer
 
 from art_mcp.frame import Rect, region_rect
 
@@ -23,10 +23,19 @@ SPACES = ("working", "input")
 STAGES = ("source", "converted")
 """Where in the film pipeline a spot is read: `source` (pre-inversion, in `space`), `converted` (linear
 working-space RGB right after film + colour conversion)."""
-STAGE_UNITS = {"source": "linear_65535", "converted": "linear_65535"}
-STATS_STAGES = ("display", "converted")
+STAGE_UNITS = {
+    "source": "linear_65535",
+    "converted": "linear_65535",
+    "projection_input": "linear_65535",
+    "projected": "linear_65535",
+}
+STATS_STAGES = ("display", "converted", "projection_input", "projected")
 STAGE_BINS = (2, 1024)
-STAGE_RANGES = {"converted": (-6553.5, 131070.0)}
+STAGE_RANGES = {
+    "converted": (-6553.5, 131070.0),
+    "projection_input": (-6553.5, 131070.0),
+    "projected": (-6553.5, 131070.0),
+}
 STAGESTATS_PREFIX = "ART-STAGESTATS "
 Stage = str
 StatsStage = str
@@ -39,7 +48,10 @@ DEFAULT_SIZE = 32
 SPOTS_PREFIX = "ART-SPOTS "
 
 UNSUPPORTED_SPOTS = "needs an ART build with spot sampling (the fork); point --art-dir/ART_DIR at it"
-UNSUPPORTED_STAGE = "needs an ART build with staged sampling (stage converted); point --art-dir/ART_DIR at it"
+UNSUPPORTED_STAGE = (
+    "needs an ART build with staged sampling (stage converted/projection_input/projected); "
+    "point --art-dir/ART_DIR at it"
+)
 
 SKILLS_POINTER = "Step-by-step workflows (film negatives, faded slides): see the skills in tools/art-mcp/skills."
 
@@ -313,18 +325,24 @@ small one has few pixels (at least 16 are needed, else out_of_range): raise
     + SKILLS_POINTER
 )
 
-STAGE_STATS_DOC = """ `stage`: "display" (default) is all of the above. "converted" (Render only)
-measures the film pipeline's own float data instead, not the 8-bit display: per channel
-r, g, b `min`/`max`/`mean`/`p01`/`p50`/`p99`, `below`/`above`/`nonfinite` counts,
-`negative_frac`/`above_one_frac`/`floor_hit_frac`, frame-level `any_above_one_frac`/
-`all_above_one_frac`/`pre_tone_any_above_one_frac`/`pre_tone_all_above_one_frac`, and a
-`bins`-bin (2 to 1024, default 256) histogram over the fixed `range`: converted =
-linear working-space RGB after film + colour conversion, [-6553.5, 131070] on the
-0..65535 scale. `max_size` (0 = full size) box-downscales the cropped frame in linear
-light; `region` is a fraction
-of the cropped frame; `detail`, `lum_min` and `lum_max` are display only.
-`histogram_image` draws R/G/B over the range;
-`histogram` returns the counts."""
+STAGE_STATS_DOC = """ `stage`: "display" (default) is all of the above. Pipeline stages
+("converted", "projection_input", "projected"; Render only) measure linear working-space
+float data over [-6553.5, 131070] on the 0..65535 scale: per channel r, g, b
+`min`/`max`/`mean`/`p01`/`p50`/`p99`, `negative_frac`/`above_one_frac`,
+underflow/overflow (`below`/`above` for `converted`, `underflow_count`/`overflow_count`
+for `projection_input`/`projected`), `nonfinite`, frame-level `any_above_one_frac`/
+`all_above_one_frac`, and a `bins`-bin (2 to 1024, default 256) histogram. `converted`
+adds `floor_hit_frac` and `pre_tone_*`; `projection_input` (`scene_edited`) and
+`projected` (`display_linear`, requiring Print Projection enabled) add `domain`,
+`working_profile`, `region`, `sampled`, and regional `projection_metrics` (`pixel_count`,
+raw hit counts `negative_virtual_count`/`hd_low_hits`/`hd_high_hits`/`agx_low_rail_hits`/
+`agx_high_rail_hits`, fractions, and resolved `actual_view`/`effective_drt`/`stock_sha256`/
+`standards_sha256`). `max_size` (0 = full size) box-downscales in linear light; `region`
+is a fraction of the cropped frame; `detail`, `lum_min` and `lum_max` are display only.
+`histogram_image` draws R/G/B over the range; `histogram` returns the raw bin counts
+(pipeline stages report counts under channel `hist`, with `histogram` accepted as a
+backward-compatible alias; display mode reports 256 counts under `histogram` and
+normalized fractions under `bins`)."""
 
 PERCENTILES = ("0.1", "1", "5", "50", "95", "99", "99.9")
 COMPACT_PERCENTILES = ("0.1", "50", "99.9")
@@ -489,6 +507,8 @@ class ImageStats(OmitNone):
 
 
 class StageChannel(OmitNone):
+    model_config = ConfigDict(extra="allow")
+
     min: float
     max: float
     mean: float
@@ -496,10 +516,13 @@ class StageChannel(OmitNone):
     p50: float
     p99: float
     """Exact percentiles over every finite value (out-of-range included), not the bins."""
-    below: int | float
-    above: int | float
-    """Pixels under `range`[0] / over `range`[1] (they are in min/max/mean, not in `hist`)."""
-    nonfinite: int | float
+    below: int | float | None = None
+    above: int | float | None = None
+    """Pixels under `range`[0] / over `range`[1] (`converted` stage)."""
+    underflow_count: int | float | None = None
+    overflow_count: int | float | None = None
+    """Pixels under `range`[0] / over `range`[1] (`projection_input` / `projected` stages)."""
+    nonfinite: int | float = 0
     """NaN / infinite pixels, left out of everything else."""
     negative_frac: float | None = None
     """Fraction of finite pixels below 0."""
@@ -508,27 +531,37 @@ class StageChannel(OmitNone):
     floor_hit_frac: float | None = None
     """Fraction of pixels that hit the pre-log transmission floor."""
     hist: list[int | float] | None = None
-    """`bins` counts across `range`; only when asked."""
+    """Wire raw bin counts across `range` (`bins` entries); returned only when `histogram=true`."""
+    histogram: list[int | float] | None = None
+    """Backward-compatible alias for `hist` when emitted by older or adapted backends."""
 
 
 class StageStats(OmitNone):
-    """A film pipeline stage's per-channel statistics (`stage` converted)."""
+    """A pipeline stage's per-channel statistics (`converted`, `projection_input`, `projected`)."""
+
+    model_config = ConfigDict(extra="allow")
 
     stage: str
     unit: str
     """`linear_65535`."""
+    domain: str | None = None
+    """`scene_edited` (`projection_input`) or `display_linear` (`projected`)."""
+    working_profile: str | None = None
     width: int
     height: int
     """The measured image after the linear box downscale (and the region, if any)."""
     source_width: int
     source_height: int
     """The cropped frame before downscaling."""
+    region: list[float] | dict[str, Any] | None = None
+    sampled: bool | None = None
     film: str | None = None
     """"disabled" when Film Negative is off: the stage is then the plain image."""
     w: float | None = None
     range: list[float]
     """[lo, hi] the histogram spans (fixed per stage)."""
     bins: int | None = None
+    """Histogram bin count reported by the wire reply (never duplicated inconsistently)."""
     any_above_one_frac: float | None = None
     """Fraction of pixels where any RGB channel exceeds 1.0 (65535)."""
     all_above_one_frac: float | None = None
@@ -537,6 +570,10 @@ class StageStats(OmitNone):
     """Fraction of pixels where any channel exceeds 1.0 after active Exposure compensation."""
     pre_tone_all_above_one_frac: float | None = None
     """Fraction of pixels where all channels exceed 1.0 after active Exposure compensation."""
+    projection_metrics: dict[str, Any] | None = None
+    """Regional pre-subsampling projection diagnostics (`pixel_count`, raw hit counts,
+    fractions, and resolved `actual_view`/`effective_drt`/`stock_sha256`/`standards_sha256`)."""
+    warnings: list[str] | None = None
     channels: list[StageChannel]
     """r, g, b."""
 
@@ -564,7 +601,7 @@ class ImageStatsResult(OmitNone):
     # ``ImageStats`` or ``StatsBatch``, and this one lets the schema allow both.
     width: int | None = None
     height: int | None = None
-    region: PixelRegion | None = None
+    region: Any = None  # PixelRegion for display, [x0, y0, x1, y1] for projection stages
     r: ChannelStats | None = None
     g: ChannelStats | None = None
     b: ChannelStats | None = None
@@ -614,6 +651,7 @@ def stats_result(
                     value[channel].pop("histogram", None)
             for channel in value.get("channels", []):
                 channel.pop("hist", None)
+                channel.pop("histogram", None)
     return CallToolResult(
         content=[TextContent(text=json.dumps(data, separators=(",", ":"))), *images],
         structured_content=data,
@@ -678,7 +716,7 @@ def _stage_histogram_image(stats: StageStats, label: str) -> ImageContent:
     """Overlaid R, G, B histograms of a pipeline stage over its `range`."""
     from PIL import Image, ImageDraw, ImageFont
 
-    counts = [channel.hist for channel in stats.channels]
+    counts = [channel.hist if channel.hist is not None else channel.histogram for channel in stats.channels]
     assert all(values for values in counts)
     lo, hi = stats.range
     peak = max(max(values) / max(sum(values), 1) * 100 for values in counts if values) or 1.0
@@ -733,6 +771,21 @@ def _stage_histogram_image(stats: StageStats, label: str) -> ImageContent:
     return ImageContent(data=base64.b64encode(output.getvalue()).decode("ascii"), mime_type="image/png")
 
 
+def parse_stage_stats_reply(data: dict[str, Any], stage: str, fallback_bins: int) -> StageStats:
+    """Validate a ``stage-stats`` wire payload, preserving wire ``bins`` when
+    present and only deriving a fallback bin count when absent."""
+    payload = dict(data)
+    if "bins" not in payload:
+        channels = payload.get("channels")
+        first = channels[0] if isinstance(channels, list) and channels and isinstance(channels[0], dict) else None
+        raw_hist = (first.get("hist") if first and "hist" in first else first.get("histogram")) if first else None
+        payload["bins"] = len(raw_hist) if isinstance(raw_hist, list) else fallback_bins
+    result = StageStats.model_validate(payload)
+    if result.stage != stage or len(result.channels) != 3 or len(result.range) != 2:
+        raise ValueError(f"unexpected stage-stats content: {data!r:.200}")
+    return result
+
+
 def parse_stage_stats_output(text: str, stage: str, bins: int) -> StageStats | None:
     """The result from art-cli's ``ART-STAGESTATS`` line: None when it has none
     (a build without ``-X``); ValueError when it is malformed or another stage."""
@@ -740,7 +793,21 @@ def parse_stage_stats_output(text: str, stage: str, bins: int) -> StageStats | N
         if line.startswith(STAGESTATS_PREFIX):
             try:
                 data = json.loads(line[len(STAGESTATS_PREFIX) :])
-                result = StageStats.model_validate({"bins": bins, **data})
+                if not isinstance(data, dict):
+                    raise ValueError("not an object")
+                payload = dict(data)
+                if "bins" not in payload:
+                    channels = payload.get("channels")
+                    first = (
+                        channels[0]
+                        if isinstance(channels, list) and channels and isinstance(channels[0], dict)
+                        else None
+                    )
+                    raw_hist = (
+                        (first.get("hist") if first and "hist" in first else first.get("histogram")) if first else None
+                    )
+                    payload["bins"] = len(raw_hist) if isinstance(raw_hist, list) else bins
+                result = StageStats.model_validate(payload)
             except (ValueError, TypeError, ValidationError) as e:
                 raise ValueError(f"malformed {STAGESTATS_PREFIX.strip()} line: {line[:200]!r}") from e
             if result.stage != stage or len(result.channels) != 3 or len(result.range) != 2:

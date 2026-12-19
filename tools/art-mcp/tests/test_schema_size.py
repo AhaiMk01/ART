@@ -31,11 +31,14 @@ TOTAL_CEILING = 25_000
 schema; the typed film_negative fields were trimmed to fit again). Raise it
 deliberately for an option worth its characters; the bound is there to stop
 silent growth."""
-OUTPUT_CEILING = 20_500
+OUTPUT_CEILING = 22_600
 """All of the Render server's output schemas together: a client loads these as
 often as the input schemas (about 19,600, from 25,100; raised to 20,500 for the
-`warnings` of exports and batch previews, which pass on art-cli's warnings,
-~20,150)."""
+`warnings` of exports and batch previews, to 21,600 for the initial Print
+Projection export audit fields, and to 22,600 for the Round 2 honest audit
+fields (`requested_drt`, `model_type`, `quality`, `working_profile`,
+`gamut_compressor_active`, `gamut_affected_frac`, `gamut_path`) on ExportResult
+and BatchItemResult, ~22,354)."""
 
 
 @pytest.fixture

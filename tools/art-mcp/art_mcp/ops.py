@@ -8,7 +8,7 @@ mark overlays, and metadata inspection stay decoupled from transport adapters.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,7 @@ from art_mcp.profile import (
     EditResult,
     ProfileView,
     UnknownKey,
+    UnsupportedTool,
     WorkingChanges,
     check_groups,
     crop_problem,
@@ -151,10 +152,135 @@ def apply_profile_edit(
         raise error(e.code, str(e)) from e
     except UnknownKey as e:
         raise error("unknown_key", str(e)) from e
+    except UnsupportedTool as e:
+        raise error("unsupported", str(e)) from e
     except EditConflict as e:
         raise error("conflict", str(e)) from e
-    warnings += edit_warnings(parsed, changes.profile) + outcome.warnings
+    warnings += edit_warnings(parsed, changes.profile, raw_list) + outcome.warnings
     return parsed, edit_result(outcome, changes.profile, parsed, raw_list, warnings, full=full)
+
+
+# -- Print Projection capability negotiation & verification -----------------
+
+
+def _has_print_projection_protocol(version_info: Any) -> bool:
+    if not isinstance(version_info, dict):
+        return False
+    proto = version_info.get("print_projection_protocol")
+    return isinstance(proto, int) and not isinstance(proto, bool) and proto >= 1
+
+
+def require_print_projection_support(
+    version_info: Any,
+    error: ErrorFactory,
+    *,
+    target: str | None = None,
+) -> None:
+    """Fail with ``unsupported`` when ``get-version`` does not advertise
+    ``print_projection_protocol >= 1`` (or lacks ``target``)."""
+    if not _has_print_projection_protocol(version_info):
+        raise error(
+            "unsupported",
+            "ART backend does not advertise Print Projection support "
+            "(get-version missing print_projection_protocol >= 1)",
+        )
+    if target is not None:
+        targets = version_info.get("print_projection_targets")
+        if isinstance(targets, list) and target not in targets:
+            raise error(
+                "unsupported",
+                f"ART backend does not advertise Print Projection target {target!r} "
+                f"(supported: {', '.join(str(t) for t in targets)})",
+            )
+
+
+def require_export_intent_support(version_info: Any, intent: str, error: ErrorFactory) -> None:
+    """Fail with ``unsupported`` when a non-display ``render_intent`` is requested
+    from a backend that does not advertise it in ``get-version``."""
+    if intent == "display":
+        return
+    if not _has_print_projection_protocol(version_info):
+        raise error(
+            "unsupported",
+            f"ART backend does not advertise export intent {intent!r} "
+            "(get-version missing print_projection_protocol >= 1)",
+        )
+    intents = version_info.get("export_intents")
+    if not isinstance(intents, list) or intent not in intents:
+        raise error(
+            "unsupported",
+            f"ART backend does not advertise export intent {intent!r} in get-version export_intents",
+        )
+
+
+def require_stage_stats_support(version_info: Any, stage: str, error: ErrorFactory) -> None:
+    """Fail with ``unsupported`` when a Print Projection ``stage-stats`` stage
+    is requested from a backend that does not advertise it in ``get-version``."""
+    if stage in ("display", "converted"):
+        return
+    if not _has_print_projection_protocol(version_info):
+        raise error(
+            "unsupported",
+            f"ART backend does not advertise stage-stats stage {stage!r} "
+            "(get-version missing print_projection_protocol >= 1)",
+        )
+    stages = version_info.get("stage_stats_stages")
+    if not isinstance(stages, list) or stage not in stages:
+        raise error(
+            "unsupported",
+            f"ART backend does not advertise stage-stats stage {stage!r} in get-version stage_stats_stages",
+        )
+
+
+def verify_print_projection_retained(
+    applied: KeyFile,
+    error: ErrorFactory,
+    *,
+    requested: Mapping[str, str] | None = None,
+    target: str | None = None,
+    stock_sha256: str | None = None,
+    view: str | None = None,
+) -> None:
+    """Verify the backend retained ``[Print Projection]/Enabled=true`` and the
+    requested ``Target``, custom ``StockSHA256``, and non-default ``View`` after
+    ``apply`` so an older or stub backend cannot return a silent legacy render."""
+    applied_pp = applied.get("Print Projection", {})
+    if applied_pp.get("Enabled") != "true":
+        raise error(
+            "unsupported",
+            "ART backend silently discarded [Print Projection]/Enabled=true on apply; "
+            "refusing silent legacy render",
+        )
+    req_target = target if target is not None else (requested.get("Target") if requested else None)
+    if req_target:
+        got_target = applied_pp.get("Target")
+        if got_target != req_target:
+            raise error(
+                "unsupported",
+                f"ART backend did not retain [Print Projection]/Target={req_target!r} on apply "
+                f"(got {got_target!r}); refusing silent legacy render",
+            )
+    effective_target = req_target or applied_pp.get("Target")
+    req_sha = stock_sha256
+    if req_sha is None and requested and "StockSHA256" in requested:
+        req_sha = keyfile.unescape(requested["StockSHA256"])
+    if effective_target == "custom" and req_sha:
+        got_sha = keyfile.unescape(applied_pp.get("StockSHA256", ""))
+        if got_sha != req_sha:
+            raise error(
+                "unsupported",
+                f"ART backend did not retain [Print Projection]/StockSHA256={req_sha!r} on apply "
+                f"(got {got_sha!r}); refusing silent legacy render",
+            )
+    req_view = view if view is not None else (requested.get("View") if requested else None)
+    if req_view and req_view != "stock":
+        got_view = applied_pp.get("View")
+        if got_view != req_view:
+            raise error(
+                "unsupported",
+                f"ART backend did not retain [Print Projection]/View={req_view!r} on apply "
+                f"(got {got_view!r}); refusing silent legacy render",
+            )
 
 
 # -- Spot sampling ----------------------------------------------------------

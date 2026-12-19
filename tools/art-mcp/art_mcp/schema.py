@@ -536,6 +536,39 @@ class FilmNegative(CompactModel):
         return self
 
 
+PrintProjectionTarget = Literal[
+    "agx_neutral_v1",
+    "kodak_2383_v1",
+    "kodak_2393_v1",
+    "kodak_endura_premier_v1",
+    "fuji_crystal_archive_typeii_v1",
+    "custom",
+]
+
+PrintProjectionView = Literal["stock", "xenon", "d50", "d65", "embedded", "fixed"]
+
+
+class PrintProjection(CompactModel):
+    """Stage 3 print film/paper projection or neutral AgX DRT; suppresses ToneCurve,
+    Log Tone Mapping and Film Simulation while enabled."""
+
+    enabled: bool | None = F("Enabled", "Turn the tool on or off", default=False)
+    version: int | None = F("Version", "Schema version", ge=1, le=1, default=1)
+    target: PrintProjectionTarget | None = F("Target", "Print stock or neutral AgX", default="agx_neutral_v1")
+    stock_uri: str | None = F("StockURI", "Custom stock file URI", default="")
+    stock_sha256: str | None = F("StockSHA256", "Custom stock lowercase SHA-256", default="")
+    view: PrintProjectionView | None = F("View", "Viewing illuminant", default="stock")
+    print_exposure_ev: float | None = F(
+        "PrintExposureEV", "Print exposure (+ darkens)", ge=-8.0, le=8.0, unit="EV", default=0.0
+    )
+    lights_rgb: list[Annotated[float, Field(ge=-100.0, le=100.0)]] | None = rgb_field(
+        "LightsRGB", "Printer lights RGB (points)", default=[0.0, 0.0, 0.0], allow_negative=True
+    )
+    preflash: float | None = F("Preflash", "Additive preflash fraction", ge=0.0, le=1.0, default=0.0)
+    print_gamma: float | None = F("PrintGamma", "Scene contrast around gray", ge=0.25, le=4.0, default=1.0)
+    viewing_flare: float | None = F("ViewingFlare", "Veiling flare fraction", ge=0.0, le=0.2, default=0.0)
+
+
 class Adjustments(CompactModel):
     """Typed changes to curated tools. Set only what should change."""
 
@@ -551,6 +584,7 @@ class Adjustments(CompactModel):
     tone_curve: ToneCurve | None = None
     color_correction: ColorCorrection | None = None
     film_negative: FilmNegative | None = None
+    print_projection: PrintProjection | None = None
 
 
 TOOLS: dict[str, tuple[str, type[BaseModel]]] = {
@@ -566,6 +600,7 @@ TOOLS: dict[str, tuple[str, type[BaseModel]]] = {
     "tone_curve": ("ToneCurve", ToneCurve),
     "color_correction": ("ColorCorrection", ColorCorrection),
     "film_negative": ("Film Negative", FilmNegative),
+    "print_projection": ("Print Projection", PrintProjection),
 }
 """Tool name -> ([Group] in the .arp, its model)."""
 

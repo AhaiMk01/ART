@@ -40,6 +40,14 @@ from art_mcp.filmnegative import (
     read_triple_field,
 )
 from art_mcp.keyfile import KeyFile, escape, unescape
+from art_mcp.printprojection import (
+    GROUP as PRINT_PROJECTION_GROUP,
+)
+from art_mcp.printprojection import (
+    check_print_projection,
+    check_print_projection_raw,
+    print_projection_warnings,
+)
 from art_mcp.schema import (
     PPVERSION,
     TOOLS,
@@ -91,6 +99,10 @@ class ProfileView(BaseModel):
 
 class UnknownKey(Exception):
     """A raw edit names a group or key the processing profile doesn't have."""
+
+
+class UnsupportedTool(Exception):
+    """A typed adjustment targets a tool group absent from the backend's profile."""
 
 
 class Conflict(Exception):
@@ -347,6 +359,16 @@ class WorkingChanges:
             values = {f: getattr(tool, f) for f in model.model_fields if getattr(tool, f) is not None}
             if not values:
                 continue
+            own_group = any(field_group(model, f, group) == group for f in values)
+            will_enable = "enabled" not in values and own_group and self._disabled(group, model)
+            if name == "print_projection":
+                if group not in self.profile:
+                    raise UnsupportedTool(
+                        "this image's processing profile has no [Print Projection] group; "
+                        "an ART build with Print Projection support (print_projection_protocol >= 1) is required"
+                    )
+                effective = post_raw if post_raw is not None else self.profile
+                implied += check_print_projection(tool, effective.get(group), will_enable=will_enable)
             for f, v in values.items():
                 extra = model.model_fields[f].json_schema_extra
                 if isinstance(extra, dict) and extra.get("ephemeral"):
@@ -384,8 +406,7 @@ class WorkingChanges:
                     else stored_value(model, f, _arp_value(v)),
                 )
                 explicit.append(edit)
-            own_group = any(field_group(model, f, group) == group for f in values)
-            if "enabled" not in values and own_group and self._disabled(group, model):
+            if will_enable:
                 implied.append(RawEdit(group=group, key="Enabled", value="true"))
             if (
                 name == "white_balance"
@@ -438,13 +459,16 @@ class WorkingChanges:
             names = ", ".join(e.name for e in broken)
             raise AdjustmentError("out_of_range", f"a value can't hold a line break (write \\n for a newline): {names}")
         post_raw = self.profile
-        if raw_edits and adjustments is not None:
+        if raw_edits:
             post_raw = {group: dict(entries) for group, entries in self.profile.items()}
             for e in raw_edits:
                 post_raw.setdefault(e.group, {})[e.key] = e.value
         explicit, implied, created, warnings = (
             self._compile(adjustments, post_raw=post_raw) if adjustments else ([], [], [], [])
         )
+        raw_pp_keys = {e.key for e in raw_edits if e.group == PRINT_PROJECTION_GROUP}
+        if raw_pp_keys and (adjustments is None or adjustments.print_projection is None):
+            implied += check_print_projection_raw(post_raw.get(PRINT_PROJECTION_GROUP, {}), raw_pp_keys)
         defaults = [e for c in created for e in c.defaults]
         raw_names = {e.name for e in raw_edits}
         clashes = [e.name for e in explicit + defaults if e.name in raw_names]
@@ -717,10 +741,15 @@ def crop_problem(profile: KeyFile, crop: CropAdjustment, frame: Callable[[], tup
     return crop_bounds_problem(x, y, w, h, frame_w=frame_w, frame_h=frame_h)
 
 
-def edit_warnings(adjustments: Adjustments | None, profile: KeyFile) -> list[str]:
+def edit_warnings(
+    adjustments: Adjustments | None,
+    profile: KeyFile,
+    raw_edits: list[RawEdit] | None = None,
+) -> list[str]:
     """Warnings about an edit just applied to ``profile``: a newer profile
     version than the schema's, lens options that can't take effect, tone
-    curves whose drawn line clips or reverses."""
+    curves whose drawn line clips or reverses, and competing DRT tools
+    suppressed by Print Projection."""
     warnings = version_warnings(ppversion_of(profile))
     if (
         adjustments is not None
@@ -736,6 +765,7 @@ def edit_warnings(adjustments: Adjustments | None, profile: KeyFile) -> list[str
             curve = getattr(tone, field)
             if curve is not None:
                 warnings += curve_warnings(field, curve)
+    warnings += print_projection_warnings(adjustments, profile, raw_edits)
     return warnings
 
 

@@ -9,10 +9,14 @@ which keeps every key the preset doesn't name. This is what the fork's
 ``KeyFilePartialProfile::applyTo`` does for the editor (procparams.cc).
 """
 
+from pathlib import Path
+
 from art_mcp.colorcorrection import GROUP as COLOR_CORRECTION
 from art_mcp.filmnegative import GROUP as FILM_NEGATIVE
 from art_mcp.filmnegative import is_legacy_namicolor_method
 from art_mcp.keyfile import KeyFile
+from art_mcp.printprojection import GROUP as PRINT_PROJECTION
+from art_mcp.printprojection import is_view_compatible, resolve_profile_stock_uris
 
 DRC_GROUP = "DynamicRangeCompression"
 DRC_LEGACY_GROUP = "FattalToneMapping"
@@ -65,6 +69,17 @@ def overlay(base: KeyFile, *layers: KeyFile) -> KeyFile:
                 merged.setdefault(group, {}).update(entries)
                 if group == FILM_NEGATIVE and is_legacy_namicolor_method(entries) and "BlackMode" not in entries:
                     merged[group]["BlackMode"] = "cineon_channel"
+                if group == PRINT_PROJECTION and "View" not in entries:
+                    target = merged[group].get("Target", "agx_neutral_v1")
+                    view = merged[group].get("View", "stock")
+                    if not is_view_compatible(target, view):
+                        merged[group]["View"] = "stock"
     if DRC_GROUP in merged and _drc_group_for(merged) == DRC_LEGACY_GROUP:
         merged[DRC_LEGACY_GROUP] = merged.pop(DRC_GROUP)
     return merged
+
+
+def resolve_layer_uris(profile: KeyFile, base_dir: Path) -> KeyFile:
+    """Resolve relative ``[Print Projection] StockURI`` references in ``profile``
+    against ``base_dir`` before overlaying into a temporary profile."""
+    return resolve_profile_stock_uris(profile, base_dir)

@@ -7,12 +7,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, SerializerFunctionWrapHandler, model_serializer
 
-from art_mcp import artdir, keyfile
+from art_mcp import artdir, keyfile, ops
 from art_mcp.concurrency import image_key
 from art_mcp.layering import overlay
+from art_mcp.printprojection import GROUP as PRINT_PROJECTION_GROUP
+from art_mcp.printprojection import rebase_profile_stock_uris
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.session import RenderSession, read_preset
 
@@ -24,6 +27,26 @@ EXPORT_BIT_DEPTHS = {
     "tiff": ("8", "16", "16f", "32"),
 }
 PROFILE_NAMES = ("output", "source")
+RENDER_INTENTS = ("display", "scene_linear")
+
+
+_EXPORT_META_FIELDS = (
+    "render_intent",
+    "requested_drt",
+    "effective_drt",
+    "suppressed_tools",
+    "actual_view",
+    "stock_sha256",
+    "standards_sha256",
+    "model_type",
+    "quality",
+    "working_profile",
+    "output_profile",
+    "gamut_compressor_active",
+    "gamut_compressed",
+    "gamut_affected_frac",
+    "gamut_path",
+)
 
 
 class ExportResult(BaseModel):
@@ -33,6 +56,29 @@ class ExportResult(BaseModel):
     """The `.arp` written, when `write_profile` was set."""
     warnings: list[str] = []
     """art-cli's warnings (e.g. input profile replaced by the camera matrix)."""
+    render_intent: str | None = None
+    requested_drt: str | None = None
+    effective_drt: str | None = None
+    suppressed_tools: list[str] | None = None
+    actual_view: str | None = None
+    stock_sha256: str | None = None
+    standards_sha256: str | None = None
+    model_type: str | None = None
+    quality: str | None = None
+    working_profile: str | None = None
+    output_profile: str | None = None
+    gamut_compressor_active: bool | None = None
+    gamut_compressed: bool | None = None
+    gamut_affected_frac: float | None = None
+    gamut_path: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_null_meta(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for field in _EXPORT_META_FIELDS:
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 class BatchItem(BaseModel):
@@ -54,6 +100,29 @@ class BatchItemResult(BaseModel):
     error: str | None
     """`<code>: <message>` when this item failed; the others still run."""
     warnings: list[str] = []
+    render_intent: str | None = None
+    requested_drt: str | None = None
+    effective_drt: str | None = None
+    suppressed_tools: list[str] | None = None
+    actual_view: str | None = None
+    stock_sha256: str | None = None
+    standards_sha256: str | None = None
+    model_type: str | None = None
+    quality: str | None = None
+    working_profile: str | None = None
+    output_profile: str | None = None
+    gamut_compressor_active: bool | None = None
+    gamut_compressed: bool | None = None
+    gamut_affected_frac: float | None = None
+    gamut_path: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_null_meta(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for field in _EXPORT_META_FIELDS:
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 class BatchResult(BaseModel):
@@ -70,6 +139,7 @@ class OutputFormat:
     bit_depth: str | None
     write_profile: bool
     profile_name: str = "output"
+    render_intent: str = "display"
 
 
 def move_over(source: Path, target: Path) -> None:
@@ -103,6 +173,8 @@ def export_verb_args(
             args += ["--bits", "16", "--float"]
         elif out.bit_depth is not None:
             args += ["--bits", out.bit_depth]
+    if out.render_intent != "display":
+        args += ["--intent", out.render_intent]
     if profile is not None:
         args += ["--profile", str(profile)]
     return args
@@ -114,6 +186,7 @@ def output_format(
     bit_depth: int | str | None,
     write_profile: bool,
     profile_name: str = "output",
+    render_intent: str = "display",
 ) -> OutputFormat:
     """The export settings, checked against what ART's ``export`` verb takes
     (``out_of_range`` otherwise)."""
@@ -133,7 +206,20 @@ def output_format(
         )
     if profile_name != "output" and not write_profile:
         raise render_error("out_of_range", f"profile_name {profile_name!r} applies with write_profile only")
-    return OutputFormat(format, quality, depth, write_profile, profile_name)
+    if render_intent not in RENDER_INTENTS:
+        raise render_error(
+            "out_of_range", f"render_intent must be one of {', '.join(RENDER_INTENTS)}, not {render_intent!r}"
+        )
+    if render_intent == "scene_linear":
+        if depth is None and format == "tiff":
+            depth = "32"
+        if format != "tiff" or depth != "32":
+            raise render_error(
+                "out_of_range",
+                "render_intent 'scene_linear' requires 32-bit float TIFF "
+                "(format='tiff', bit_depth=32) and OutputProfile='(none)'",
+            )
+    return OutputFormat(format, quality, depth, write_profile, profile_name, render_intent)
 
 
 def profile_target(session: RenderSession, image: Path, dest: Path, out: OutputFormat) -> Path | None:
@@ -168,6 +254,42 @@ def refuse_existing(dest: Path, profile: Path | None) -> None:
             raise render_error("exists", f"{target} already exists; pass overwrite=true to replace it")
 
 
+def _export_metadata(reply: Any, out: OutputFormat) -> dict[str, Any]:
+    """Extract rich export metadata fields from a ServerCore ``export`` reply."""
+    if not isinstance(reply, dict):
+        return {}
+    meta: dict[str, Any] = {}
+    intent = reply.get("render_intent") or reply.get("intent") or out.render_intent
+    if isinstance(intent, str) and intent:
+        meta["render_intent"] = intent
+    for key in (
+        "requested_drt",
+        "effective_drt",
+        "actual_view",
+        "stock_sha256",
+        "standards_sha256",
+        "model_type",
+        "quality",
+        "working_profile",
+        "output_profile",
+        "gamut_path",
+    ):
+        val = reply.get(key)
+        if isinstance(val, str):
+            meta[key] = val
+    suppressed = reply.get("suppressed_tools")
+    if isinstance(suppressed, list):
+        meta["suppressed_tools"] = [str(s) for s in suppressed]
+    for key in ("gamut_compressor_active", "gamut_compressed"):
+        flag = reply.get(key)
+        if isinstance(flag, bool):
+            meta[key] = flag
+    affected = reply.get("gamut_affected_frac")
+    if isinstance(affected, (int, float)) and not isinstance(affected, bool):
+        meta["gamut_affected_frac"] = float(affected)
+    return meta
+
+
 def render_to(
     session: RenderSession,
     image: Path,
@@ -177,12 +299,13 @@ def render_to(
     *,
     profile_text: str | None = None,
     layers: list[Path] | None = None,
-) -> list[str]:
+) -> tuple[list[str], dict[str, Any]]:
     """Render ``image`` at full size into a temp file, then move it to
     ``dest`` (and its `.arp` to ``profile_dest``). The profile is
     ``profile_text`` (complete), or ``layers`` laid over ART's default profile
     (``layering.overlay``: keys a layer doesn't name keep the default's
-    values). Returns any backend warnings."""
+    values). Returns ``(warnings, metadata)``."""
+    session.require_export_intent(out.render_intent)
     previews = session.previews
     profile = previews.new_file("profile", ".arp")
     temp = previews.new_file("export", EXPORT_SUFFIXES.get(out.format, ".out"))
@@ -193,21 +316,46 @@ def render_to(
             if profile_text is None:
                 session.run_on(eng, "apply", ":default")
                 default = session.parse_params(session.run_on(eng, "get-params"))
-                profile_text = keyfile.dumps(overlay(default, *(read_preset(layer) for layer in layers or [])))
+                effective_profile = overlay(default, *(read_preset(layer) for layer in layers or []))
+                profile_text = keyfile.dumps(effective_profile)
+            else:
+                effective_profile = keyfile.loads(profile_text)
+            if out.render_intent == "scene_linear":
+                out_profile = effective_profile.get("Color Management", {}).get("OutputProfile", "")
+                if out_profile != "(none)":
+                    raise render_error(
+                        "out_of_range",
+                        f"render_intent 'scene_linear' requires [Color Management] OutputProfile='(none)' "
+                        f"(got {out_profile!r})",
+                    )
+            pp = effective_profile.get(PRINT_PROJECTION_GROUP, {})
+            pp_enabled = pp.get("Enabled") == "true"
+            if pp_enabled:
+                session.require_print_projection(target=pp.get("Target"), eng=eng)
             profile.write_text(profile_text, encoding="utf-8")
             session.run_on(eng, "apply", str(profile))
+            if pp_enabled:
+                applied = session.parse_params(session.run_on(eng, "get-params"))
+                ops.verify_print_projection_retained(applied, render_error, requested=pp)
             reply = session.run_on(eng, "export", *export_verb_args(temp, out))
             if not temp.is_file():
                 raise render_error("render_failed", f"ART wrote no output to {temp}")
             if out.write_profile:
                 params_reply = session.run_on(eng, "get-params")
                 written_text = params_reply.get("params")
-                temp_arp.write_text(
-                    written_text if isinstance(written_text, str) else profile_text,
-                    encoding="utf-8",
-                )
-        raw_warnings = reply.get("warnings")
+                raw_out = written_text if isinstance(written_text, str) else profile_text
+                if profile_dest is not None:
+                    try:
+                        parsed_out = keyfile.loads(raw_out)
+                        rebased = rebase_profile_stock_uris(parsed_out, profile_dest.parent)
+                        if rebased is not parsed_out:
+                            raw_out = keyfile.dumps(rebased)
+                    except ValueError:
+                        pass
+                temp_arp.write_text(raw_out, encoding="utf-8")
+        raw_warnings = reply.get("warnings") if isinstance(reply, dict) else None
         warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
+        meta = _export_metadata(reply, out)
         replaced = dest.exists()
         move_over(temp, dest)
         if profile_dest is not None:
@@ -220,7 +368,7 @@ def render_to(
     finally:
         for leftover in (profile, temp, temp_arp):
             leftover.unlink(missing_ok=True)
-    return warnings
+    return warnings, meta
 
 
 def export_image(
@@ -233,8 +381,10 @@ def export_image(
     write_profile: bool = False,
     profile_name: str = "output",
     overwrite: bool = False,
+    render_intent: str = "display",
 ) -> ExportResult:
-    out = output_format(format, quality, bit_depth, write_profile, profile_name)
+    out = output_format(format, quality, bit_depth, write_profile, profile_name, render_intent)
+    session.require_export_intent(out.render_intent)
     with session.image(path) as wp:
         dest = Path(output).resolve()
         if not dest.parent.is_dir():
@@ -243,8 +393,10 @@ def export_image(
         profile = profile_target(session, wp.image, dest, out)
         if not overwrite:
             refuse_existing(dest, profile)
-        warnings = render_to(session, wp.image, dest, profile, out, profile_text=keyfile.dumps(wp.changes.profile))
-    return ExportResult(path=str(dest), profile_path=str(profile) if profile else None, warnings=warnings)
+        warnings, meta = render_to(
+            session, wp.image, dest, profile, out, profile_text=keyfile.dumps(wp.changes.profile)
+        )
+    return ExportResult(path=str(dest), profile_path=str(profile) if profile else None, warnings=warnings, **meta)
 
 
 def output_name(name: str, image: Path, suffix: str) -> str:
@@ -333,6 +485,7 @@ def export_batch(
     pattern: str | None = None,
     profiles: list[str] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    render_intent: str = "display",
 ) -> BatchResult:
     """Export every item, or every image of the ``source`` folder (each
     with ``profiles`` layered over ART's default, else its working profile),
@@ -342,7 +495,8 @@ def export_batch(
     up to ``session.cli.max_processes`` at once. Working profiles are
     copied when the call starts, so later edits don't reach this export.
     ``on_progress(done, total)`` is called as each render finishes."""
-    out = output_format(format, quality, bit_depth, write_profile, profile_name)
+    out = output_format(format, quality, bit_depth, write_profile, profile_name, render_intent)
+    session.require_export_intent(out.render_intent)
     target = Path(folder).resolve()
     if not target.is_dir():
         raise render_error("not_found", f"folder {target} does not exist")
@@ -369,9 +523,13 @@ def export_batch(
             results[i].error = str(e)
 
     def run(job: Job) -> None:
-        results[job.index].warnings = render_to(
+        warnings, meta = render_to(
             session, job.image, job.dest, job.profile_dest, out, profile_text=job.profile_text, layers=job.layers
         )
+        item_res = results[job.index]
+        item_res.warnings = warnings
+        for key, value in meta.items():
+            setattr(item_res, key, value)
 
     done = 0
     with ThreadPoolExecutor(max_workers=session.max_workers) as pool:

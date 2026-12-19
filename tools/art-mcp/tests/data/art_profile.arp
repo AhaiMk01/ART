@@ -31,6 +31,19 @@ Saturation2=0;
 WhitePoint=1
 BaseCurve=Linear
 
+[Print Projection]
+Version=1
+Enabled=false
+Target=agx_neutral_v1
+StockURI=
+StockSHA256=
+View=stock
+PrintExposureEV=0
+LightsRGB=0;0;0;
+Preflash=0
+PrintGamma=1
+ViewingFlare=0
+
 [Local Contrast]
 Enabled=false
 Contrast=0

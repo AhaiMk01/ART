@@ -55,6 +55,7 @@ from art_mcp.axi.measuring import build_sample, build_stats, run_sample, run_sta
 from art_mcp.axi.output import rows
 from art_mcp.axi.server import build_server, run_server
 from art_mcp.axi.state import default_home
+from art_mcp.axi.stocks import build_stocks, build_validate_stock, run_stocks, run_validate_stock
 from art_mcp.axi.viewing import build_compare, build_preview, build_sheet, run_compare, run_preview, run_sheet
 from art_mcp.axi.writing import build_export, build_partial, build_save, run_export, run_partial, run_save
 
@@ -215,6 +216,20 @@ COMMANDS = {
                 "art-axi partial roll/IMG_1.ARW --out look.arp --vs default --exclude Exposure/Compensation",
             ],
             {"--dest": "use --out <arp>", "--verbose": "use --keys"},
+        ),
+        Command(
+            "stocks",
+            "List built-in Print Projection stocks with medium, views, availability and SHA-256 digest.",
+            build_stocks,
+            run_stocks,
+            ["art-axi stocks"],
+        ),
+        Command(
+            "validate-stock",
+            "Validate a custom art.print-stock v1 JSON file and return its metadata and SHA-256 digest.",
+            build_validate_stock,
+            run_validate_stock,
+            ["art-axi validate-stock ./my_stock.json"],
         ),
         Command(
             "server",

@@ -17,18 +17,28 @@ def build_stats(p: Parser) -> None:
     add_paths(p, "images to measure (up to 50)")
     p.add_argument("--detail", choices=("compact", "standard", "full"), help="default standard (compact for several)")
     p.add_argument("--region", type=comma_floats(4, "--region"), metavar="X,Y,W,H", help="image fractions")
-    p.add_argument("--bins", type=int, choices=(8, 16, 32, 64), help="fractions of pixels in equal groups of values")
-    p.add_argument("--histogram", action="store_true", help="256 counts per channel")
+    p.add_argument(
+        "--bins",
+        type=int,
+        metavar="N",
+        help="display: 8|16|32|64 value groups; pipeline stages: 2..1024 histogram bins",
+    )
+    p.add_argument("--histogram", action="store_true", help="raw histogram counts per channel")
     p.add_argument("--lum-min", type=int, metavar="0..255", help="measure only pixels at least this bright")
     p.add_argument("--lum-max", type=int, metavar="0..255", help="measure only pixels at most this bright")
     p.add_argument(
         "--size",
         type=int,
         default=PREVIEW_SIZE,
-        metavar=f"1..{MAX_PREVIEW_SIZE}",
-        help="long edge of the render measured (default %(default)s)",
+        metavar=f"0..{MAX_PREVIEW_SIZE}",
+        help="long edge of the render measured (default %(default)s; 0 = full-res for non-display stages)",
     )
-    p.add_argument("--stage", default="display", choices=("display", "converted"), help="default %(default)s")
+    p.add_argument(
+        "--stage",
+        default="display",
+        choices=("display", "converted", "projection_input", "projected"),
+        help="default %(default)s",
+    )
     p.add_argument(
         "--set", dest="raw", action="append", type=raw_edit, default=[], metavar="GROUP/KEY=VALUE",
         help="measure with this value instead of the stored one, without storing it (repeatable)",
@@ -100,7 +110,7 @@ def channel_table(stats: dict[str, Any], include_histogram: bool = True) -> tupl
                 continue
             row: dict[str, Any] = {"ch": ch}
             for key, value in values.items():
-                if key == "hist":
+                if key in ("hist", "histogram"):
                     if include_histogram and isinstance(value, list):
                         lists.setdefault("histogram", {})[ch] = value
                 elif isinstance(value, list):
@@ -162,7 +172,7 @@ def image_row(stats: dict[str, Any]) -> dict[str, Any]:
 
 
 def stage_row(stats: dict[str, Any]) -> dict[str, Any]:
-    """One image's converted-stage statistics as one row."""
+    """One image's pipeline-stage statistics as one row."""
     channels = stats.get("channels")
     if not isinstance(channels, list) or len(channels) != 3:
         return {}
@@ -171,7 +181,16 @@ def stage_row(stats: dict[str, Any]) -> dict[str, Any]:
         for ch, values in zip(("r", "g", "b"), channels, strict=True):
             if isinstance(values, dict):
                 row[f"{metric}_{ch}"] = values.get(metric)
-    for count_key in ("below", "above", "nonfinite"):
+    has_below_above = any(isinstance(v, dict) and ("below" in v or "above" in v) for v in channels)
+    has_under_over = any(
+        isinstance(v, dict) and ("underflow_count" in v or "overflow_count" in v) for v in channels
+    )
+    count_keys = (
+        ("below", "above", "nonfinite")
+        if has_below_above or not has_under_over
+        else ("underflow_count", "overflow_count", "nonfinite")
+    )
+    for count_key in count_keys:
         vals = [v.get(count_key) for v in channels if isinstance(v, dict) and v.get(count_key) is not None]
         row[count_key] = sum(vals) if vals else 0
     for frac_key in ("negative_frac", "above_one_frac", "floor_hit_frac"):
@@ -180,6 +199,9 @@ def stage_row(stats: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(values, dict):
                     row[f"{frac_key}_{ch}"] = values.get(frac_key)
     for frame_key in (
+        "domain",
+        "working_profile",
+        "bins",
         "any_above_one_frac",
         "all_above_one_frac",
         "pre_tone_any_above_one_frac",
@@ -187,6 +209,11 @@ def stage_row(stats: dict[str, Any]) -> dict[str, Any]:
     ):
         if frame_key in stats:
             row[frame_key] = stats[frame_key]
+    pm = stats.get("projection_metrics")
+    if isinstance(pm, dict):
+        for pm_key in ("effective_drt", "actual_view", "pixel_count", "negative_virtual_count"):
+            if pm_key in pm and toon.is_primitive(pm[pm_key]):
+                row[pm_key] = pm[pm_key]
     return row
 
 

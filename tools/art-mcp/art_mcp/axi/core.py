@@ -154,6 +154,8 @@ TOOL_NAMES = {
     "apply_preset": "preset",
     "save_partial_profile": "partial",
     "compare_passes": "compare",
+    "list_print_stocks": "stocks",
+    "validate_print_stock": "validate-stock",
 }
 """The MCP tool names the operations' messages use -> this CLI's commands."""
 

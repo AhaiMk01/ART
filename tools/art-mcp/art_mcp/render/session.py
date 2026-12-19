@@ -21,6 +21,8 @@ from art_mcp.frame import Rect
 from art_mcp.keyfile import KeyFile
 from art_mcp.layering import overlay
 from art_mcp.preview import PreviewFolder
+from art_mcp.printprojection import GROUP as PRINT_PROJECTION_GROUP
+from art_mcp.printprojection import resolve_profile_stock_uris
 from art_mcp.profile import WorkingChanges, crop_problem, crop_rect, ppversion_of
 from art_mcp.render.errors import render_error
 from art_mcp.render.store import MemoryStore, ProfileStore, WorkingProfile
@@ -47,9 +49,11 @@ def frame_signature(profile: KeyFile) -> str:
 
 
 def read_preset(path: Path) -> KeyFile:
-    """The keys of the ``.arp`` at ``path`` (partial or complete)."""
+    """The keys of the ``.arp`` at ``path`` (partial or complete), with any
+    relative ``[Print Projection] StockURI`` resolved against ``path``'s folder."""
     try:
-        return keyfile.loads(path.read_text(encoding="utf-8"))
+        loaded = keyfile.loads(path.read_text(encoding="utf-8"))
+        return resolve_profile_stock_uris(loaded, path.resolve().parent)
     except FileNotFoundError as e:
         raise render_error("not_found", f"profile {path} does not exist") from e
     except ValueError as e:
@@ -75,7 +79,10 @@ class RenderSession:
         self._locks = locks if locks is not None else ImageLocks()
         self.open_editor_files = open_editor_files
         self._art_version: str | None = None
+        self._version_info: dict[str, Any] | None = None
         self._version_guard = threading.Lock()
+        self.authorized_stock_roots: list[Path] = []
+        self.attached_stock_files: set[Path] = set()
         self.last_sheets_folder: Path | None = None
         """The ``folder`` the last recorded ``contact_sheet`` saved a pass under
         (the parent of its ``sheets`` folder): the default of later calls."""
@@ -107,34 +114,96 @@ class RenderSession:
         self, eng: ArtBackend, image: Path, profile_text: str, *, open_image: bool = True
     ) -> None:
         """Open ``image`` (unless ``open_image=False``) and apply ``profile_text``
-        on an exclusive engine handle."""
+        on an exclusive engine handle. Verifies Print Projection capability and
+        retention whenever ``[Print Projection]/Enabled=true`` is requested."""
+        pp: dict[str, str] = {}
+        pp_enabled = False
+        if f"[{PRINT_PROJECTION_GROUP}]" in profile_text:
+            try:
+                parsed = keyfile.loads(profile_text)
+                pp = parsed.get(PRINT_PROJECTION_GROUP, {})
+                pp_enabled = pp.get("Enabled") == "true"
+            except ValueError:
+                pass
+        if pp_enabled:
+            self.require_print_projection(target=pp.get("Target"), eng=eng)
         if open_image:
             self.run_on(eng, "open", str(image))
         temp = self.previews.new_file("profile", ".arp")
         try:
             temp.write_text(profile_text, encoding="utf-8")
             self.run_on(eng, "apply", str(temp))
+            if pp_enabled:
+                applied = self.parse_params(self.run_on(eng, "get-params"))
+                ops.verify_print_projection_retained(applied, render_error, requested=pp)
         finally:
             temp.unlink(missing_ok=True)
 
     def _apply_and_read(self, eng: ArtBackend, profile: KeyFile) -> KeyFile:
+        pp = profile.get(PRINT_PROJECTION_GROUP, {})
+        pp_enabled = pp.get("Enabled") == "true"
+        if pp_enabled:
+            self.require_print_projection(target=pp.get("Target"), eng=eng)
         temp = self.previews.new_file("profile", ".arp")
         try:
             temp.write_text(keyfile.dumps(profile), encoding="utf-8")
             self.run_on(eng, "apply", str(temp))
-            return self.parse_params(self.run_on(eng, "get-params"))
+            applied = self.parse_params(self.run_on(eng, "get-params"))
+            if pp_enabled:
+                ops.verify_print_projection_retained(applied, render_error, requested=pp)
+            return applied
         finally:
             temp.unlink(missing_ok=True)
 
-    def art_version(self) -> str:
+    def version_info(self, eng: ArtBackend | None = None) -> dict[str, Any]:
+        """Return cached ``get-version`` capabilities.
+
+        ``self._version_guard`` is strictly a leaf lock (never held across
+        backend I/O) and ``eng`` is used directly when the caller already holds
+        a backend lease, preventing nested-lease and lock-order deadlocks.
+        """
+        with self._version_guard:
+            cached = self._version_info
+        if cached is not None:
+            return dict(cached)
+        runner = eng if eng is not None else self.backend
+        reply = self.run_on(runner, "get-version")
+        if not isinstance(reply, dict):
+            raise render_error("render_failed", f"unexpected get-version reply: {reply!r}")
+        snapshot = dict(reply)
+        with self._version_guard:
+            if self._version_info is None:
+                self._version_info = snapshot
+            return dict(self._version_info)
+
+    def art_version(self, eng: ArtBackend | None = None) -> str:
+        with self._version_guard:
+            if self._art_version is not None:
+                return self._art_version
+        info = self.version_info(eng=eng)
+        version = info.get("version")
+        if not isinstance(version, str) or not version.strip():
+            raise render_error("render_failed", f"unexpected get-version reply: {info!r}")
+        cleaned = version.strip()
         with self._version_guard:
             if self._art_version is None:
-                reply = self.run_on(self.backend, "get-version")
-                version = reply.get("version")
-                if not isinstance(version, str) or not version.strip():
-                    raise render_error("render_failed", f"unexpected get-version reply: {reply!r}")
-                self._art_version = version.strip()
+                self._art_version = cleaned
             return self._art_version
+
+    def require_print_projection(
+        self, target: str | None = None, *, eng: ArtBackend | None = None
+    ) -> None:
+        ops.require_print_projection_support(self.version_info(eng=eng), render_error, target=target)
+
+    def require_export_intent(self, intent: str, *, eng: ArtBackend | None = None) -> None:
+        if intent == "display":
+            return
+        ops.require_export_intent_support(self.version_info(eng=eng), intent, render_error)
+
+    def require_stage_stats_stage(self, stage: str, *, eng: ArtBackend | None = None) -> None:
+        if stage in ("display", "converted"):
+            return
+        ops.require_stage_stats_support(self.version_info(eng=eng), stage, render_error)
 
     # -- the locking path ------------------------------------------------
 
@@ -223,12 +292,25 @@ class RenderSession:
             elif origin == "sidecar" and sidecar_bytes is not None:
                 # Apply the exact bytes hashed above so a concurrent sidecar
                 # edit on disk cannot make the baseline and loaded profile disagree.
+                # Resolve relative [Print Projection] StockURI against the sidecar's
+                # original directory before copying into the temp previews folder.
+                parsed_sidecar = sidecar.parse(sidecar_bytes)
+                resolved_sidecar = resolve_profile_stock_uris(parsed_sidecar, sidecar_file.resolve().parent)
+                pp_sidecar = resolved_sidecar.get(PRINT_PROJECTION_GROUP, {})
+                pp_enabled = pp_sidecar.get("Enabled") == "true"
+                if pp_enabled:
+                    self.require_print_projection(target=pp_sidecar.get("Target"), eng=eng)
                 sidecar_copy = self.previews.new_file("sidecar", ".arp")
                 try:
-                    sidecar_copy.write_bytes(sidecar_bytes)
+                    if resolved_sidecar is not parsed_sidecar:
+                        sidecar_copy.write_text(keyfile.dumps(resolved_sidecar), encoding="utf-8")
+                    else:
+                        sidecar_copy.write_bytes(sidecar_bytes)
                     self.run_on(eng, "apply", ":neutral")
                     self.run_on(eng, "apply", str(sidecar_copy))
                     profile = self.parse_params(self.run_on(eng, "get-params"))
+                    if pp_enabled:
+                        ops.verify_print_projection_retained(profile, render_error, requested=pp_sidecar)
                 finally:
                     sidecar_copy.unlink(missing_ok=True)
             else:

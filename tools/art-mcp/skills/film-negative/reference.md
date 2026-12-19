@@ -87,8 +87,11 @@ RAW decode & preprocessing (or non-RAW decode)
          h_c = (1023 * q_c - 685) / 300
 -> exposure recovery (`BlackMode`: open_linear | luminance_black | cineon_channel)
 -> linear scene colorimetric matrix M_RGB (`ColorMatrix`): E_scene = ColorMatrix * E_film
--> scene exposure, colour, and tone-curve rendering in working RGB
--> output colour management and display export
+-> scene exposure & upstream colour grading in working RGB
+-> Stage 3 DRT: either `[Print Projection]` (suppresses `[LogEncoding]`, `[Film Simulation]`, `[ToneCurve]`)
+   or legacy `[LogEncoding]` / `[Film Simulation]` / `[ToneCurve]`
+-> optional display trims (`[RGB Curves]`, `[Luminance Curve]`, `[SoftLight]`, `[Local Contrast]`, `[Black & White]`)
+-> destination gamut compression (when Print Projection active) & output ICC / display export
 ```
 
 Three kinds of settings act in this chain; keep them apart when reasoning and
@@ -106,7 +109,9 @@ when reporting:
     `ColorMatrix` ($M_{\text{RGB}}$) from `scripts/calibrate_film.py` (`.filmcal.json`),
     with `NamiColorGain=0;0;0`, `NamiColorShift=0;0;0`, master/black `0`,
     `NamiColorFitBase=false`.
-- **Aesthetic grading**: scene `Exposure.Compensation` and `ToneCurve`. Brightness
+- **Aesthetic grading & Stage 3 display rendering**: scene `Exposure.Compensation`
+  sets scene brightness; Stage 3 `[Print Projection]` (neutral `agx_neutral_v1`
+  or spectral print stock) or `[ToneCurve]` handles display rendering. Brightness
   and display contrast belong here, never in NamiColor master/black sliders.
 
 ### Input linearization, `embedded_icc`, and `resolved_input_trc`
@@ -240,7 +245,7 @@ ART supports three `BlackMode` options:
      **deprecated** and retained only as a legacy workaround for explicit
      `cineon_channel` profiles.
 
-### ToneCurve `Neutral` mode hue-shift disclosure & highlight headroom
+### ToneCurve `Neutral` mode hue-shift disclosure, highlight headroom, and Stage 3 Print Projection
 
 - **`ToneCurve` `Neutral` mode hue shifts**: ART's `ToneCurve` `Neutral` mode
   (and `FilmLike`) operates in JzCzhz and intentionally applies perceptual hue
@@ -257,6 +262,52 @@ ART supports three `BlackMode` options:
   (evaluated at the active `Exposure.Compensation`). If real highlight detail
   has `pre_tone_any_above_one_frac > 0`, lower `Exposure.Compensation` (or raise
   `[ToneCurve] WhitePoint`) so highlights enter `ToneCurve` below `1.0`.
+- **Stage 3 Print Projection (`[Print Projection]`)**:
+  Consumes edited open-domain positive linear working-space RGB (accepting `> 1.0`
+  highlights smoothly without clipping at `1.0`) and outputs media-relative
+  display-linear RGB in the same working space, followed by destination gamut
+  compression (C¹ radial knee `a = 0.90` preserving luminance `Y` for matrix/TRC
+  outputs such as sRGB, Display P3, Rec.2020) and standard ICC encoding.
+  - **Built-in targets** (all 5 returned by `list_print_stocks`):
+    - `agx_neutral_v1`: reproducible neutral open-domain AgX Rec.2020 DRT (`view: "stock"`
+      or `"fixed"` only; `0.18 -> 0.18`, equal RGB stays neutral, finite rails at `-10..+6.5`
+      stops around `0.18`). Recommended over `ToneCurve Luminance` when neutral highlight
+      desaturation and roll-off are wanted without film coloration or `ToneCurve Neutral`
+      hue shifts.
+    - `kodak_2383_v1` / `kodak_2393_v1`: derived approximations of cinema transmission
+      print stocks (`default_view: "xenon"`, allowed `stock`, `xenon` ONLY — `d50`/`d65`
+      are rejected).
+    - `kodak_endura_premier_v1` / `fuji_crystal_archive_typeii_v1`: derived approximations
+      of RA-4 reflection photo papers (`default_view: "d50"`, allowed `stock`, `d50`, `d65`
+      — `xenon` is rejected).
+    - `custom`: data-only `art.print-stock` v1 JSON (`stock_uri` + exact 64-char lowercase
+      hex `stock_sha256`, verified via `validate_print_stock` / `art-axi validate-stock`
+      within authorized local roots).
+  - **Single-DRT precedence**: when `[Print Projection] Enabled=true`, ART suppresses
+    `[ToneCurve]` (and `HistogramMatching`), `[LogEncoding]` (and `Auto`), and
+    `[Film Simulation]` (both before/after slots) in the per-job effective snapshot while
+    preserving their requested settings verbatim.
+  - **Controls (print stocks only; ignored in `agx_neutral_v1`)**:
+    `print_exposure_ev` (`[-8, 8]`, `+` darkens; ~`-g*beta` print EV per scene EV),
+    `lights_rgb` (`[-100, 100]` printer points, `0.025` log10 exposure/point; `+12.0412`
+    common points ≈ `+1` print EV; positive red adds cyan dye), `preflash` (`[0, 1]`,
+    additive exposure fraction before development), `print_gamma` (`[0.25, 4.0]`, scene
+    contrast around `0.18`), `viewing_flare` (`[0, 0.2]`, neutral veiling light lifting black).
+  - **Discovery, validation, and scene-linear export**:
+    - `list_print_stocks` / `art-axi stocks` / `art_list_print_stocks` lists all 5 built-in
+      targets (4 derived spectral stocks + `agx_neutral_v1`) with `model_type`, `default_view`,
+      `allowed_views`, `method`, `approximation`, `file`, `sha256`, `available`,
+      `unavailable_reason`, `license`, and `attribution`.
+    - `validate_print_stock` / `art-axi validate-stock <path>` / `art_validate_print_stock`
+      enforces a canonical local regular-file / authorized-root boundary (rejecting UNC/network
+      paths and out-of-root files), validates a custom JSON stock, and returns its SHA-256 digest.
+    - `export_image` / `export_batch` (`format="tiff", render_intent="scene_linear"`,
+      defaulting `bit_depth` to `32`), `art-axi export ... --intent scene_linear`, and
+      `art_export(..., render_intent="scene_linear")` with `OutputProfile=(none)` write
+      unbounded signed converted linear RGB bypassing Print Projection and all display trims.
+      All exports surface rich audit metadata (`render_intent`, `effective_drt`,
+      `suppressed_tools`, `actual_view`, `stock_sha256`, `standards_sha256`, `output_profile`,
+      `gamut_compressed`).
 
 ## Processing order and domains
 
@@ -292,6 +343,8 @@ Label every quoted number with its stage, space, transfer, and unit:
 |---|---|---|---|
 | Pre-inversion samples | `sample_spots` `stage: "source"` (default), `space` `working` or `input` | working space or input/TRC-linearized space | linear `0..65535` |
 | Recovered linear light | `sample_spots` / `image_stats` / `render_preview` `stage: "converted"` | working space (profile's), linear, right after film + `ColorMatrix`, before exposure and grading | linear `0..65535`; open-domain (may exceed `65535`, or `< 0` in `cineon_channel`) |
+| Pre-projection scene light | `image_stats` / `art_stage_stats` `stage: "projection_input"` | working space (`domain: "scene_edited"`), linear RGB immediately entering Stage 3 Print Projection | linear `0..65535`; open-domain |
+| Projected display light | `image_stats` / `art_stage_stats` `stage: "projected"` | working space (`domain: "display_linear"`), media-relative linear RGB immediately after Stage 3 Print Projection | linear `0..65535`; media-relative display-linear |
 | Display statistics | `image_stats` `stage: "display"` (default) | 8-bit output after whole pipeline and output profile | `0..255`; display-encoded |
 
 - `stage-stats` / `image_stats(stage="converted")` returns per channel (`r`, `g`, `b`):
@@ -303,6 +356,18 @@ Label every quoted number with its stage, space, transfer, and unit:
   (computed as an estimate on the downsampled buffer when `max_size > 0`; pass
   `max_size=0` for exact pixel-level highlight clipping checks, and account for
   non-zero `Exposure.Black` as well as `Exposure.Compensation`).
+- `stage-stats` / `image_stats(stage="projection_input" | "projected")` (requires
+  Print Projection enabled, server/Render backend only, no preview JPEG) returns
+  `domain` (`scene_edited` | `display_linear`), `working_profile`, normalized `region`,
+  `sampled`, wire `bins` (with raw counts under channel `hist` when `histogram=true`,
+  distinct from display mode's 256-bin `histogram` + normalized `bins`),
+  `any_above_one_frac`, `all_above_one_frac`, per-channel `min`/`max`/
+  `mean`/`p01`/`p50`/`p99`/`negative_frac`/`above_one_frac`/`underflow_count`/
+  `overflow_count`/`nonfinite`, and regional `projection_metrics` (`pixel_count`, raw
+  hit counts `negative_virtual_count`/`hd_low_hits`/`hd_high_hits`/`agx_low_rail_hits`/
+  `agx_high_rail_hits`, fractions, and resolved `actual_view`/`effective_drt`/
+  `stock_sha256`/`standards_sha256`). Pass `max_size=0` (`art-axi stats --size 0`)
+  for native-resolution checks.
 - `render_preview(stage="converted")` views the converted linear buffer through
   the sRGB curve without colour management (diagnostic view only).
 - `max_size` box-downscales in linear light; read `sample_spots` rather than

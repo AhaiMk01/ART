@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -333,7 +334,7 @@ def run_cmd(*args, timeout=None):
 
 def _load_keys():
     try:
-        with open(os.path.join(HERE, "known_keys.json")) as f:
+        with open(os.path.join(HERE, "known_keys.json"), encoding="utf-8") as f:
             return json.load(f)
     except OSError:
         return {"groups": {}, "dynamic": []}
@@ -418,7 +419,10 @@ def edit_to_arp(edit):
             notes.append("[%s]: added Enabled=true" % group)
         lines.append("[%s]" % group)
         for k, v in items.items():
-            lines.append("%s=%s" % (k, fmt_value(v)))
+            formatted = fmt_value(v)
+            if group == "Print Projection" and k == "StockURI" and isinstance(v, str):
+                formatted = formatted.replace("\\", "\\\\")
+            lines.append("%s=%s" % (k, formatted))
         lines.append("")
     return "\n".join(lines), notes
 
@@ -442,13 +446,116 @@ def validate_arp(text):
     return notes
 
 
+def _arp_print_projection_fields(text):
+    """Return ``(present, enabled_true, target, stock_sha256, view)`` for
+    ``[Print Projection]`` in ``text``."""
+    present = False
+    enabled_true = False
+    target = None
+    stock_sha256 = None
+    view = None
+    in_pp = False
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^\[(.+)\]$", s)
+        if m:
+            in_pp = m.group(1) == "Print Projection"
+            if in_pp:
+                present = True
+            continue
+        if in_pp and "=" in s:
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k == "Enabled":
+                enabled_true = (v == "true")
+            elif k == "Target":
+                target = v
+            elif k == "StockSHA256":
+                stock_sha256 = v
+            elif k == "View":
+                view = v
+    return present, enabled_true, target, stock_sha256, view
+
+
+def _arp_print_projection_info(text):
+    """Return ``(present, enabled_true, target)`` for ``[Print Projection]`` in ``text``."""
+    present, enabled_true, target, _, _ = _arp_print_projection_fields(text)
+    return present, enabled_true, target
+
+
+def _verify_pp_retained(params_text, *, target=None, stock_sha256=None, view=None):
+    """Verify the backend retained ``[Print Projection]/Enabled=true`` and the
+    requested Target, custom StockSHA256, and non-default View after ``apply``."""
+    _, retained_enabled, got_target, got_sha, got_view = _arp_print_projection_fields(params_text)
+    if not retained_enabled:
+        raise ArtError(
+            "ART backend silently discarded [Print Projection]/Enabled=true on apply"
+        )
+    if target and got_target != target:
+        raise ArtError(
+            "ART backend did not retain [Print Projection]/Target=%r on apply (got %r)"
+            % (target, got_target)
+        )
+    effective_target = target or got_target
+    if effective_target == "custom" and stock_sha256 and got_sha != stock_sha256:
+        raise ArtError(
+            "ART backend did not retain [Print Projection]/StockSHA256=%r on apply (got %r)"
+            % (stock_sha256, got_sha)
+        )
+    if view and view != "stock" and got_view != view:
+        raise ArtError(
+            "ART backend did not retain [Print Projection]/View=%r on apply (got %r)"
+            % (view, got_view)
+        )
+
+
+def _require_pp_capability(what, *, target=None, stage=None, intent=None):
+    info = run_cmd("get-version")
+    proto = info.get("print_projection_protocol") if isinstance(info, dict) else None
+    if not (isinstance(proto, int) and not isinstance(proto, bool) and proto >= 1):
+        raise ArtError(
+            "ART backend does not advertise %s support "
+            "(get-version missing print_projection_protocol >= 1)" % what
+        )
+    if target is not None:
+        targets = info.get("print_projection_targets")
+        if isinstance(targets, list) and target not in targets:
+            raise ArtError(
+                "ART backend does not advertise Print Projection target %r" % target
+            )
+    if stage is not None:
+        stages = info.get("stage_stats_stages")
+        if not isinstance(stages, list) or stage not in stages:
+            raise ArtError(
+                "ART backend does not advertise stage-stats stage %r" % stage
+            )
+    if intent is not None:
+        intents = info.get("export_intents")
+        if not isinstance(intents, list) or intent not in intents:
+            raise ArtError(
+                "ART backend does not advertise export intent %r" % intent
+            )
+
+
 def apply_arp_text(text, append):
+    pp_present, pp_enabled, pp_target, pp_sha, pp_view = _arp_print_projection_fields(text)
+    if pp_present:
+        _require_pp_capability("Print Projection", target=pp_target)
     fd, path = tempfile.mkstemp(suffix=".arp", prefix="art_mcp_")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         args = ["apply"] + (["--append"] if append else []) + [path]
         run_cmd(*args)
+        if pp_enabled:
+            params_reply = run_cmd("get-params")
+            params_text = params_reply.get("params", "") if isinstance(params_reply, dict) else ""
+            _verify_pp_retained(
+                params_text, target=pp_target, stock_sha256=pp_sha, view=pp_view
+            )
     finally:
         try:
             os.unlink(path)
@@ -634,8 +741,28 @@ def t_apply_edit(a):
 
 
 def t_apply_profile(a):
-    run_cmd(*(["apply"] + (["--append"] if a.get("append") else []) + [a["path"]]))
-    return [text("Applied profile %s." % a["path"])]
+    path = a["path"]
+    pp_enabled = False
+    pp_target = None
+    pp_sha = None
+    pp_view = None
+    if isinstance(path, str) and os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                profile_text = f.read()
+        except OSError as e:
+            raise ArtError("cannot read profile %s: %s" % (path, e))
+        _, pp_enabled, pp_target, pp_sha, pp_view = _arp_print_projection_fields(profile_text)
+        if pp_enabled:
+            _require_pp_capability("Print Projection", target=pp_target)
+    run_cmd(*(["apply"] + (["--append"] if a.get("append") else []) + [path]))
+    if pp_enabled:
+        params_reply = run_cmd("get-params")
+        params_text = params_reply.get("params", "") if isinstance(params_reply, dict) else ""
+        _verify_pp_retained(
+            params_text, target=pp_target, stock_sha256=pp_sha, view=pp_view
+        )
+    return [text("Applied profile %s." % path)]
 
 
 def t_preview(a):
@@ -748,27 +875,118 @@ def t_export(a):
     path = a["path"]
     if not os.path.isabs(path):
         raise ArtError("path must be absolute: %s" % path)
+    intent = a.get("render_intent")
+    if intent is not None and intent not in ("display", "scene_linear"):
+        raise ArtError("`render_intent` must be 'display' or 'scene_linear'")
+    bits = a.get("bits")
+    fmt = a.get("format")
+    if intent == "scene_linear":
+        _require_pp_capability("export intent 'scene_linear'", intent="scene_linear")
+        eff_fmt = (fmt or os.path.splitext(path)[1].lstrip(".")).lower()
+        if bits is None and eff_fmt in ("tif", "tiff"):
+            bits = 32
+        if eff_fmt not in ("tif", "tiff") or bits != 32:
+            raise ArtError(
+                "render_intent 'scene_linear' requires 32-bit float TIFF "
+                "(format='tif', bits=32) and OutputProfile='(none)'"
+            )
     args = ["export", path]
-    for key, opt in (("format", "--format"), ("quality", "--quality"),
-                     ("subsampling", "--subsampling"), ("bits", "--bits"),
+    if fmt is not None:
+        args += ["--format", fmt]
+    for key, opt in (("quality", "--quality"),
+                     ("subsampling", "--subsampling"),
                      ("compression", "--compression")):
         if a.get(key) is not None:
             args += [opt, a[key]]
+    if bits is not None:
+        args += ["--bits", bits]
     for key in ("float", "overwrite"):
         if a.get(key):
             args.append("--" + key)
+    override_pp_enabled = False
+    override_pp_target = None
+    override_pp_sha = None
+    override_pp_view = None
     if a.get("profile"):
         if not os.path.isabs(a["profile"]):
             raise ArtError("profile must be an absolute path: %s" % a["profile"])
+        if os.path.isfile(a["profile"]):
+            try:
+                with open(a["profile"], encoding="utf-8", errors="replace") as f:
+                    override_text = f.read()
+            except OSError as e:
+                raise ArtError("cannot read profile %s: %s" % (a["profile"], e))
+            _, override_pp_enabled, override_pp_target, override_pp_sha, override_pp_view = (
+                _arp_print_projection_fields(override_text)
+            )
+            if override_pp_enabled:
+                _require_pp_capability("Print Projection", target=override_pp_target)
         args += ["--profile", a["profile"]]
     if a.get("fast_size") is not None:
         args += ["--fast", a["fast_size"]]  # implies fast
     elif a.get("fast"):
         args.append("--fast")
+    if intent is not None and intent != "display":
+        args += ["--intent", intent]
     # a full-size export is slow: wait at least ten minutes
     timeout = max(600.0, float(os.environ.get("ART_MCP_TIMEOUT", "120")))
     r = run_cmd(*args, timeout=timeout)
-    return [text("Exported %s (%dx%d)" % (r["file"], r["width"], r["height"]))]
+    if override_pp_enabled and intent != "scene_linear":
+        eff_drt = r.get("effective_drt") if isinstance(r, dict) else None
+        if not isinstance(eff_drt, str) or not eff_drt or eff_drt == "legacy":
+            raise ArtError(
+                "ART backend did not apply Print Projection for export --profile override "
+                "(effective_drt=%r); refusing silent legacy export" % (eff_drt,)
+            )
+        if override_pp_target and eff_drt != "diagnostic_stopped" and eff_drt != override_pp_target:
+            raise ArtError(
+                "ART backend applied effective_drt=%r instead of requested "
+                "[Print Projection]/Target=%r for export --profile override"
+                % (eff_drt, override_pp_target)
+            )
+        if override_pp_target == "custom" and override_pp_sha and isinstance(r, dict):
+            got_sha = r.get("stock_sha256")
+            if got_sha is not None and got_sha != override_pp_sha:
+                raise ArtError(
+                    "ART backend exported stock_sha256=%r instead of requested %r"
+                    % (got_sha, override_pp_sha)
+                )
+        if override_pp_view and override_pp_view != "stock" and isinstance(r, dict):
+            got_view = r.get("actual_view")
+            if got_view is not None and got_view != override_pp_view:
+                raise ArtError(
+                    "ART backend exported actual_view=%r instead of requested %r"
+                    % (got_view, override_pp_view)
+                )
+    lines = ["Exported %s (%dx%d)" % (r["file"], r["width"], r["height"])]
+    for key in (
+        "render_intent",
+        "requested_drt",
+        "effective_drt",
+        "actual_view",
+        "stock_sha256",
+        "standards_sha256",
+        "model_type",
+        "quality",
+        "working_profile",
+        "output_profile",
+        "gamut_compressor_active",
+        "gamut_compressed",
+        "gamut_affected_frac",
+        "gamut_path",
+        "suppressed_tools",
+    ):
+        val = r.get(key) if isinstance(r, dict) else None
+        if val is None or val == "" or val == []:
+            continue
+        if isinstance(val, list):
+            rendered = ", ".join(str(x) for x in val)
+        elif isinstance(val, bool):
+            rendered = "true" if val else "false"
+        else:
+            rendered = str(val)
+        lines.append("%s: %s" % (key, rendered))
+    return [text("\n".join(lines))]
 
 
 def t_rating(a):
@@ -947,7 +1165,9 @@ TOOLS = [
      "float (tif, 16-bit floating point), compression (tif: none|zip). An existing file is "
      "not replaced unless overwrite is true. fast uses the quick export pipeline, which "
      "scales the image down to the size set in ART's preferences; fast_size (pixels) implies "
-     "fast and sets the longest edge of the result instead, e.g. 1600 for a web copy. profile is the absolute path of a partial "
+     "fast and sets the longest edge of the result instead, e.g. 1600 for a web copy. "
+     "render_intent: 'display' (default) or 'scene_linear' (requires 32-bit float TIFF + "
+     "OutputProfile '(none)'; writes unbounded signed converted linear RGB). profile is the absolute path of a partial "
      ".arp file whose keys override the edit for this export only (e.g. a Resize or "
      "output profile for a web copy); the image and its history are not changed.",
      _obj({"path": {"type": "string"}, "format": {"type": "string"},
@@ -959,7 +1179,9 @@ TOOLS = [
            "overwrite": {"type": "boolean", "default": False},
            "profile": {"type": "string"},
            "fast": {"type": "boolean", "default": False},
-           "fast_size": {"type": "integer", "minimum": 1, "maximum": 100000}},
+           "fast_size": {"type": "integer", "minimum": 1, "maximum": 100000},
+           "render_intent": {"type": "string", "enum": ["display", "scene_linear"],
+                             "default": "display"}},
           ["path"]), t_export),
     ("art_get_history", "The edit history of the visible image, oldest first, with the "
      "current entry marked. Each entry is one change (e.g. an Exposure adjustment).",
@@ -1048,7 +1270,15 @@ def t_sample_spots(a):
         args = ["sample-spots", sz, space] + coords
         if stage != "source":
             args += ["--stage", stage]
-        return [text(json.dumps(run_cmd(*args), ensure_ascii=False, indent=1))]
+        reply = run_cmd(*args)
+        if isinstance(reply, dict) and isinstance(reply.get("spots"), list):
+            reply = dict(reply)
+            reply["size"] = sz
+            reply["spots"] = [
+                {**spot_data, "size": sz} if isinstance(spot_data, dict) else {"value": spot_data, "size": sz}
+                for spot_data in reply["spots"]
+            ]
+        return [text(json.dumps(reply, ensure_ascii=False, indent=1))]
     merged = [None] * len(spots)
     base_reply = None
     for sz, entries in groups.items():
@@ -1099,8 +1329,10 @@ def _parse_region(region):
 
 def t_stage_stats(a):
     stage = a.get("stage", "converted")
-    if stage != "converted":
-        raise ArtError("`stage` must be 'converted'")
+    if stage not in ("converted", "projection_input", "projected"):
+        raise ArtError("`stage` must be 'converted', 'projection_input', or 'projected'")
+    if stage in ("projection_input", "projected"):
+        _require_pp_capability("stage-stats stage %r" % stage, stage=stage)
     bins = a.get("bins", 256)
     if not _is_int(bins) or not (2 <= bins <= 1024):
         raise ArtError("`bins` must be an integer from 2 to 1024")
@@ -1116,12 +1348,158 @@ def t_stage_stats(a):
         args += ["--region", _parse_region(region)]
     preview_path = a.get("preview_path")
     if preview_path is not None:
+        if stage != "converted":
+            raise ArtError("`preview_path` is only supported for stage 'converted'")
         if not _is_fully_qualified_path(preview_path):
             raise ArtError("`preview_path` must be an absolute path")
         args += ["--preview", preview_path]
     if overwrite:
         args.append("--overwrite")
     return [text(json.dumps(run_cmd(*args), ensure_ascii=False, indent=1))]
+
+
+def t_list_print_stocks(a):
+    return [text(json.dumps(run_cmd("list-print-stocks"), ensure_ascii=False, indent=1))]
+
+
+def _is_unc_or_device(raw):
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return True
+    if raw.startswith(("\\\\", "//")):
+        return True
+    lower = raw.lower()
+    return lower.startswith("file://") and not lower.startswith("file:///")
+
+
+def _authorized_stock_roots(active_image=None):
+    candidates = []
+    for entry in os.environ.get("ART_PRINT_STOCK_ROOTS", "").split(os.pathsep):
+        if entry.strip():
+            candidates.append(entry.strip())
+    if os.environ.get("ART_PRINT_STOCKS_DIR", "").strip():
+        candidates.append(os.environ["ART_PRINT_STOCKS_DIR"].strip())
+    if os.environ.get("ART_DATA_DIR", "").strip():
+        candidates.append(os.path.join(os.environ["ART_DATA_DIR"].strip(), "print_stocks"))
+    if active_image:
+        candidates.append(os.path.dirname(active_image))
+    roots = []
+    for cand in candidates:
+        if _is_unc_or_device(cand):
+            continue
+        try:
+            canon = os.path.realpath(cand)
+        except OSError:
+            continue
+        if not _is_unc_or_device(canon):
+            roots.append(os.path.normcase(canon))
+    return roots
+
+
+def _attached_stock_files():
+    """Canonical exact-file grants from ART_PRINT_STOCK_ATTACHED (never widened to parent dirs)."""
+    files = []
+    seen = set()
+    for item in os.environ.get("ART_PRINT_STOCK_ATTACHED", "").split(os.pathsep):
+        raw = item.strip()
+        if not raw or _is_unc_or_device(raw):
+            continue
+        try:
+            canon = os.path.realpath(raw, strict=True)
+        except OSError:
+            continue
+        if _is_unc_or_device(canon):
+            continue
+        norm = os.path.normcase(canon)
+        if norm not in seen:
+            seen.add(norm)
+            files.append(canon)
+    return files
+
+
+def _attached_stock_paths():
+    return {os.path.normcase(p) for p in _attached_stock_files()}
+
+
+def _is_within_any_root(norm_canon, roots):
+    for root in roots:
+        try:
+            if os.path.commonpath([norm_canon, root]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def t_validate_print_stock(a):
+    path = a.get("path")
+    if _is_unc_or_device(path):
+        raise ArtError("access denied: UNC/network/device print stock path is not allowed")
+    if not _is_fully_qualified_path(path):
+        raise ArtError("`path` must be an absolute path")
+    image_arg = a.get("image")
+    active_image = None
+    if image_arg is not None:
+        if _is_unc_or_device(image_arg):
+            raise ArtError("access denied: UNC/network/device image path is not allowed")
+        if not _is_fully_qualified_path(image_arg):
+            raise ArtError("`image` must be an absolute path")
+        try:
+            active_image = os.path.realpath(image_arg)
+        except OSError as e:
+            raise ArtError("cannot resolve image path %s: %s" % (image_arg, e))
+        if _is_unc_or_device(active_image):
+            raise ArtError("access denied: canonical image path is a disallowed UNC/network path")
+    try:
+        if os.path.islink(path) and _is_unc_or_device(os.readlink(path)):
+            raise ArtError("access denied: print stock symlink points to a disallowed UNC/network path")
+    except OSError:
+        pass
+    try:
+        canonical = os.path.realpath(path, strict=True)
+    except FileNotFoundError:
+        raise ArtError("print stock file does not exist: %s" % path)
+    except OSError as e:
+        raise ArtError("cannot resolve print stock path %s: %s" % (path, e))
+    if _is_unc_or_device(canonical):
+        raise ArtError("access denied: canonical print stock path is a disallowed UNC/network path")
+    try:
+        st = os.stat(canonical)
+    except OSError as e:
+        raise ArtError("cannot stat print stock path %s: %s" % (canonical, e))
+    if not stat.S_ISREG(st.st_mode):
+        raise ArtError("print stock path is not a regular file: %s" % canonical)
+    attached_files = _attached_stock_files()
+    attached_norm = {os.path.normcase(p) for p in attached_files}
+    norm_canon = os.path.normcase(canonical)
+    if norm_canon not in attached_norm:
+        allowed = _is_within_any_root(norm_canon, _authorized_stock_roots(active_image=active_image))
+        if not allowed and active_image is None:
+            # Resolve deterministic active visible image (first tab only) from ART.
+            try:
+                files = run_cmd("get-files")
+            except ArtError:
+                files = None
+            if isinstance(files, list) and files and isinstance(files[0], str) and not _is_unc_or_device(files[0]):
+                try:
+                    cand_img = os.path.realpath(files[0])
+                except OSError:
+                    cand_img = None
+                if cand_img and not _is_unc_or_device(cand_img):
+                    active_image = cand_img
+                    allowed = _is_within_any_root(
+                        norm_canon, _authorized_stock_roots(active_image=active_image)
+                    )
+        if not allowed:
+            raise ArtError(
+                "access denied: print stock path %s is outside authorized roots "
+                "(set ART_PRINT_STOCK_ROOTS, attach the file, or pass image)" % canonical
+            )
+    cmd_args = ["validate-print-stock", canonical]
+    if active_image:
+        cmd_args += ["--image", active_image]
+    for att in attached_files:
+        cmd_args += ["--attach", att]
+    return [text(json.dumps(run_cmd(*cmd_args), ensure_ascii=False, indent=1))]
 
 
 def t_queue_start(a):
@@ -1152,13 +1530,16 @@ _FORK_TOOLS = [
                      "default": "source"}}, ["spots"]),
      t_sample_spots),
     ("art_stage_stats", "Whole-image float statistics, clipping/headroom fractions "
-     "(negative_frac, above_one_frac, floor_hit_frac, any_above_one_frac, all_above_one_frac, "
-     "pre_tone_any_above_one_frac, pre_tone_all_above_one_frac) and histogram of a pipeline stage "
-     "(server backend only). stage: 'converted' (default); bins: 2..1024 (default 256); "
-     "maxsize: longest edge downscale or 0 for full resolution; region: optional [x0,y0,x1,y1] "
-     "fractions in 0..1; preview_path: optional absolute path for a diagnostic JPEG "
-     "(existing file is not replaced unless overwrite is true).",
-     _obj({"stage": {"type": "string", "enum": ["converted"], "default": "converted"},
+     "(negative_frac, above_one_frac, any_above_one_frac, all_above_one_frac; plus "
+     "floor_hit_frac / pre_tone_* for 'converted' or domain / working_profile / "
+     "underflow_count / overflow_count / projection_metrics for 'projection_input' and "
+     "'projected') and histogram of a pipeline stage (server backend only). "
+     "stage: 'converted' (default), 'projection_input', or 'projected'; "
+     "bins: 2..1024 (default 256); maxsize: longest edge downscale or 0 for full resolution; "
+     "region: optional [x0,y0,x1,y1] fractions in 0..1; preview_path: optional absolute path "
+     "for a diagnostic JPEG ('converted' only; existing file is not replaced unless overwrite is true).",
+     _obj({"stage": {"type": "string", "enum": ["converted", "projection_input", "projected"],
+                     "default": "converted"},
            "bins": {"type": "integer", "minimum": 2, "maximum": 1024, "default": 256},
            "maxsize": {"type": "integer", "minimum": 0, "default": 0},
            "region": {"type": "array", "minItems": 4, "maxItems": 4,
@@ -1166,6 +1547,13 @@ _FORK_TOOLS = [
            "preview_path": {"type": "string"},
            "overwrite": {"type": "boolean", "default": False}}),
      t_stage_stats),
+    ("art_list_print_stocks", "List built-in Stage 3 Print Projection stocks with id, name, "
+     "medium, available flag, views, default_view, sha256 digest, license and attribution.",
+     _obj({}), t_list_print_stocks),
+    ("art_validate_print_stock", "Validate a custom art.print-stock v1 JSON file at absolute "
+     "`path` (optionally scoped to an active `image` folder) and return its metadata and "
+     "lowercase sha256 digest for [Print Projection] StockSHA256.",
+     _obj({"path": {"type": "string"}, "image": {"type": "string"}}, ["path"]), t_validate_print_stock),
     ("art_queue_start", "Start ART's batch export queue (GUI backend only). Returns JSON "
      "with running and already_running flags.",
      _obj({}), t_queue_start),

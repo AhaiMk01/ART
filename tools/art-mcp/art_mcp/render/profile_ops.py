@@ -307,6 +307,20 @@ def edit_one(
     raw_edits: list[RawEdit] | None,
     full: bool,
 ) -> EditResult:
+    touches_pp = (isinstance(adjustments, dict) and adjustments.get("print_projection") is not None) or any(
+        e.group == "Print Projection" for e in (raw_edits or ())
+    )
+    if touches_pp:
+        pp_target: str | None = None
+        if isinstance(adjustments, dict) and isinstance(adjustments.get("print_projection"), dict):
+            raw_target = adjustments["print_projection"].get("target")
+            if isinstance(raw_target, str):
+                pp_target = raw_target
+        else:
+            for e in raw_edits or ():
+                if e.group == "Print Projection" and e.key == "Target":
+                    pp_target = e.value
+        session.require_print_projection(target=pp_target)
     with session.image(path) as wp:
         def frame() -> tuple[int, int]:
             whole = session.whole_frame(wp)

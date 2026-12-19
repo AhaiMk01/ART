@@ -67,6 +67,12 @@ def build_export(p: Parser) -> None:
     )
     p.add_argument("--quality", type=int, metavar="1..100", help="jpeg only")
     p.add_argument("--bit-depth", choices=("8", "16", "16f", "32"), help="png 8|16, tiff 8|16|16f|32")
+    p.add_argument(
+        "--intent",
+        choices=("display", "scene_linear"),
+        default="display",
+        help="render intent: display (default) or scene_linear (float32 TIFF + (none) output profile)",
+    )
     p.add_argument("--write-profile", action="store_true", help="also write the .arp beside it")
     p.add_argument("--profile-name", choices=("output", "source"), default="output", help="name of that .arp")
     p.add_argument("--overwrite", action="store_true", help="replace existing files")
@@ -97,11 +103,40 @@ def run_export(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         raise Failure(f"can't create the folder for --out: {e}", code="not_found") from e
     result = call(
         lambda: export_ops.export_image(
-            session, a.path, a.out, format, a.quality, a.bit_depth, a.write_profile, a.profile_name, a.overwrite
+            session,
+            a.path,
+            a.out,
+            format,
+            a.quality,
+            a.bit_depth,
+            a.write_profile,
+            a.profile_name,
+            a.overwrite,
+            a.intent,
         ),
         a.path,
     )
-    out: dict[str, Any] = {"exported": prune({"file": shown(result.path), "profile": shown(result.profile_path)})}
+    exported_info: dict[str, Any] = {
+        "file": shown(result.path),
+        "profile": shown(result.profile_path),
+        "render_intent": result.render_intent,
+        "requested_drt": result.requested_drt or None,
+        "effective_drt": result.effective_drt,
+        "actual_view": result.actual_view or None,
+        "stock_sha256": result.stock_sha256 or None,
+        "standards_sha256": result.standards_sha256 or None,
+        "model_type": result.model_type or None,
+        "quality": result.quality or None,
+        "working_profile": result.working_profile or None,
+        "output_profile": result.output_profile or None,
+        "gamut_compressor_active": result.gamut_compressor_active,
+        "gamut_compressed": result.gamut_compressed,
+        "gamut_affected_frac": result.gamut_affected_frac,
+        "gamut_path": result.gamut_path or None,
+    }
+    if result.suppressed_tools:
+        exported_info["suppressed_tools"] = result.suppressed_tools
+    out: dict[str, Any] = {"exported": prune(exported_info)}
     if result.warnings:
         out["warnings"] = result.warnings
     return out
@@ -118,11 +153,11 @@ def export_many(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     except OSError as e:
         raise Failure(f"can't create --out-dir: {e}", code="not_found") from e
     session = ctx.session()
-    format = a.format or "jpeg"
+    format = a.format or ("tiff" if a.intent == "scene_linear" else "jpeg")
     result = call(
         lambda: export_ops.export_batch(
             session, [BatchItem(path=p) for p in a.paths], a.out_dir, format, a.quality, a.bit_depth, a.name,
-            a.write_profile, a.profile_name, a.overwrite, on_progress=progress("export"),
+            a.write_profile, a.profile_name, a.overwrite, on_progress=progress("export"), render_intent=a.intent,
         )
     )  # fmt: skip
     _, label = image_labels(a.paths)
