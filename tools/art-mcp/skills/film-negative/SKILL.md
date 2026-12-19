@@ -1,6 +1,6 @@
 ---
 name: film-negative
-description: Convert camera-captured or scanned colour-negative frames and rolls in ART with physical NamiColor, with or without visible film base, ICC/DCP profiles, or ColorChecker calibration. Use shared capture conditions to estimate conversion, adapt individual scenes, and assess the rendered result.
+description: Convert colour-negative frames and rolls digitized with a film scanner or with a camera over white or RGB LED light in ART with physical NamiColor, with or without visible film base, ICC/DCP profiles, or ColorChecker calibration. Use shared capture conditions to estimate conversion, adapt individual scenes, and assess the rendered result.
 ---
 
 # Converting colour negatives
@@ -31,6 +31,17 @@ For a whole roll, keep images out of main context where possible: prefer one con
 Confirm that previews arrive as viewable images before using them as evidence ("Viewing previews" in [reference.md](reference.md)). Inspect each frame's orientation and picture boundaries before estimation; derive geometry per frame and verify all four edges in an enlarged crop of the final render ("Per-frame geometry" in [reference.md](reference.md)).
 
 Turn off ART's default tone-curve histogram matching (`tone_curve.histogram_matching=false`) before judging any positive. Keep the diagnostic viewing response consistent during fitting.
+
+## Capture source
+
+Every source ends at the same point: three linear band transmissions entering `-log10`, followed by Workflow A. The sources differ in how well the three bands are separated before the logarithm; a density matrix after the logarithm cannot undo mixing that happened before it. Settle the source before fitting (file type and metadata, the frames supplied, or ask the user when the files do not say), and name it in the fit's `--basis` and in the slope record. Details and commands are in "Capture sources and RGB LED capture" in [reference.md](reference.md).
+
+- **Film scanner** (TIFF): a positive-mode scan of the negative with a known transfer and the scanner software's colour management, inversion and local corrections off. Use `color_space=input` with the transfer recipes above. The scanner's band separation is assumed, not measured; report processing you cannot rule out.
+- **Camera with white light** (RAW): each camera channel integrates a wide band, so a channel density is not one dye's density, and frames of the bare light cannot separate what the camera's filters merged. Convert the RAW directly; `working` and `input` are both estimates. Saturated colours carry the uncertainty; a density `Matrix` needs chart calibration (Workflow B) or, as an empirical mask, validation on reserved materials (step 2 of Workflow A).
+- **Camera with an RGB LED, one exposure with all LEDs on**: each camera channel is a linear mix of the three LED bands. Given three bare single-LED frames, `scripts/rgb_led_capture.py icc` writes an input profile that separates the bands before the logarithm (`color_space=working`). Without those frames, convert as for white light in `color_space=input`, name the basis light as unseparated, and report that band mixing is uncorrected.
+- **Camera with an RGB LED, three exposures with one LED each**: `scripts/rgb_led_capture.py merge` builds one linear float TIFF from the three, converted with the linear-scan recipe (`color_space=input`).
+
+The separation comes only from frames of the bare light. Never fit it to pictures, neutrals or a chart, and never tune it to improve a render. It transfers to the roll only when the bare frames and the roll frames pass through one recorded raw recipe and each LED keeps one exposure for the whole roll. Slopes, priors and presets belong to one setup and basis; a white-light slope says nothing about an RGB LED roll, and neither does a slope from another light or camera. Both RGB LED routes are untested on real rolls and stay on Workflow A with identity `Matrix`: report their results as provisional.
 
 ## Workflow A: Uncalibrated roll conversion (primary path)
 

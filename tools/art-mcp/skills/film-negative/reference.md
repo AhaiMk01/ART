@@ -375,6 +375,204 @@ Label every quoted number with its stage, space, transfer, and unit:
 - Live server `image_stats` measures the 8-bit preview only; use Render server
   for `stage: "converted"`.
 
+## Capture sources and RGB LED capture
+
+What a camera channel `c` records through film is a sum over the light's bands
+`j`:
+
+```
+y_c = sum_j A_cj * t_j        A_cj = camera channel c's reading of bare band j
+```
+
+`t_j` is the film's transmission in band `j`, the quantity `-log10` needs.
+`log(y_c)` is a log of a sum, so a matrix on densities cannot take the bands
+apart: the separation has to act on linear values. The sources differ in `A`:
+
+| Source | `A` | Before the logarithm |
+|---|---|---|
+| Film scanner | assumed close to diagonal; the scanner's own bands, not measured here | nothing |
+| Camera + RGB LED, one LED per exposure | diagonal by construction: the other LEDs are off | pick one camera channel per exposure (`merge`) |
+| Camera + RGB LED, all LEDs on | full 3x3, measured from three bare single-LED frames | `t = inv(A) y` (`icc`) |
+| Camera + white light | the bands are the camera's own wide filters; frames of the bare light do not isolate them | nothing in this skill (it would take spectral data of camera, light and dyes) |
+
+A scanner file fits its row when it is a positive-mode scan of the negative
+with a known transfer and the scanner software's colour management, inversion
+and local corrections off. What the file type alone cannot show (a colour
+matrix already applied, broad filters) is reported as unknown.
+
+A separation is exact for single-wavelength bands, a linear sensor, LEDs that
+add up and no offset. A real LED has width, and dye absorption and sensor
+response change across it, so a residual remains that no 3x3 removes. Dye
+overlap (one dye absorbing in another dye's band) is a property of the film,
+not of the capture: the density `Matrix` approximates that, from chart
+calibration or as an empirical mask validated on reserved materials.
+
+Both RGB LED routes run on Workflow A with identity `Matrix` and
+`ColorMatrix`. A custom density matrix is not supported on them yet: its
+binding does not record the separation, and `calibrate_film.py` writes
+`color_space=0` (which bypasses the profile) and does not read the merged
+float TIFF.
+
+No RGB LED roll has been converted with this skill. Checked so far: the script
+on synthetic data, and on one real raw that ART applies the profile's matrix
+to within its fixed-point rounding (about `2e-5`) and carries negative
+separated values through the working conversion. The editor's preview and
+detail views were not run. Report the first roll from a new setup as
+provisional, and ask for both capture modes of a few frames when the user can
+shoot them: one-LED exposures are the reference an all-on separation is
+checked against.
+
+### One raw recipe for the bare frames and the roll
+
+Bare frames stand for the roll only if both pass through the same raw
+processing and the same light. Anything that scales one channel, one region or
+one frame by itself changes `A` between measurement and use, and the check in
+step 3 below cannot see it (it confirms the profile is applied, not that `A`
+is right). Fix one recipe, apply it unchanged to every bare frame and every
+roll frame, and keep it with the setup's files:
+
+- white balance `CustomMult` `1;1;1`, `[Exposure] HLRecovery=Off`,
+  `[RAW] PreExposure` and raw black/white points untouched, the same demosaic
+  and CA setting, `[Spot Removal] Enabled=false`, no crop or geometry edit on
+  frames that are measured or exported for merging;
+- flat-field: the same `FlatFieldFile` for every frame or none, with
+  `FlatFieldAutoClipControl=false` (it scales each image from its own maxima);
+- no clipped channel in any bare frame;
+- an offset is not removable afterwards: `y = A t + d` gives `t + M d`, and a
+  profile has no constant term. ART removes the sensor black level; ambient and
+  stray light have to be excluded at capture. A frame with the light off at
+  the roll's exposure shows what is left, to compare with the densest film
+  reading. The script takes no `dark` value for this reason.
+
+A setup is one light, one camera and lens position, one raw recipe and one
+set of LED exposures. Give it a name that no other setup shares (`"setup"` in
+the measurements, `--setup` for `merge`); that name is the `light` of the
+basis.
+
+### One exposure, all LEDs on
+
+Frames needed, without film: the red LED alone, the green LED alone, the blue
+LED alone. Their shutter times may differ from each other and from the roll:
+only the ratios inside each frame matter. A bare all-on frame at the roll's
+light setting is optional and sets unity.
+
+1. Open the three (or four) frames with the raw recipe and
+   `[Color Management] InputProfile=(none)`. Read an unclipped central square
+   of each (up to 256 pixels a side) with
+   `sample_spots(stage="source", space="input")`.
+2. Write the readings to a measurements file and run the script. Keep the
+   three files in the setup's own folder: one setup serves many rolls.
+   ```json
+   {"setup": "<camera> + <light> + <recipe>", "unit": 65535,
+    "red": [R, G, B], "green": [R, G, B], "blue": [R, G, B],
+    "all_on": [R, G, B]}
+   ```
+   ```
+   uv run scripts/rgb_led_capture.py icc rig.measurements.json --out rig.icc --json rig.report.json
+   ```
+3. Apply the report's `set` values to every frame of the roll on top of the
+   raw recipe. `InputProfile` must be the `file:///...` URI the report prints:
+   ART resolves the stored value as a URI, and a plain `file:C:/...` silently
+   falls back to the camera matrix. Confirm on one frame that
+   `sample_spots(stage="source", space="working")` equals `matrix @` the
+   `space="input"` reading, on a spot whose three separated values are well
+   above zero (a spot mean never reads below one code). Repeat the check after
+   the sidecars have been saved and reopened, before any batch: a profile ART
+   cannot find is replaced by the camera matrix without an error.
+4. Continue with Workflow A on `space="working"` samples, passing the report's
+   `basis` to `pooled_fit.py --basis`.
+
+The profile is a carrier for a signed matrix, valid in ART. Its colorants can
+be negative, which the ICC specification does not allow; do not hand it to
+other software as a camera profile, and never clamp it.
+
+Reading the report:
+
+- `leak[c][j]`: camera channel `c`'s reading of LED `j` relative to LED `j`'s
+  own channel. This is the mixing the profile removes.
+- `condition_number`: the worst-case sensitivity of the solve. `noise_gain`:
+  per band, what the separation would do to noise if the three camera channels
+  had equal independent noise. Neither is a noise measurement; the spread of
+  repeat readings is.
+- `unity` and `led_scale`: what a separated value of 1 stands for. `led_scale`
+  moves with the single-LED shutter times as much as with the LED drive, so
+  its values mean nothing by themselves. Any positive all-on reading is
+  reproduced exactly by three independent columns, so the all-on frame sets
+  unity and does not test that the LEDs add up; a bare two-LED frame or the
+  paired one-LED exposures do.
+
+A separated value can fall to zero or below where one band is very dense and a
+neighbour is bright; ART clamps it at `TransmissionFloor` per pixel. Floor hits
+(`floor_hit_frac` at `stage: "converted"`, `max_size=0`) have several causes:
+real density, noise the separation amplifies, a leftover offset, band width, a
+wrong or unapplied profile. Repeats and paired one-LED exposures tell them
+apart; say which were available. Never raise `flare` or edit the matrix to
+hide them.
+
+The profile is one matrix for the whole frame. Read each bare single-LED frame
+at the centre and toward the corners as well. Channel ratios that change with
+position mean one matrix does not hold across the gate. LED levels that fall
+off differently from each other mean the light's colour changes across the
+gate, which a flat-field from the all-on frame (it equalizes only their sum)
+does not remove. Report either with its measured size against repeat readings.
+
+### Three exposures, one LED each
+
+Frames needed per negative: one exposure under each LED with film and camera
+unmoved.
+
+1. Open the three exposures with the raw recipe, `InputProfile=(none)`,
+   `OutputProfile=(none)` and `[Film Negative]` disabled. A raw flat-field, if
+   used, is the bare frame of the same LED for every negative. Export each with
+   `render_intent="scene_linear"` (32-bit float TIFF).
+2. Merge:
+   ```
+   uv run scripts/rgb_led_capture.py merge --r R.tif --g G.tif --b B.tif --out <frame>.tif --setup "<setup>" --json <frame>.report.json
+   ```
+   `--channels` names the camera channel read from each exposure (default
+   `R,G,B`); choose another only when the bare frames show a different channel
+   reads that LED more strongly.
+3. Apply the report's `set` values to the merged TIFF (the linear-scan recipe)
+   and continue with Workflow A on `space="input"` samples, passing the
+   report's `basis` to `pooled_fit.py --basis`. If `art-axi open` exits without
+   output on the merged TIFF, run `art-axi server start` first. ART reads
+   negative values in a float TIFF as zero.
+
+Each band keeps the level of its own exposure: the merged value is `b_j * t_j`
+with `b_j` the bare level of LED `j`. A `b_j` that is the same for every frame
+goes into the fit's channel offsets. One that changes between frames does not:
+doubling only the blue exposure of one frame moves its blue density by `0.301`,
+and the fit reads that as scene colour. Keep shutter, aperture, ISO and drive
+of each LED fixed for the roll and record them with the setup; a frame that
+needs more exposure gets the same factor on all three, which the capture
+exposure normalization below handles. With a bare frame of each LED at those
+settings, pass `--bare R,G,B` (the read channel's level in each, read as in
+step 1 above) so unity is the bare light. Without it the bands are relative:
+`flare` and floor values are then in each band's own units, and the result is
+not an absolute transmission.
+
+`shift_to_green` measures the whole-pixel shift of the red and blue bands
+against green in five windows (centre and four quadrants) on the image's own
+edges. `agreed` is true only when at least two windows have edges and all of
+them give the same shift:
+
+- agreed and zero: the triplet is still.
+- agreed and not zero: film or camera moved. Reshoot when possible; otherwise
+  `--align` applies the shift and trims the frame. Keep the unaligned merge and
+  compare enlarged crops at the centre and corners of both.
+- not agreed: there is no measurement, and `--align` refuses. The frame may be
+  smooth, hold a repeating pattern, or be displaced differently across the
+  field (rotation, film curl, lateral chromatic aberration). Look at enlarged
+  crops across the field; pass `--red-shift=DY,DX` / `--blue-shift=DY,DX` only
+  for a shift that is visibly the same everywhere.
+
+A correlation always has a highest point, so a single window's shift proves
+nothing, and a move by whole periods of a repeating pattern is invisible.
+
+On a conventional Bayer sensor with the default channels, the red and blue
+bands come from a quarter of the sites and green from half; the demosaic
+interpolates the rest.
+
 ## Capture exposure normalization
 
 For linear, black-level-corrected, unclipped input under a shared digitization
@@ -499,6 +697,13 @@ An entry with the same film, camera, light, and basis is a preset (`--slopes`).
 Otherwise the nearest entries with the same camera, light, and basis give the
 prior (`--prior kR,kB,sd`), or `1,1,0.15` when none match. Ask the user before
 appending a newly set roll slope.
+
+For an RGB LED roll, record the `basis` object `rgb_led_capture.py` reports
+(the setup's name, capture mode, and the separation profile's digest or the
+channels read) as the entry's `light` and `basis`. Entries from white light,
+from a scanner, from another setup, or from the other RGB capture mode do not
+match it. An all-on roll converted without a separation is its own basis: name
+its light `<setup>, unseparated`.
 
 ## Physical ColorChecker calibration (optional upgrade)
 
