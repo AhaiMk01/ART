@@ -25,6 +25,7 @@
 #include "iccmatrices.h"
 #include "iccstore.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "rtengine.h"
 #include "settings.h"
 #include <glibmm.h>
@@ -147,11 +148,103 @@ bool dest_black_point_is_zero(cmsHPROFILE prof, int intent)
     return ret;
 }
 
+bool isValidRgbOutputProfile(cmsHPROFILE prof)
+{
+    if (!prof) {
+        return false;
+    }
+    if (cmsGetColorSpace(prof) != cmsSigRgbData) {
+        return false;
+    }
+    const cmsProfileClassSignature cls = cmsGetDeviceClass(prof);
+    return cls == cmsSigDisplayClass || cls == cmsSigOutputClass ||
+           cls == cmsSigInputClass || cls == cmsSigColorSpaceClass;
+}
+
+bool isProvablySRGBEquivalent(cmsHPROFILE prof, cmsHPROFILE srgbProf)
+{
+    if (!prof) {
+        return false;
+    }
+    if (srgbProf && prof == srgbProf) {
+        return true;
+    }
+    if (cmsGetColorSpace(prof) != cmsSigRgbData) {
+        return false;
+    }
+    Mat33<float> m;
+    float g = 0.f, s = 0.f;
+    if (!ICCStore::getProfileMatrix(prof, m) ||
+        !ICCStore::getProfileParametricTRC(prof, g, s)) {
+        return false;
+    }
+    if (std::abs(g - 2.4f) > 1e-2f || std::abs(s - 12.9231f) > 0.1f) {
+        return false;
+    }
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            if (std::abs(m[r][c] - xyz_sRGB[r][c]) > 2e-3f) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline uint64_t copyAndClampWithGamut(Imagefloat *src, unsigned char *dst,
+                                      const DestGamutCompressor &dgc,
+                                      bool multiThread)
+{
+    src->setMode(Imagefloat::Mode::RGB, multiThread);
+    src->syncCpu();
+
+    const int W = src->getWidth();
+    const int H = src->getHeight();
+    uint64_t affected = 0;
+
+#ifdef _OPENMP
+#pragma omp parallel if (multiThread)
+#endif
+    {
+        uint64_t locAffected = 0;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+        for (int i = 0; i < H; ++i) {
+            const float *rr = src->r.ptrs[i];
+            const float *rg = src->g.ptrs[i];
+            const float *rb = src->b.ptrs[i];
+
+            int ix = i * 3 * W;
+            for (int j = 0; j < W; ++j) {
+                const float inW[3] = {rr[j] / 65535.f, rg[j] / 65535.f,
+                                      rb[j] / 65535.f};
+                float c[3];
+                if (dgc.mapWorkingToDest(inW, c)) {
+                    ++locAffected;
+                }
+                dst[ix++] = uint16ToUint8Rounded(
+                    Color::gamma2curve[CLIP(c[0] * 65535.f)]);
+                dst[ix++] = uint16ToUint8Rounded(
+                    Color::gamma2curve[CLIP(c[1] * 65535.f)]);
+                dst[ix++] = uint16ToUint8Rounded(
+                    Color::gamma2curve[CLIP(c[2] * 65535.f)]);
+            }
+        }
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+        affected += locAffected;
+    }
+    return affected;
+}
+
 class ARTOutputProfile {
 public:
     ARTOutputProfile(cmsHPROFILE prof,
                      const procparams::ColorManagementParams &icm,
-                     const Glib::ustring &colorspace, int lutsz)
+                     const Glib::ustring &colorspace, int lutsz,
+                     bool usePrintGamutComp = false)
         : mode_(MODE_INVALID), tc_(nullptr), lutsz_(lutsz),
           factor_(float(lutsz - 1))
     {
@@ -181,7 +274,11 @@ public:
                     mode_ = MODE_INVALID;
                 }
             }
-            matrix_ = dot_product(mi, ws);
+            if (usePrintGamutComp && dgc_.init(prof, icm, colorspace)) {
+                matrix_ = dgc_.workToDestMatrix();
+            } else {
+                matrix_ = dot_product(mi, ws);
+            }
         }
         if (mode_ != MODE_INVALID && lutsz_ > 0) {
             compute_lut();
@@ -205,49 +302,71 @@ public:
     }
 
     const Mat33<float> &matrix() const { return matrix_; }
+    bool gamutCompressorActive() const { return dgc_.valid(); }
 
-    void operator()(const Imagefloat *src, Imagefloat *dst, bool multiThread)
+    uint64_t operator()(const Imagefloat *src, Imagefloat *dst,
+                        bool multiThread)
     {
         const int W = src->getWidth();
         const int H = src->getHeight();
+        uint64_t affected = 0;
 
 #ifdef _OPENMP
-#pragma omp parallel for if (multiThread)
+#pragma omp parallel if (multiThread)
 #endif
-        for (int y = 0; y < H; ++y) {
+        {
+            uint64_t locAffected = 0;
             Vec3<float> rgb;
-            for (int x = 0; x < W; ++x) {
-                rgb[0] = src->r(y, x) / 65535.f;
-                rgb[1] = src->g(y, x) / 65535.f;
-                rgb[2] = src->b(y, x) / 65535.f;
+#ifdef _OPENMP
+#pragma omp for
+#endif
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    rgb[0] = src->r(y, x) / 65535.f;
+                    rgb[1] = src->g(y, x) / 65535.f;
+                    rgb[2] = src->b(y, x) / 65535.f;
 
-                rgb = dot_product(matrix_, rgb);
-
-                for (int i = 0; i < 3; ++i) {
-                    if (lutsz_ > 0 && rgb[i] <= 1.f) {
-                        rgb[i] = lut_[rgb[i] * factor_];
-                    } else {
-                        rgb[i] = eval(rgb[i]);
+                    rgb = dot_product(matrix_, rgb);
+                    if (dgc_.valid() &&
+                        dgc_.mapLinearDest(rgb[0], rgb[1], rgb[2])) {
+                        ++locAffected;
                     }
-                }
 
-                dst->r(y, x) = rgb[0] * 65535.f;
-                dst->g(y, x) = rgb[1] * 65535.f;
-                dst->b(y, x) = rgb[2] * 65535.f;
+                    for (int i = 0; i < 3; ++i) {
+                        if (lutsz_ > 0 && rgb[i] <= 1.f) {
+                            rgb[i] = lut_[rgb[i] * factor_];
+                        } else {
+                            rgb[i] = eval(rgb[i]);
+                        }
+                    }
+
+                    dst->r(y, x) = rgb[0] * 65535.f;
+                    dst->g(y, x) = rgb[1] * 65535.f;
+                    dst->b(y, x) = rgb[2] * 65535.f;
+                }
             }
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+            affected += locAffected;
         }
+        return affected;
     }
 
-    void operator()(const float *src, float *dst, int W)
+    uint64_t operator()(const float *src, float *dst, int W)
     {
         Vec3<float> rgb;
         const int W3 = W * 3;
+        uint64_t affected = 0;
         for (int x = 0; x < W3; x += 3) {
             rgb[0] = src[x];
             rgb[1] = src[x + 1];
             rgb[2] = src[x + 2];
 
             rgb = dot_product(matrix_, rgb);
+            if (dgc_.valid() && dgc_.mapLinearDest(rgb[0], rgb[1], rgb[2])) {
+                ++affected;
+            }
 
             for (int i = 0; i < 3; ++i) {
                 if (lutsz_ > 0 && rgb[i] <= 1.f) {
@@ -261,6 +380,7 @@ public:
             dst[x + 1] = rgb[1];
             dst[x + 2] = rgb[2];
         }
+        return affected;
     }
 
 private:
@@ -291,6 +411,7 @@ private:
     enum Mode { MODE_INVALID, MODE_LINEAR, MODE_GAMMA, MODE_HLG, MODE_PQ };
     Mode mode_;
     Mat33<float> matrix_;
+    DestGamutCompressor dgc_;
     cmsToneCurve *tc_;
     const int lutsz_;
     const float factor_;
@@ -304,13 +425,116 @@ void ImProcFunctions::rgb2monitor(Imagefloat *img, Image8 *image,
 {
     //    BENCHFUN
     Imagefloat *inimg = img;
-
-    image->allocate(img->getWidth(), img->getHeight());
+    const bool projActive = printProjectionApplied_;
 
     if (monitorTransform) {
+        // Design §4.2 / P1 B / P2 #14: With (none) output profile and active
+        // print projection on a characterized RGB monitor, target the monitor
+        // profile directly ONLY when printer soft-proofing is off and the
+        // direct matrix path implements the active monitor intent (RI_RELATIVE).
+        if (projActive && !bypass_out && !monitorSoftProofing_ &&
+            monitorIntent_ == RI_RELATIVE &&
+            params->icm.outputProfile ==
+                procparams::ColorManagementParams::NoProfileString &&
+            isValidRgbOutputProfile(monitor)) {
+            procparams::ColorManagementParams monIcm = params->icm;
+            monIcm.outputIntent = monitorIntent_;
+            monIcm.outputBPC = settings->monitorBPC;
+            ARTOutputProfile monOp(monitor, monIcm, img->colorSpace(), 256,
+                                   true);
+            if (static_cast<bool>(monOp)) {
+                img->setMode(Imagefloat::Mode::RGB, multiThread);
+                img->syncCpu();
+                float wsMat[3][3] = {};
+                if (gamutWarning) {
+                    TMatrix wsm = ICCStore::getInstance()->workingSpaceMatrix(
+                        img->colorSpace());
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            wsMat[r][c] = float(wsm[r][c]);
+                        }
+                    }
+                }
+                const int W = img->getWidth();
+                const int H = img->getHeight();
+                image->allocate(W, H);
+                unsigned char *data = image->data;
+                uint64_t affectedPixels = 0;
+#ifdef _OPENMP
+#pragma omp parallel firstprivate(img, data, W, H) if (multiThread)
+#endif
+                {
+                    uint64_t locAffected = 0;
+                    AlignedBuffer<float> pBuf(3 * W);
+                    AlignedBuffer<float> mBuf(3 * W);
+                    AlignedBuffer<float> gwBuf1;
+                    AlignedBuffer<float> gwBuf2;
+                    AlignedBuffer<float> gwSrcBuf;
+                    if (gamutWarning) {
+                        gwSrcBuf.resize(3 * W);
+                        gwBuf1.resize(3 * W);
+                        gwBuf2.resize(3 * W);
+                    }
+                    float *buffer = pBuf.data;
+                    float *outbuffer = mBuf.data;
+                    float *gwbuffer = gwSrcBuf.data;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+                    for (int i = 0; i < H; ++i) {
+                        const int ix = i * 3 * W;
+                        float *rr = img->r(i);
+                        float *rg = img->g(i);
+                        float *rb = img->b(i);
+                        if (gamutWarning) {
+                            int iy = 0;
+                            for (int j = 0; j < W; ++j) {
+                                float L, a, b;
+                                Color::rgb2lab(rr[j], rg[j], rb[j], L, a, b,
+                                               wsMat);
+                                gwbuffer[iy++] = L / 327.68f;
+                                gwbuffer[iy++] = a / 327.68f;
+                                gwbuffer[iy++] = b / 327.68f;
+                            }
+                        }
+                        int iy = 0;
+                        for (int j = 0; j < W; ++j) {
+                            buffer[iy++] = rr[j] / 65535.f;
+                            buffer[iy++] = rg[j] / 65535.f;
+                            buffer[iy++] = rb[j] / 65535.f;
+                        }
+                        locAffected += monOp(buffer, outbuffer, W);
+                        copyAndClampLine(outbuffer, data + ix, W);
+                        if (gamutWarning) {
+                            gamutWarning->markLine(image, i, gwSrcBuf.data,
+                                                   gwBuf1.data, gwBuf2.data);
+                        }
+                    }
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                    affectedPixels += locAffected;
+                }
+                const uint64_t totalPixels =
+                    static_cast<uint64_t>(W) * static_cast<uint64_t>(H);
+                printProjectionGamutCompressorActive_ =
+                    monOp.gamutCompressorActive();
+                printProjectionGamutCompressed_ = (affectedPixels > 0);
+                printProjectionGamutAffectedFrac_ =
+                    (totalPixels > 0)
+                        ? (static_cast<double>(affectedPixels) /
+                           static_cast<double>(totalPixels))
+                        : 0.0;
+                printProjectionGamutPath_ = monOp.gamutCompressorActive()
+                                                ? "matrix_radial_monitor"
+                                                : "icc_only_monitor";
+                return;
+            }
+        }
+
         std::unique_ptr<Imagefloat> del_img;
         std::unique_ptr<ARTOutputProfile> fused;
-        if (monitorFast && !bypass_out && !gamutWarning) {
+        if (monitorFast && !bypass_out && !gamutWarning && !projActive) {
             // skip the intermediate output-space image, see
             // MonitorMatrixTransform::from_linear()
             const cmsHPROFILE oprof =
@@ -329,6 +553,9 @@ void ImProcFunctions::rgb2monitor(Imagefloat *img, Image8 *image,
             // img is already in RGB mode
         } else if (!bypass_out) {
             img = rgb2out(img, params->icm);
+            if (!img) {
+                return;
+            }
             del_img.reset(img);
             img->setMode(Imagefloat::Mode::RGB, multiThread);
         } else {
@@ -340,6 +567,7 @@ void ImProcFunctions::rgb2monitor(Imagefloat *img, Image8 *image,
 
         const int W = img->getWidth();
         const int H = img->getHeight();
+        image->allocate(W, H);
         unsigned char *data = image->data;
 
         // cmsDoTransform is relatively expensive
@@ -425,6 +653,118 @@ void ImProcFunctions::rgb2monitor(Imagefloat *img, Image8 *image,
             }
         } // End of parallelization
     } else {
+        if (projActive) {
+            // P2 #14: With no monitor profile active, simulate the requested
+            // output profile first before converting to fallback sRGB display.
+            const bool hasExplicitOutput =
+                !params->icm.outputProfile.empty() &&
+                params->icm.outputProfile !=
+                    procparams::ColorManagementParams::NoICMString &&
+                params->icm.outputProfile !=
+                    procparams::ColorManagementParams::NoProfileString;
+            if (hasExplicitOutput) {
+                std::unique_ptr<Imagefloat> outImg(rgb2out(img, params->icm));
+                if (!outImg) {
+                    return;
+                }
+                outImg->setMode(Imagefloat::Mode::RGB, multiThread);
+                outImg->syncCpu();
+                const int W = outImg->getWidth();
+                const int H = outImg->getHeight();
+                cmsHPROFILE oprof = ICCStore::getInstance()->getProfile(
+                    params->icm.outputProfile);
+                cmsHPROFILE srgbProf =
+                    ICCStore::getInstance()->getsRGBProfile();
+                cmsHTRANSFORM hToSrgb = nullptr;
+                if (isValidRgbOutputProfile(oprof) && srgbProf) {
+                    cmsUInt32Number flags =
+                        cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE |
+                        cmsFLAGS_BLACKPOINTCOMPENSATION;
+                    lcmsMutex->lock();
+                    hToSrgb = cmsCreateTransform(oprof, TYPE_RGB_FLT, srgbProf,
+                                                 TYPE_RGB_FLT, RI_RELATIVE,
+                                                 flags);
+                    lcmsMutex->unlock();
+                }
+
+                if (!hToSrgb && !isProvablySRGBEquivalent(oprof, srgbProf)) {
+                    printProjectionFailed_ = true;
+                    printProjectionErrorCode_ = "invalid_output_profile";
+                    printProjectionError_ =
+                        "invalid_output_profile: failed to create output-to-sRGB "
+                        "display transform for \"" +
+                        params->icm.outputProfile.raw() + "\"";
+                    return;
+                }
+
+                image->allocate(W, H);
+                unsigned char *data = image->data;
+
+#ifdef _OPENMP
+#pragma omp parallel if (multiThread)
+#endif
+                {
+                    AlignedBuffer<float> inBuf(3 * W);
+                    AlignedBuffer<float> outBuf(3 * W);
+                    float *ib = inBuf.data;
+                    float *ob = outBuf.data;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+                    for (int i = 0; i < H; ++i) {
+                        const int ix = i * 3 * W;
+                        float *rr = outImg->r(i);
+                        float *rg = outImg->g(i);
+                        float *rb = outImg->b(i);
+                        int iy = 0;
+                        for (int j = 0; j < W; ++j) {
+                            ib[iy++] = rr[j] / 65535.f;
+                            ib[iy++] = rg[j] / 65535.f;
+                            ib[iy++] = rb[j] / 65535.f;
+                        }
+                        if (hToSrgb) {
+                            cmsDoTransform(hToSrgb, ib, ob, W);
+                            copyAndClampLine(ob, data + ix, W);
+                        } else {
+                            copyAndClampLine(ib, data + ix, W);
+                        }
+                    }
+                }
+                if (hToSrgb) {
+                    cmsDeleteTransform(hToSrgb);
+                }
+                return;
+            }
+
+            double md[3][3], ws[3][3];
+            TMatrix wsm =
+                ICCStore::getInstance()->workingSpaceMatrix(img->colorSpace());
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    md[r][c] = static_cast<double>(xyz_sRGB[r][c]);
+                    ws[r][c] = static_cast<double>(wsm[r][c]);
+                }
+            }
+            DestGamutCompressor dgc;
+            if (dgc.initMatrix(md, ws)) {
+                image->allocate(img->getWidth(), img->getHeight());
+                const uint64_t affectedPixels =
+                    copyAndClampWithGamut(img, image->data, dgc, multiThread);
+                const uint64_t totalPixels =
+                    static_cast<uint64_t>(img->getWidth()) *
+                    static_cast<uint64_t>(img->getHeight());
+                printProjectionGamutCompressorActive_ = true;
+                printProjectionGamutCompressed_ = (affectedPixels > 0);
+                printProjectionGamutAffectedFrac_ =
+                    (totalPixels > 0)
+                        ? (static_cast<double>(affectedPixels) /
+                           static_cast<double>(totalPixels))
+                        : 0.0;
+                printProjectionGamutPath_ = "matrix_radial_srgb_fallback";
+                return;
+            }
+        }
+        image->allocate(img->getWidth(), img->getHeight());
         img->setMode(Imagefloat::Mode::LAB, multiThread);
         copyAndClamp(img, image->data, sRGB_xyz, multiThread);
     }
@@ -471,12 +811,26 @@ Image8 *ImProcFunctions::rgb2out(Imagefloat *img, int cx, int cy, int cw,
         oprof = ICCStore::getInstance()->getProfile(profile);
     }
 
+    const bool useGamutComp =
+        printProjectionApplied_ &&
+        !(settings->HistogramWorking && consider_histogram_settings);
+
     if (oprof) {
+        if (!isValidRgbOutputProfile(oprof)) {
+            printProjectionFailed_ = true;
+            printProjectionErrorCode_ = "invalid_output_profile";
+            printProjectionError_ =
+                "invalid_output_profile: output profile \"" + profile.raw() +
+                "\" is not a compatible RGB ICC profile";
+            delete image;
+            return nullptr;
+        }
+
         img->setMode(Imagefloat::Mode::RGB, true);
 
         cmsHTRANSFORM hTransform = nullptr;
 
-        ARTOutputProfile op(oprof, icm, img->colorSpace(), 256);
+        ARTOutputProfile op(oprof, icm, img->colorSpace(), 256, useGamutComp);
 
         if (!op) {
             cmsUInt32Number flags = cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE;
@@ -488,19 +842,34 @@ Image8 *ImProcFunctions::rgb2out(Imagefloat *img, int cx, int cy, int cw,
             lcmsMutex->lock();
             auto iprof =
                 ICCStore::getInstance()->workingSpace(img->colorSpace());
-            hTransform = cmsCreateTransform(
-                iprof, TYPE_RGB_FLT, oprof, TYPE_RGB_FLT, icm.outputIntent,
-                flags); // NOCACHE is important for thread safety
+            if (iprof) {
+                hTransform = cmsCreateTransform(
+                    iprof, TYPE_RGB_FLT, oprof, TYPE_RGB_FLT, icm.outputIntent,
+                    flags); // NOCACHE is important for thread safety
+            }
             lcmsMutex->unlock();
+
+            if (!hTransform) {
+                printProjectionFailed_ = true;
+                printProjectionErrorCode_ = "invalid_output_profile";
+                printProjectionError_ =
+                    "invalid_output_profile: failed to create color transform "
+                    "for output profile \"" +
+                    profile.raw() + "\"";
+                delete image;
+                return nullptr;
+            }
         }
 
         unsigned char *data = image->data;
+        uint64_t affectedPixels = 0;
 
         // cmsDoTransform is relatively expensive
 #ifdef _OPENMP
 #pragma omp parallel if (multiThread)
 #endif
         {
+            uint64_t locAffected = 0;
             AlignedBuffer<float> pBuf(3 * cw);
             AlignedBuffer<float> oBuf(3 * cw);
             float *buffer = pBuf.data;
@@ -512,7 +881,7 @@ Image8 *ImProcFunctions::rgb2out(Imagefloat *img, int cx, int cy, int cw,
 #endif
 
             for (int i = cy; i < condition; i++) {
-                const int ix = i * 3 * cw;
+                const int ix = (i - cy) * 3 * cw;
                 int iy = 0;
                 float *rr = img->r(i);
                 float *rg = img->g(i);
@@ -525,18 +894,112 @@ Image8 *ImProcFunctions::rgb2out(Imagefloat *img, int cx, int cy, int cw,
                 }
 
                 if (op) {
-                    op(buffer, outbuffer, cw);
+                    locAffected += op(buffer, outbuffer, cw);
                 } else {
                     cmsDoTransform(hTransform, buffer, outbuffer, cw);
                 }
                 copyAndClampLine(outbuffer, data + ix, cw);
             }
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+            affectedPixels += locAffected;
         } // End of parallelization
 
         if (hTransform) {
             cmsDeleteTransform(hTransform);
         }
+        if (useGamutComp) {
+            const uint64_t totalPixels =
+                static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch);
+            const bool compActive = op && op.gamutCompressorActive();
+            printProjectionGamutCompressorActive_ = compActive;
+            printProjectionGamutCompressed_ = (affectedPixels > 0);
+            printProjectionGamutAffectedFrac_ =
+                (totalPixels > 0)
+                    ? (static_cast<double>(affectedPixels) /
+                       static_cast<double>(totalPixels))
+                    : 0.0;
+            printProjectionGamutPath_ =
+                compActive ? "matrix_radial" : "icc_only";
+        }
     } else {
+        if (useGamutComp && !icm.outputProfile.empty() &&
+            icm.outputProfile != ColorManagementParams::NoICMString &&
+            icm.outputProfile != ColorManagementParams::NoProfileString) {
+            printProjectionFailed_ = true;
+            printProjectionErrorCode_ = "invalid_projection";
+            printProjectionError_ =
+                "invalid_projection: unknown output profile \"" +
+                icm.outputProfile.raw() + "\"";
+            delete image;
+            return nullptr;
+        }
+        if (useGamutComp &&
+            (icm.outputProfile.empty() ||
+             icm.outputProfile == ColorManagementParams::NoICMString)) {
+            double md[3][3], ws[3][3];
+            TMatrix wsm =
+                ICCStore::getInstance()->workingSpaceMatrix(img->colorSpace());
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    md[r][c] = static_cast<double>(xyz_sRGB[r][c]);
+                    ws[r][c] = static_cast<double>(wsm[r][c]);
+                }
+            }
+            DestGamutCompressor dgc;
+            if (dgc.initMatrix(md, ws)) {
+                img->setMode(Imagefloat::Mode::RGB, multiThread);
+                img->syncCpu();
+                unsigned char *data = image->data;
+                uint64_t affectedPixels = 0;
+#ifdef _OPENMP
+#pragma omp parallel if (multiThread)
+#endif
+                {
+                    uint64_t locAffected = 0;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+                    for (int i = cy; i < cy + ch; ++i) {
+                        const float *rr = img->r(i);
+                        const float *rg = img->g(i);
+                        const float *rb = img->b(i);
+                        int ix = (i - cy) * 3 * cw;
+                        for (int j = cx; j < cx + cw; ++j) {
+                            const float inW[3] = {rr[j] / 65535.f,
+                                                  rg[j] / 65535.f,
+                                                  rb[j] / 65535.f};
+                            float c[3];
+                            if (dgc.mapWorkingToDest(inW, c)) {
+                                ++locAffected;
+                            }
+                            data[ix++] = uint16ToUint8Rounded(
+                                Color::gamma2curve[CLIP(c[0] * 65535.f)]);
+                            data[ix++] = uint16ToUint8Rounded(
+                                Color::gamma2curve[CLIP(c[1] * 65535.f)]);
+                            data[ix++] = uint16ToUint8Rounded(
+                                Color::gamma2curve[CLIP(c[2] * 65535.f)]);
+                        }
+                    }
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                    affectedPixels += locAffected;
+                }
+                const uint64_t totalPixels =
+                    static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch);
+                printProjectionGamutCompressorActive_ = true;
+                printProjectionGamutCompressed_ = (affectedPixels > 0);
+                printProjectionGamutAffectedFrac_ =
+                    (totalPixels > 0)
+                        ? (static_cast<double>(affectedPixels) /
+                           static_cast<double>(totalPixels))
+                        : 0.0;
+                printProjectionGamutPath_ = "matrix_radial_srgb_fallback";
+                return image;
+            }
+        }
         const auto xyz_rgb =
             ICCStore::getInstance()->workingSpaceInverseMatrix(profile);
         if (img->mode() == Imagefloat::Mode::RGB &&
@@ -560,11 +1023,28 @@ ImProcFunctions::rgb2out(Imagefloat *img,
     constexpr int cy = 0;
     const int cw = img->getWidth();
     const int ch = img->getHeight();
+    const bool projActive = printProjectionApplied_;
+
+    printProjectionGamutCompressorActive_ = false;
+    printProjectionGamutCompressed_ = false;
+    printProjectionGamutAffectedFrac_ = 0.0;
+    printProjectionGamutPath_.clear();
 
     Imagefloat *image = new Imagefloat(cw, ch);
     cmsHPROFILE oprof = ICCStore::getInstance()->getProfile(icm.outputProfile);
 
     if (oprof) {
+        if (!isValidRgbOutputProfile(oprof)) {
+            printProjectionFailed_ = true;
+            printProjectionErrorCode_ = "invalid_output_profile";
+            printProjectionError_ =
+                "invalid_output_profile: output profile \"" +
+                icm.outputProfile.raw() +
+                "\" is not a compatible RGB ICC profile";
+            delete image;
+            return nullptr;
+        }
+
         img->setMode(Imagefloat::Mode::RGB, multiThread);
 
         ARTOutputProfile op(
@@ -573,13 +1053,24 @@ ImProcFunctions::rgb2out(Imagefloat *img,
                 ? -1
                 : (cur_pipeline == Pipeline::PREVIEW && scale == 1
                        ? 65536
-                       : (cur_pipeline == Pipeline::THUMBNAIL ? 256 : 1024)));
+                       : (cur_pipeline == Pipeline::THUMBNAIL ? 256 : 1024)),
+            projActive);
         if (op) {
-            // if (settings->verbose) {
-            //     std::cout << "rgb2out: converting using fast path" <<
-            //     std::endl;
-            // }
-            op(img, image, multiThread);
+            const uint64_t affectedPixels = op(img, image, multiThread);
+            if (projActive) {
+                const uint64_t totalPixels =
+                    static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch);
+                printProjectionGamutCompressorActive_ =
+                    op.gamutCompressorActive();
+                printProjectionGamutCompressed_ = (affectedPixels > 0);
+                printProjectionGamutAffectedFrac_ =
+                    (totalPixels > 0)
+                        ? (static_cast<double>(affectedPixels) /
+                           static_cast<double>(totalPixels))
+                        : 0.0;
+                printProjectionGamutPath_ =
+                    op.gamutCompressorActive() ? "matrix_radial" : "icc_only";
+            }
         } else {
             cmsUInt32Number flags = cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE;
 
@@ -590,16 +1081,105 @@ ImProcFunctions::rgb2out(Imagefloat *img,
             lcmsMutex->lock();
             cmsHPROFILE iprof =
                 ICCStore::getInstance()->workingSpace(img->colorSpace());
-            cmsHTRANSFORM hTransform =
-                cmsCreateTransform(iprof, TYPE_RGB_FLT, oprof, TYPE_RGB_FLT,
-                                   icm.outputIntent, flags);
+            cmsHTRANSFORM hTransform = nullptr;
+            if (iprof) {
+                hTransform = cmsCreateTransform(iprof, TYPE_RGB_FLT, oprof,
+                                                TYPE_RGB_FLT, icm.outputIntent,
+                                                flags);
+            }
             lcmsMutex->unlock();
+
+            if (!hTransform) {
+                printProjectionFailed_ = true;
+                printProjectionErrorCode_ = "invalid_output_profile";
+                printProjectionError_ =
+                    "invalid_output_profile: failed to create color transform "
+                    "for output profile \"" +
+                    icm.outputProfile.raw() + "\"";
+                delete image;
+                return nullptr;
+            }
 
             image->ExecCMSTransform(hTransform, img, multiThread);
             cmsDeleteTransform(hTransform);
+            if (projActive) {
+                printProjectionGamutCompressorActive_ = false;
+                printProjectionGamutCompressed_ = false;
+                printProjectionGamutAffectedFrac_ = 0.0;
+                printProjectionGamutPath_ = "icc_only";
+            }
         }
     } else if (icm.outputProfile !=
                procparams::ColorManagementParams::NoProfileString) {
+        if (projActive && !icm.outputProfile.empty() &&
+            icm.outputProfile !=
+                procparams::ColorManagementParams::NoICMString) {
+            printProjectionFailed_ = true;
+            printProjectionErrorCode_ = "invalid_projection";
+            printProjectionError_ =
+                "invalid_projection: unknown output profile \"" +
+                icm.outputProfile.raw() + "\"";
+            delete image;
+            return nullptr;
+        }
+        if (projActive) {
+            double md[3][3], ws[3][3];
+            TMatrix wsm =
+                ICCStore::getInstance()->workingSpaceMatrix(img->colorSpace());
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    md[r][c] = static_cast<double>(xyz_sRGB[r][c]);
+                    ws[r][c] = static_cast<double>(wsm[r][c]);
+                }
+            }
+            DestGamutCompressor dgc;
+            if (dgc.initMatrix(md, ws)) {
+                img->setMode(Imagefloat::Mode::RGB, multiThread);
+                img->syncCpu();
+                uint64_t affectedPixels = 0;
+#ifdef _OPENMP
+#pragma omp parallel if (multiThread)
+#endif
+                {
+                    uint64_t locAffected = 0;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+                    for (int i = cy; i < cy + ch; i++) {
+                        for (int j = cx; j < cx + cw; j++) {
+                            const float inW[3] = {img->r(i, j) / 65535.f,
+                                                  img->g(i, j) / 65535.f,
+                                                  img->b(i, j) / 65535.f};
+                            float c[3];
+                            if (dgc.mapWorkingToDest(inW, c)) {
+                                ++locAffected;
+                            }
+                            image->r(i - cy, j - cx) =
+                                Color::gamma2curve[CLIP(c[0] * 65535.f)];
+                            image->g(i - cy, j - cx) =
+                                Color::gamma2curve[CLIP(c[1] * 65535.f)];
+                            image->b(i - cy, j - cx) =
+                                Color::gamma2curve[CLIP(c[2] * 65535.f)];
+                        }
+                    }
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                    affectedPixels += locAffected;
+                }
+                const uint64_t totalPixels =
+                    static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch);
+                printProjectionGamutCompressorActive_ = true;
+                printProjectionGamutCompressed_ = (affectedPixels > 0);
+                printProjectionGamutAffectedFrac_ =
+                    (totalPixels > 0)
+                        ? (static_cast<double>(affectedPixels) /
+                           static_cast<double>(totalPixels))
+                        : 0.0;
+                printProjectionGamutPath_ = "matrix_radial_srgb_fallback";
+                return image;
+            }
+        }
         img->setMode(Imagefloat::Mode::XYZ, multiThread);
 
 #ifdef _OPENMP
@@ -623,6 +1203,12 @@ ImProcFunctions::rgb2out(Imagefloat *img,
     } else {
         img->copyTo(image);
         image->setMode(Imagefloat::Mode::RGB, multiThread);
+        if (projActive) {
+            printProjectionGamutCompressorActive_ = false;
+            printProjectionGamutCompressed_ = false;
+            printProjectionGamutAffectedFrac_ = 0.0;
+            printProjectionGamutPath_ = "none_untagged";
+        }
     }
 
     return image;

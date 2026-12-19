@@ -34,6 +34,7 @@
 #include "settings.h"
 #include "tweakoperator.h"
 #include "utils.h"
+#include <cstdint>
 #include <ctime>
 #include <glibmm.h>
 #include <lcms2.h>
@@ -302,6 +303,7 @@ public:
                                  const procparams::CropParams &cp, int cx,
                                  int cy, int cw, int ch, int skip) = 0;
     virtual void getWindow(int &cx, int &cy, int &cw, int &ch, int &skip) = 0;
+    virtual void cropFailed(const Glib::ustring &error) { (void)error; }
 };
 
 /** This listener is used when the full size of the final image has been changed
@@ -635,6 +637,30 @@ void cleanup();
 
 /** This class  holds all the necessary information to accomplish the full
  * processing of the image */
+enum class RenderIntent { DISPLAY, SCENE_LINEAR };
+
+struct PrintStockAccessPolicy;
+
+struct ExportAuditInfo {
+    std::string renderIntent;
+    std::string requestedDrt;
+    std::string effectiveDrt;
+    std::vector<std::string> suppressedTools;
+    std::string actualView;
+    std::string stockSha256;
+    std::string standardsSha256;
+    std::string modelType;
+    std::string quality;
+    std::string workingProfile;
+    std::string outputProfile;
+    bool gamutCompressorActive = false;
+    bool gamutCompressed = false;
+    double gamutAffectedFrac = 0.0;
+    std::string gamutPath;
+    std::string errorCode;
+    std::string errorMessage;
+};
+
 class ProcessingJob {
 
 public:
@@ -676,6 +702,19 @@ public:
     static void destroy(ProcessingJob *job);
 
     virtual bool fastPipeline() const = 0;
+    virtual RenderIntent renderIntent() const { return RenderIntent::DISPLAY; }
+    virtual void setRenderIntent(RenderIntent intent) { (void)intent; }
+    virtual const PrintStockAccessPolicy *printStockAccessPolicy() const
+    {
+        return nullptr;
+    }
+    virtual void
+    setPrintStockAccessPolicy(const PrintStockAccessPolicy &policy)
+    {
+        (void)policy;
+    }
+    virtual ExportAuditInfo *exportAuditOut() const { return nullptr; }
+    virtual void setExportAuditOut(ExportAuditInfo *out) { (void)out; }
 };
 
 /** This function performs all the image processing steps corresponding to the
@@ -735,7 +774,7 @@ enum class SpotSpace { WORKING, INPUT /* camera */ };
  * CONVERTED: linear RGB right after the film-negative conversion and the
  *   input -> working colour conversion, in the working space, before scene
  *   exposure and grading; 0..65535, not clamped. */
-enum class SpotStage { SOURCE, CONVERTED };
+enum class SpotStage { SOURCE, CONVERTED, PROJECTION_INPUT, PROJECTED };
 
 struct SpotRequest {
     int size = 32;
@@ -802,6 +841,32 @@ struct StageStatsResult {
     double preToneAnyAboveOneFrac = 0.0, preToneAllAboveOneFrac = 0.0;
     std::string film;
     StageChannelStats ch[3];
+    // Stage 3 print projection observer fields (PROJECTION_INPUT / PROJECTED)
+    std::string workingProfile;
+    std::string domain;
+    double region[4] = {0.0, 0.0, 1.0, 1.0};
+    bool sampled = false;
+    bool hasProjectionMetrics = false;
+    bool projIsAgx = false;
+    double negVirtualFrac = 0.0;
+    double hdLowHitFrac[3] = {0.0, 0.0, 0.0};
+    double hdHighHitFrac[3] = {0.0, 0.0, 0.0};
+    double agxLowRailHitFrac[3] = {0.0, 0.0, 0.0};
+    double agxHighRailHitFrac[3] = {0.0, 0.0, 0.0};
+    std::string effectiveDrt;
+    std::string stockSha256;
+    std::string standardsSha256;
+    std::string modelType;
+    std::string quality;
+    std::string actualView;
+    int bins = 0;
+    uint64_t projTotalPixels = 0;
+    uint64_t negVirtualCount = 0;
+    uint64_t hdLowHits[3] = {0, 0, 0};
+    uint64_t hdHighHits[3] = {0, 0, 0};
+    uint64_t agxLowRailHits[3] = {0, 0, 0};
+    uint64_t agxHighRailHits[3] = {0, 0, 0};
+    std::vector<std::string> suppressedTools;
     std::string error;
 };
 

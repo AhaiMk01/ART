@@ -18,6 +18,7 @@
 
 
 #include "remotecmd.h"
+#include "../engine/ipprintprojection.h"
 #include "../engine/procparams.h"
 #include "../engine/imgiomanager.h"
 #include "../engine/remote/command_dispatch.h"
@@ -132,6 +133,9 @@ public:
     bool applyProfile(const art::engine::procparams::PartialProfile &pp,
                       const Glib::ustring &descr) override
     {
+        const auto policy =
+            remote::buildPrintStockAccessPolicy(ep_->getFileName());
+        art::engine::ScopedPrintStockAccessPolicy policyGuard(policy);
         return ep_->applyProfile(pp, descr);
     }
     std::unique_ptr<art::engine::procparams::PartialProfile>
@@ -144,6 +148,14 @@ public:
     void exportImage(const remote::ExportRequest &req,
                      remote::ImageDone done) override
     {
+        if (req.intent == art::engine::RenderIntent::SCENE_LINEAR) {
+            done(false,
+                 "unsupported_intent: scene_linear export is not supported in "
+                 "GUI batch-queue mode (use ART-cli server mode with 32-bit "
+                 "float TIFF and OutputProfile=(none))",
+                 0, 0);
+            return;
+        }
         if (req.overwrite) {
             done(false,
                  "--overwrite is not available in the GUI: the batch queue "
@@ -164,6 +176,31 @@ public:
         Glib::ustring err;
         art::engine::procparams::FilePartialProfile over(nullptr, req.profile,
                                                          false);
+        // P1 C: Enforce mandatory agent print-stock access policy both before
+        // queueing and on the queued ProcessingJob itself.
+        const auto policy =
+            remote::buildPrintStockAccessPolicy(ep_->getFileName());
+        art::engine::ScopedPrintStockAccessPolicy policyGuard(policy);
+        {
+            art::engine::procparams::ProcParams merged;
+            if (ep_->getCurrentParams(merged)) {
+                if (!req.profile.empty()) {
+                    over.applyTo(merged);
+                }
+                if (merged.printProjection.enabled &&
+                    merged.printProjection.target ==
+                        art::engine::procparams::PrintProjectionParams::Target::
+                            Custom) {
+                    art::engine::PrintProjectionMetrics ppInfo;
+                    art::engine::PrintProjectionError ppErr;
+                    if (!art::engine::resolvePrintProjectionInfo(
+                            merged.printProjection, ppInfo, ppErr, &policy)) {
+                        done(false, ppErr.full(), 0, 0);
+                        return;
+                    }
+                }
+            }
+        }
         if (!ep_->queueExport(req.outfile, sf, req.fast, err, req.fastSize,
                               req.profile.empty() ? nullptr : &over)) {
             done(false, err, 0, 0);
@@ -285,6 +322,9 @@ public:
     {
         return options.getParamFile(imagefile);
     }
+
+    bool supportsSceneLinearExport() const override { return false; }
+    bool supportsProjectionStageStats() const override { return false; }
 
     // run fn(editor) as soon as the visible editor has finished
     // loading/processing (waits up to 60 s); exceptions thrown by fn are

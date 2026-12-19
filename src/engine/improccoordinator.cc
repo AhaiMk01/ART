@@ -24,6 +24,7 @@
 #include "curves.h"
 #include "iccstore.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "metadata.h"
 #include "mytime.h"
 #include "perspectivecorrection.h"
@@ -55,7 +56,7 @@ ImProcCoordinator::ImProcCoordinator()
     : orig_prev(nullptr), oprevi(nullptr), spotprev(nullptr),
       stage0_stop_(false),
       drcomp_11_dcrop_cache(nullptr), previmg(nullptr), workimg(nullptr),
-      imgsrc(nullptr), lastAwbEqual(0.), ipf(&params, true),
+      imgsrc(nullptr), lastAwbEqual(0.), ipf(&effectiveParams, true),
       monitorIntent(RI_RELATIVE), softProof(false), gamutCheck(GAMUT_CHECK_OFF),
       sharpMask(false), scale(10), highDetailPreprocessComputed(false),
       highDetailRawComputed(false), allocated(false),
@@ -190,6 +191,10 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
         todo |= M_AUTOEXP;
     }
 
+    resolveEffectiveProcParams(params, effectiveParams);
+    ipf.resetPrintProjectionState();
+    ipf.setPrintProjectionAccessPolicy(
+        printStockAccessPolicy_.enforced ? &printStockAccessPolicy_ : nullptr);
     ipf.setPipetteBuffer(nullptr);
     bool stop = false;
 
@@ -494,7 +499,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
         }
 
         if (todo & M_AUTOEXP) {
-            if (params.toneCurve.histmatching) {
+            if (effectiveParams.toneCurve.histmatching) {
                 if (!params.toneCurve.fromHistMatching) {
                     imgsrc->getAutoMatchedToneCurve(params.icm,
                                                     params.toneCurve.curve,
@@ -508,7 +513,8 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
                 }
             }
 
-            if (params.logenc.enabled && params.logenc.autocompute) {
+            if (effectiveParams.logenc.enabled &&
+                effectiveParams.logenc.autocompute) {
                 ipf.getAutoLog(imgsrc, params.logenc);
                 if (autoLogListener) {
                     autoLogListener->logEncodingChanged(params.logenc);
@@ -526,6 +532,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
                     autoRadiusListener->autoDeconvRadiusChanged(r);
                 }
             }
+            resolveEffectiveProcParams(params, effectiveParams);
         }
 
         progress("Exposure curve & CIELAB conversion...",
@@ -540,7 +547,21 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
         readyphase++;
 
         // if it's just crop we just need the histogram, no image updates
-        stop = stages_->run(ipf, params, todo, oprevi, stop);
+        stop = stages_->run(ipf, effectiveParams, todo, oprevi, stop);
+        if (ipf.printProjectionFailed()) {
+            const Glib::ustring msg = Glib::ustring::compose(
+                "Print Projection error (last valid frame kept): %1",
+                Glib::ustring(ipf.printProjectionError()));
+            progress(msg, 0);
+            if (plistener) {
+                plistener->error(msg);
+            }
+            if (orig_prev != oprevi && oprevi != spotprev) {
+                delete oprevi;
+                oprevi = nullptr;
+            }
+            return;
+        }
 
         // Update the monitor color transform if necessary
         if ((todo & M_MONITOR) ||
@@ -574,16 +595,52 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             art::utils::MyMutex::MyLock prevImgLock(previmg->getMutex());
 
             try {
-                // Computing the preview image, i.e. converting from
-                // WCS->Monitor color space (soft-proofing disabled) or
-                // WCS->Printer profile->Monitor color space (soft-proofing
-                // enabled)
+                // Restore main preview projection-applied state (crops above
+                // share `ipf` and may have had a different state), then render
+                // monitor image while preserving last good previmg on error.
+                ipf.resetPrintProjectionState();
+                ipf.setPrintProjectionAccessPolicy(
+                    printStockAccessPolicy_.enforced ? &printStockAccessPolicy_
+                                                     : nullptr);
+                ipf.setPrintProjectionApplied(
+                    stages_->printProjectionApplied());
                 ipf.rgb2monitor(stages_->final(), previmg);
+                if (ipf.printProjectionFailed()) {
+                    const Glib::ustring msg = Glib::ustring::compose(
+                        "Print Projection error (last valid frame kept): %1",
+                        Glib::ustring(ipf.printProjectionError()));
+                    progress(msg, 0);
+                    if (plistener) {
+                        plistener->error(msg);
+                    }
+                    if (orig_prev != oprevi && oprevi != spotprev) {
+                        delete oprevi;
+                        oprevi = nullptr;
+                    }
+                    return;
+                }
 
                 // Computing the internal image for analysis, i.e. conversion
                 // from WCS->Output profile
+                Image8 *newWork =
+                    ipf.rgb2out(stages_->final(), 0, 0, pW, pH, params.icm);
+                if (!newWork || ipf.printProjectionFailed()) {
+                    delete newWork;
+                    const Glib::ustring msg = Glib::ustring::compose(
+                        "Print Projection error (last valid frame kept): %1",
+                        Glib::ustring(ipf.printProjectionError()));
+                    progress(msg, 0);
+                    if (plistener) {
+                        plistener->error(msg);
+                    }
+                    if (orig_prev != oprevi && oprevi != spotprev) {
+                        delete oprevi;
+                        oprevi = nullptr;
+                    }
+                    return;
+                }
                 delete workimg;
-                workimg = ipf.rgb2out(stages_->final(), 0, 0, pW, pH, params.icm);
+                workimg = newWork;
 
                 /* Worker -> GUI handoff barrier.  the final image is read after this
                  * point by the scope panels (updateLRGBHistograms below, and
@@ -1616,6 +1673,11 @@ void ImProcCoordinator::endUpdateParams(ProcEvent change)
 
 int ImProcCoordinator::update_change_flags(const ProcParams &pp, int flags)
 {
+    if (params.printProjection.enabled && !pp.printProjection.enabled &&
+        (pp.toneCurve.histmatching ||
+         (pp.logenc.enabled && pp.logenc.autocompute))) {
+        flags |= M_AUTOEXP;
+    }
     if (flags & (LINKEDMASK & ~LINKEDMASK_FIRST)) {
         for (auto p : pp.get_maskable()) {
             for (auto &m : p->get_masks()) {

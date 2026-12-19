@@ -133,6 +133,8 @@ void ImProcFunctions::updateColorProfiles(const Glib::ustring &monitorProfile,
 
     monitorTransform = nullptr;
     monitor = nullptr;
+    monitorSoftProofing_ = false;
+    monitorIntent_ = monitorIntent;
 
     if (settings->color_mgmt_mode !=
         Settings::ColorManagementMode::APPLICATION) {
@@ -143,10 +145,14 @@ void ImProcFunctions::updateColorProfiles(const Glib::ustring &monitorProfile,
         }
     }
 
+    if (monitor && cmsGetColorSpace(monitor) != cmsSigRgbData) {
+        monitor = nullptr;
+    }
+
     if (monitor) {
         art::utils::MyMutex::MyLock lcmsLock(*lcmsMutex);
 
-        cmsUInt32Number flags;
+        cmsUInt32Number flags = 0;
         // cmsHPROFILE iprof  = cmsCreateLab4Profile (nullptr);
         cmsHPROFILE iprof = nullptr;
         if (params->icm.outputProfile ==
@@ -242,6 +248,7 @@ void ImProcFunctions::updateColorProfiles(const Glib::ustring &monitorProfile,
                 // }
             }
         }
+        monitorSoftProofing_ = softProofCreated;
 
         if (gamutCheck == GAMUT_CHECK_MONITOR) {
             gamutprof = monitor;
@@ -792,6 +799,9 @@ const std::vector<ImProcFunctions::StepDesc> &ImProcFunctions::steps()
          OWN_(SEC_(filmSimulation))},
         {S::STAGE_3, "toneCurve", true,
          RUN_(toneCurve, !f.params->toneCurve.enabled), OWN_(SEC_(toneCurve))},
+        {S::STAGE_3, "printProjection", true,
+         RUN_(printProjection, !f.params->printProjection.enabled),
+         OWN_(SEC_(printProjection))},
         {S::STAGE_3, "filmSimulationAfter", true,
          [](ImProcFunctions &f, Imagefloat *img) {
              if (f.params->filmSimulation.after_tone_curve) {
@@ -857,6 +867,20 @@ int ImProcFunctions::stageBegin(Stage stage)
     return stage == Stage::STAGE_0 ? 0 : st.size();
 }
 
+int ImProcFunctions::stepIndex(const char *name)
+{
+    if (!name) {
+        return -1;
+    }
+    const auto &st = steps();
+    for (size_t i = 0; i < st.size(); ++i) {
+        if (std::strcmp(st[i].name, name) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
 ImProcFunctions::Stage ImProcFunctions::stepStage(int step)
 {
     return steps()[step].stage;
@@ -894,6 +918,9 @@ bool ImProcFunctions::processSteps(int first, int last, Imagefloat *img,
         }
         if (s.run(*this, img)) {
             stop.cur = true;
+        }
+        if (printProjectionFailed_) {
+            break;
         }
     }
     return stop.any();

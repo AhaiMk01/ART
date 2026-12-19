@@ -28,6 +28,7 @@
 #include "dcp.h"
 #include "gamutwarning.h"
 #include "ipmonitor.h"
+#include "ipprintprojection.h"
 #include "image16.h"
 #include "image8.h"
 #include "imagefloat.h"
@@ -57,6 +58,7 @@ class DenoisePools;
 
 class CLUTApplication;
 struct CTLGuideSet;
+struct PrintProjectionMetrics;
 
 class ImProcFunctions;
 class ImageSource;
@@ -95,6 +97,8 @@ public:
     {
         monitorTransform = xform;
         monitorFast.reset();
+        monitorSoftProofing_ = false;
+        monitorIntent_ = settings ? settings->monitorIntent : RI_RELATIVE;
     }
 
     void setDCPProfile(DCPProfile *dcp, const DCPProfile::ApplyState &as)
@@ -149,6 +153,7 @@ public:
     };
     static int numSteps();
     static int stageBegin(Stage stage); // first step of the stage
+    static int stepIndex(const char *name);
     static Stage stepStage(int step);
     static const char *stepName(int step);
     /** Copy into `dst` the ProcParams section(s) that the step reads. */
@@ -220,6 +225,7 @@ public:
     void rgbCurves(Imagefloat *rgb);
     void blackAndWhite(Imagefloat *rgb);
     void toneCurve(Imagefloat *img);
+    void printProjection(Imagefloat *img);
     void saturationVibrance(Imagefloat *img);
     void filmSimulation(Imagefloat *img);
     void fillCTLPipette(CLUTApplication *clut, Imagefloat *img,
@@ -317,12 +323,77 @@ public:
     /// True after a film conversion contract failure.
     bool filmNegativeContractFailed() const { return filmNegContractFailed; }
 
+    /// Clear per-evaluation Stage 3 print projection status before any stage runs.
+    void resetPrintProjectionState()
+    {
+        printProjectionFailed_ = false;
+        printProjectionApplied_ = false;
+        printProjectionGamutCompressorActive_ = false;
+        printProjectionGamutCompressed_ = false;
+        printProjectionGamutAffectedFrac_ = 0.0;
+        printProjectionGamutPath_.clear();
+        printProjectionError_.clear();
+        printProjectionErrorCode_.clear();
+    }
+
+    /// True after a Stage 3 print projection failure.
+    bool printProjectionFailed() const { return printProjectionFailed_; }
+    /// True only when Stage 3 print projection actually ran and succeeded.
+    bool printProjectionApplied() const { return printProjectionApplied_; }
+    void setPrintProjectionApplied(bool v) { printProjectionApplied_ = v; }
+    bool printProjectionGamutCompressorActive() const
+    {
+        return printProjectionGamutCompressorActive_;
+    }
+    bool printProjectionGamutCompressed() const
+    {
+        return printProjectionGamutCompressed_;
+    }
+    double printProjectionGamutAffectedFrac() const
+    {
+        return printProjectionGamutAffectedFrac_;
+    }
+    const std::string &printProjectionGamutPath() const
+    {
+        return printProjectionGamutPath_;
+    }
+    const std::string &printProjectionError() const
+    {
+        return printProjectionError_;
+    }
+    const std::string &printProjectionErrorCode() const
+    {
+        return printProjectionErrorCode_;
+    }
+    void setPrintProjectionMetricsOut(PrintProjectionMetrics *out)
+    {
+        printProjectionMetricsOut_ = out;
+    }
+    void setPrintProjectionRegion(const PrintProjectionRegion &reg)
+    {
+        printProjectionRegion_ = reg;
+    }
+    void clearPrintProjectionRegion()
+    {
+        printProjectionRegion_ = PrintProjectionRegion();
+    }
+    void setPrintProjectionAccessPolicy(const PrintStockAccessPolicy *policy)
+    {
+        printProjectionAccessPolicy_ = policy;
+    }
+    const PrintStockAccessPolicy *printProjectionAccessPolicy() const
+    {
+        return printProjectionAccessPolicy_;
+    }
+
 private:
     cmsHPROFILE monitor;
     cmsHTRANSFORM monitorTransform;
     // set only when it is equivalent to monitorTransform (see ipmonitor.h)
     std::unique_ptr<MonitorMatrixTransform> monitorFast;
     std::unique_ptr<GamutWarning> gamutWarning;
+    bool monitorSoftProofing_ = false;
+    RenderingIntent monitorIntent_ = RI_RELATIVE;
 
     const ProcParams *params;
     double scale;
@@ -352,6 +423,17 @@ private:
 
     ProgressListener *plistener;
     bool filmNegContractFailed = false;
+    bool printProjectionFailed_ = false;
+    bool printProjectionApplied_ = false;
+    bool printProjectionGamutCompressorActive_ = false;
+    bool printProjectionGamutCompressed_ = false;
+    double printProjectionGamutAffectedFrac_ = 0.0;
+    std::string printProjectionGamutPath_;
+    std::string printProjectionError_;
+    std::string printProjectionErrorCode_;
+    PrintProjectionMetrics *printProjectionMetricsOut_ = nullptr;
+    PrintProjectionRegion printProjectionRegion_;
+    const PrintStockAccessPolicy *printProjectionAccessPolicy_ = nullptr;
     int progress_step;
     int progress_end;
 
@@ -445,5 +527,10 @@ SpotStatus sampleSpots(ImProcFunctions &ipf, ImageSource *imgsrc,
 bool filmStageStats(Imagefloat *img, const ProcParams &params,
                     const StageStatsRequest &req, StageStatsResult &res,
                     const std::vector<uint8_t> *floorHitMask = nullptr);
+
+bool projectionStageStats(Imagefloat *img, const ProcParams &params,
+                          const StageStatsRequest &req, StageStatsResult &res,
+                          const PrintProjectionMetrics *metrics,
+                          const std::vector<std::string> &suppressedTools);
 
 }} // namespace art::engine

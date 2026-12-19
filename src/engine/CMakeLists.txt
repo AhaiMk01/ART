@@ -171,6 +171,7 @@ set(RTENGINESOURCEFILES
     ipbw.cc
     ipsaturation.cc
     ipfilmsim.cc
+    ipprintprojection.cc
     iptonecurve.cc
     deconvautoradius.cc
     filmnegativeproc.cc

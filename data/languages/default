@@ -2185,3 +2185,47 @@ TP_FILMNEGATIVE_BLACKMODE_LUMINANCE_BLACK;Luminance black
 TP_FILMNEGATIVE_BLACKMODE_CINEON_CHANNEL;Cineon channel
 TP_FILMNEGATIVE_COLOR_MATRIX;Color matrix (3x3):
 TP_FILMNEGATIVE_COLOR_MATRIX_TOOLTIP;Linear scene-referred 3x3 colorimetric matrix (row-major, nine semicolon-separated values) applied after exponential exposure recovery to map film RGB into working space.
+
+PARTIALPASTE_PRINTPROJECTION;Print Projection
+TP_PRINTPROJECTION_LABEL;Print Projection
+TP_PRINTPROJECTION_TARGET;Target
+TP_PRINTPROJECTION_TARGET_AGX;AgX Neutral (ART v1)
+TP_PRINTPROJECTION_TARGET_2383;Kodak 2383 (Derived)
+TP_PRINTPROJECTION_TARGET_2393;Kodak 2393 (Derived)
+TP_PRINTPROJECTION_TARGET_ENDURA;Kodak Endura Premier (Derived)
+TP_PRINTPROJECTION_TARGET_FUJI_CA2;Fuji Crystal Archive Type II (Derived)
+TP_PRINTPROJECTION_TARGET_CUSTOM;Custom JSON...
+TP_PRINTPROJECTION_VIEW;Viewing light
+TP_PRINTPROJECTION_VIEW_STOCK;Stock default
+TP_PRINTPROJECTION_VIEW_FIXED;Fixed
+TP_PRINTPROJECTION_VIEW_XENON;Xenon
+TP_PRINTPROJECTION_VIEW_D50;D50
+TP_PRINTPROJECTION_VIEW_D65;D65
+TP_PRINTPROJECTION_VIEW_EMBEDDED;Embedded
+TP_PRINTPROJECTION_CUSTOM_STOCK;Stock file
+TP_PRINTPROJECTION_EXPOSURE;Print Exposure EV (+ darkens)
+TP_PRINTPROJECTION_LIGHTS_R;Printer Light Red (pts)
+TP_PRINTPROJECTION_LIGHTS_G;Printer Light Green (pts)
+TP_PRINTPROJECTION_LIGHTS_B;Printer Light Blue (pts)
+TP_PRINTPROJECTION_PREFLASH;Preflash (%)
+TP_PRINTPROJECTION_GAMMA;Print Gamma
+TP_PRINTPROJECTION_FLARE;Viewing Flare (%)
+TP_PRINTPROJECTION_INFO_AGX;Neutral open-domain Rec.2020 AgX v1 (print sliders ignored)
+TP_PRINTPROJECTION_INFO_NO_CUSTOM;Select a validated art.print-stock v1 JSON file
+TP_PRINTPROJECTION_INFO_CUSTOM_DORMANT;Custom stock (enable Print Projection to validate): %1
+TP_PRINTPROJECTION_INFO_CREDITS;Derived approximation from Spektrafilm (CC BY-SA 4.0) with Kinoton 75P Xenon SPD via Colour (BSD-3-Clause).
+TP_PRINTPROJECTION_DIGEST_MATCH;SHA-256 verified
+TP_PRINTPROJECTION_DIGEST_MISMATCH;SHA-256 mismatch (pinned %1, actual %2)
+TP_PRINTPROJECTION_TOOLTIP;Stage 3 Print Projection. Built-in spectral stocks are derived approximations from Spektrafilm (CC BY-SA 4.0) with Kinoton 75P Xenon projector SPD via Colour (BSD-3-Clause).
+TP_PRINTPROJECTION_BYPASS_NOTICE;Suppressed while Print Projection is active: %1
+HISTORY_MSG_PRINTPROJECTION_ENABLED;Print Projection - Enabled
+HISTORY_MSG_PRINTPROJECTION_TARGET;Print Projection - Target
+HISTORY_MSG_PRINTPROJECTION_VIEW;Print Projection - View
+HISTORY_MSG_PRINTPROJECTION_STOCK;Print Projection - Custom Stock
+HISTORY_MSG_PRINTPROJECTION_EXPOSURE;Print Projection - Print Exposure EV
+HISTORY_MSG_PRINTPROJECTION_LIGHTS_R;Print Projection - Red Light
+HISTORY_MSG_PRINTPROJECTION_LIGHTS_G;Print Projection - Green Light
+HISTORY_MSG_PRINTPROJECTION_LIGHTS_B;Print Projection - Blue Light
+HISTORY_MSG_PRINTPROJECTION_PREFLASH;Print Projection - Preflash
+HISTORY_MSG_PRINTPROJECTION_GAMMA;Print Projection - Print Gamma
+HISTORY_MSG_PRINTPROJECTION_FLARE;Print Projection - Viewing Flare

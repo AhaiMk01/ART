@@ -20,6 +20,7 @@
  */
 #include "dcrop.h"
 #include "curves.h"
+#include "ipprintprojection.h"
 #include "mytime.h"
 #include "pipelineprofile.h"
 #include "refreshmap.h"
@@ -214,9 +215,11 @@ void Crop::update(int todo)
 
     try {
         updateImpl(todo);
-        lastShown_ = std::chrono::steady_clock::now();
-        if (incremental_) {
-            lastParams_.reset(new ProcParams(parent->params));
+        if (!parent->ipf.printProjectionFailed()) {
+            lastShown_ = std::chrono::steady_clock::now();
+            if (incremental_) {
+                lastParams_.reset(new ProcParams(parent->params));
+            }
         }
     } catch (Cancelled &) {
         // Nothing of this update was shown (rgb2monitor is after the last
@@ -232,6 +235,8 @@ void Crop::update(int todo)
 void Crop::updateImpl(int todo)
 {
     ProcParams &params = parent->params;
+    resolveEffectiveProcParams(parent->params, parent->effectiveParams);
+    parent->ipf.resetPrintProjectionState();
     //       CropGUIListener* cropgl;
 
     // No need to update todo here, since it has already been changed in
@@ -563,13 +568,27 @@ void Crop::updateImpl(int todo)
     restoreOnAbort_ = full ? CROP_ALL : 0;
     // while a tool is being edited through the pipette buffer it must run
     // whenever its stage does: no skipping inside the stage
-    stop = stages_->run(parent->ipf, params, todo, baseCrop, stop,
+    stop = stages_->run(parent->ipf, parent->effectiveParams, todo, baseCrop,
+                        stop,
                         PipetteBuffer::getEditID() == art::utils::EUID_None);
+    if (parent->ipf.printProjectionFailed()) {
+        PipetteBuffer::setReady();
+        if (cropImageListener) {
+            cropImageListener->cropFailed(parent->ipf.printProjectionError());
+        }
+        return;
+    }
 
     // all pipette buffer processing should be finished now
     PipetteBuffer::setReady();
 
     parent->ipf.rgb2monitor(stages_->final(), cropImg);
+    if (parent->ipf.printProjectionFailed()) {
+        if (cropImageListener) {
+            cropImageListener->cropFailed(parent->ipf.printProjectionError());
+        }
+        return;
+    }
 
     if (cropImageListener) {
         // internal image in output color space for analysis
@@ -582,6 +601,11 @@ void Crop::updateImpl(int todo)
         Image8 *cropImgtrue =
             parent->ipf.rgb2out(stages_->final(), 0, 0, cropImg->getWidth(),
                                 cropImg->getHeight(), icm, !srgbOutput_);
+        if (!cropImgtrue || parent->ipf.printProjectionFailed()) {
+            delete cropImgtrue;
+            cropImageListener->cropFailed(parent->ipf.printProjectionError());
+            return;
+        }
 
         int finalW = skips(rqcropw, skip);
 

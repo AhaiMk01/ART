@@ -107,6 +107,7 @@ ToolPanelCoordinator::ToolPanelCoordinator(bool batch)
     icm = Gtk::manage(new ICMPanel());
     metadata = Gtk::manage(new MetaDataPanel());
     filmSimulation = Gtk::manage(new FilmSimulation());
+    printProjection = Gtk::manage(new PrintProjection());
     softlight = Gtk::manage(new SoftLight());
     dehaze = Gtk::manage(new Dehaze());
     grain = Gtk::manage(new FilmGrain());
@@ -146,6 +147,7 @@ ToolPanelCoordinator::ToolPanelCoordinator(bool batch)
     addfavoritePanel(exposurePanel, exposure);
     addfavoritePanel(exposurePanel, toneEqualizer);
     addfavoritePanel(exposurePanel, toneCurve);
+    addfavoritePanel(exposurePanel, printProjection);
     addfavoritePanel(exposurePanel, drcompression);
     addfavoritePanel(exposurePanel, logenc);
 
@@ -486,6 +488,7 @@ void ToolPanelCoordinator::refreshPreview(const art::engine::ProcEvent &event)
         toolPanel->write(params);
     }
     filmNegative->syncBindings(params);
+    printProjection->updateBypassBanner(params);
 
     ipc->endUpdateParams(event); // starts the IPC processing
 }
@@ -499,12 +502,18 @@ void ToolPanelCoordinator::panelChanged(const art::engine::ProcEvent &event,
 
     int changeFlags = art::engine::RefreshMapper::getInstance()->getAction(event);
 
+    if (printProjection->consumeInteractiveStockPick()) {
+        static_cast<art::engine::ImProcCoordinator *>(ipc)
+            ->clearPrintStockAccessPolicy();
+    }
+
     ProcParams *params = ipc->beginUpdateParams();
 
     for (auto toolPanel : toolPanels) {
         toolPanel->write(params);
     }
     filmNegative->syncBindings(params);
+    printProjection->updateBypassBanner(params);
 
     // Compensate rotation on flip
     if (event == art::engine::EvCTHFlip || event == art::engine::EvCTVFlip) {
@@ -633,6 +642,17 @@ void ToolPanelCoordinator::profileChange(const PartialProfile *nparams,
     ipc->getInitialImage()->getImageSource()->getFullSize(fw, fh, tr);
     crop->trim(params, fw, fh);
 
+    // P1 C: When invoked from GUI remote apply, enforce the scoped agent print
+    // stock access policy on both ImProcCoordinator and the PrintProjection UI.
+    if (const auto *scopedPolicy =
+            art::engine::ScopedPrintStockAccessPolicy::current()) {
+        if (scopedPolicy->enforced) {
+            static_cast<art::engine::ImProcCoordinator *>(ipc)
+                ->setPrintStockAccessPolicy(*scopedPolicy);
+            printProjection->setAccessPolicy(*scopedPolicy);
+        }
+    }
+
     // updating the GUI with updated values
     for (auto toolPanel : toolPanels) {
         toolPanel->read(params);
@@ -689,6 +709,7 @@ void ToolPanelCoordinator::initImage(art::engine::StagedImageProcessor *ipc_,
 {
 
     ipc = ipc_;
+    printProjection->clearAccessPolicy();
     toneCurve->disableListener();
     toneCurve->enableAll();
     toneCurve->enableListener();

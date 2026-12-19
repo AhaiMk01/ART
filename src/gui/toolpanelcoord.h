@@ -74,6 +74,7 @@
 #include "localcontrast.h"
 #include "logencoding.h"
 #include "preprocess.h"
+#include "printprojection.h"
 #include "prsharpening.h"
 #include "rawcacorrection.h"
 #include "rawexposure.h"
@@ -146,6 +147,7 @@ protected:
     Dehaze *dehaze;
     FilmGrain *grain;
     FilmSimulation *filmSimulation;
+    PrintProjection *printProjection;
     SensorBayer *sensorbayer;
     SensorXTrans *sensorxtrans;
     BayerProcess *bayerprocess;

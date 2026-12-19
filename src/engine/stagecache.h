@@ -21,6 +21,7 @@
 
 #include "improcfun.h"
 #include "procparams.h"
+#include <string>
 #include <vector>
 
 namespace art { namespace engine {
@@ -61,6 +62,11 @@ public:
     Imagefloat *final() const { return bufs_.back(); }
     /** True if the last run asked the pipeline to stop. */
     bool stopped() const { return states_.back().any(); }
+    /** True if Stage 3 print projection actually ran and succeeded in final(). */
+    bool printProjectionApplied() const
+    {
+        return !proj_applied_.empty() && proj_applied_.back();
+    }
 
     /**
      * Bring final() up to date.
@@ -90,8 +96,10 @@ private:
     std::vector<int> cuts_;
     std::vector<Imagefloat *> bufs_;
     std::vector<ImProcFunctions::StopState> states_;
+    std::vector<bool> proj_applied_;
     std::vector<bool> valid_;
     procparams::ProcParams last_;
+    std::string last_asset_key_;
     bool have_last_;
     int first_step_;
     int verify_;

@@ -1201,6 +1201,52 @@ struct FilmSimulationParams {
     bool operator!=(const FilmSimulationParams &other) const;
 };
 
+/**
+ *  Stage 3 Print Projection params
+ */
+struct PrintProjectionParams {
+    enum class Target {
+        AgxNeutralV1,
+        Kodak2383V1,
+        Kodak2393V1,
+        KodakEnduraPremierV1,
+        FujiCrystalArchiveTypeIIV1,
+        Custom
+    };
+    enum class View {
+        Stock,
+        Fixed,
+        Xenon,
+        D50,
+        D65,
+        Embedded
+    };
+
+    bool enabled;
+    int version;
+    Target target;
+    Glib::ustring stockURI;
+    Glib::ustring stockSHA256;
+    View view;
+    double printExposureEV;
+    std::array<double, 3> lightsRGB;
+    double preflash;
+    double printGamma;
+    double viewingFlare;
+
+    PrintProjectionParams();
+
+    bool operator==(const PrintProjectionParams &other) const;
+    bool operator!=(const PrintProjectionParams &other) const;
+
+    static const char *targetToString(Target t);
+    static bool targetFromString(const Glib::ustring &s, Target &out);
+    static const char *viewToString(View v);
+    static bool viewFromString(const Glib::ustring &s, View &out);
+    static std::vector<View> allowedViewsForTarget(Target t);
+    static bool isViewCompatibleWithTarget(Target t, View v);
+};
+
 struct SoftLightParams {
     bool enabled;
     int strength;
@@ -1650,6 +1696,7 @@ public:
         icm;       ///< profiles/color spaces used during the image processing
     RAWParams raw; ///< RAW parameters before demosaicing
     FilmSimulationParams filmSimulation; ///< film simulation parameters
+    PrintProjectionParams printProjection; ///< Stage 3 print projection parameters
     SoftLightParams softlight;           ///< softlight parameters
     DehazeParams dehaze;                 ///< dehaze parameters
     GrainParams grain;

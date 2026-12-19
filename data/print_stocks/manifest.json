@@ -1,0 +1,76 @@
+{
+  "schema": "art.print-stock-manifest",
+  "version": 1,
+  "spectral_standards": {
+    "file": "spectral_standards.json",
+    "sha256": "f44814c13f1c9657dd669b07d4c272d0e5cb72fadb7f1340ae9d33b3de739555"
+  },
+  "stocks": [
+    {
+      "id": "kodak_2383_v1",
+      "name": "Kodak Vision 2383 (Derived)",
+      "medium": "film",
+      "file": "kodak_2383_v1.json",
+      "sha256": "400c82b3d2cc3cf28ac978ff2b040b7a810fbe1f9a6a19715b7bf17c54bf56b1",
+      "model_type": "transmission",
+      "default_view": "xenon",
+      "allowed_views": [
+        "xenon"
+      ],
+      "method": "derived",
+      "approximation": true,
+      "license": "CC BY-SA 4.0; Xenon SPD BSD-3-Clause",
+      "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt). Xenon viewing uses Kinoton 75P projector SPD from colour-science/colour (BSD-3-Clause, see COLOUR_BSD3_LICENSE.txt)."
+    },
+    {
+      "id": "kodak_2393_v1",
+      "name": "Kodak Vision Premier 2393 (Derived)",
+      "medium": "film",
+      "file": "kodak_2393_v1.json",
+      "sha256": "b7e15d4a0a0c3649977073131c1164c5b3ab28a5ad28920b922669960979ffb5",
+      "model_type": "transmission",
+      "default_view": "xenon",
+      "allowed_views": [
+        "xenon"
+      ],
+      "method": "derived",
+      "approximation": true,
+      "license": "CC BY-SA 4.0; Xenon SPD BSD-3-Clause",
+      "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt). Xenon viewing uses Kinoton 75P projector SPD from colour-science/colour (BSD-3-Clause, see COLOUR_BSD3_LICENSE.txt)."
+    },
+    {
+      "id": "kodak_endura_premier_v1",
+      "name": "Kodak Professional Endura Premier (Derived)",
+      "medium": "paper",
+      "file": "kodak_endura_premier_v1.json",
+      "sha256": "993b8e4aeb298b63ef23105bcb5b8932258c90124d915f04c45caf7c6ec9aa25",
+      "model_type": "reflection",
+      "default_view": "d50",
+      "allowed_views": [
+        "d50",
+        "d65"
+      ],
+      "method": "derived",
+      "approximation": true,
+      "license": "CC BY-SA 4.0",
+      "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt)."
+    },
+    {
+      "id": "fuji_crystal_archive_typeii_v1",
+      "name": "Fujicolor Crystal Archive Type II (Derived)",
+      "medium": "paper",
+      "file": "fuji_crystal_archive_typeii_v1.json",
+      "sha256": "e0eef97c3070af22b1c8239ef3bd06d4638f774d8acc6d25969191d917d128e7",
+      "model_type": "reflection",
+      "default_view": "d50",
+      "allowed_views": [
+        "d50",
+        "d65"
+      ],
+      "method": "derived",
+      "approximation": true,
+      "license": "CC BY-SA 4.0",
+      "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt)."
+    }
+  ]
+}

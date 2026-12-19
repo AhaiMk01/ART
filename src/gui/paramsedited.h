@@ -47,6 +47,7 @@ public:
     bool drcompression;
     bool filmNegative;
     bool filmSimulation;
+    bool printProjection;
     bool flatfield;
     bool general;
     bool gradient;

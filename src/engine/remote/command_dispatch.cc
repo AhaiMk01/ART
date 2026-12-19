@@ -20,6 +20,7 @@
 #include "../clutparams.h"
 #include "../clutstore.h"
 #include "../imgiomanager.h"
+#include "../ipprintprojection.h"
 #include "../profilestore.h"
 #include "../thumbfile.h"
 #include "../../utils/multilangmgr.h"
@@ -43,6 +44,72 @@ Glib::ustring abspath(const Glib::ustring &f, const std::string &cwd)
     Glib::ustring ret(p);
     g_free(p);
     return ret;
+}
+
+
+namespace {
+
+void appendSplitEnvPaths(const char *envName, std::vector<Glib::ustring> &out)
+{
+    const char *envVal = std::getenv(envName);
+    if (!envVal || !*envVal) {
+        return;
+    }
+    const std::string s(envVal);
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    size_t start = 0;
+    while (start <= s.size()) {
+        size_t end = s.find(sep, start);
+        if (end == std::string::npos) {
+            end = s.size();
+        }
+        std::string item = s.substr(start, end - start);
+        const size_t a = item.find_first_not_of(" \t\r\n");
+        const size_t b = item.find_last_not_of(" \t\r\n");
+        if (a != std::string::npos && b != std::string::npos) {
+            out.emplace_back(item.substr(a, b - a + 1));
+        }
+        if (end == s.size()) {
+            break;
+        }
+        start = end + 1;
+    }
+}
+
+} // namespace
+
+PrintStockAccessPolicy
+buildPrintStockAccessPolicy(const Glib::ustring &activeImageFile,
+                            const std::vector<Glib::ustring> &attachedFiles)
+{
+    PrintStockAccessPolicy policy;
+    policy.enforced = true;
+
+    const auto addRoot = [&policy](const Glib::ustring &r) {
+        if (!r.empty()) {
+            policy.roots.push_back(r);
+        }
+    };
+    addRoot(getPrintStocksDir());
+    if (!activeImageFile.empty()) {
+        const Glib::ustring dir = Glib::path_get_dirname(activeImageFile);
+        if (!dir.empty() && dir != ".") {
+            addRoot(dir);
+        }
+    }
+    appendSplitEnvPaths("ART_PRINT_STOCK_ROOTS", policy.roots);
+
+    for (const auto &f : attachedFiles) {
+        if (!f.empty()) {
+            policy.exactFiles.push_back(f);
+        }
+    }
+    appendSplitEnvPaths("ART_PRINT_STOCK_ATTACHED", policy.exactFiles);
+    return policy;
 }
 
 
@@ -429,7 +496,8 @@ void cmd_export(Context &c, Args &a)
 {
     const char *usage =
         "usage: export OUTFILE [--format F] [--quality N] [--subsampling N] "
-        "[--bits N] [--float] [--compression none|zip] [--overwrite] [--fast [SIZE]] [--profile FILE]"
+        "[--bits N] [--float] [--compression none|zip] [--overwrite] "
+        "[--fast [SIZE]] [--profile FILE] [--intent display|scene_linear]"
         " | export --list-formats";
     const auto formats = export_formats();
 
@@ -446,13 +514,26 @@ void cmd_export(Context &c, Args &a)
     }
 
     ExportRequest req;
-    Glib::ustring fv, qv, sv, bv, cv;
+    Glib::ustring fv, qv, sv, bv, cv, iv;
     const bool has_format = take_option(a, "--format", fv);
     const bool has_quality = take_option(a, "--quality", qv);
     const bool has_subs = take_option(a, "--subsampling", sv);
     const bool has_bits = take_option(a, "--bits", bv);
     const bool has_comp = take_option(a, "--compression", cv);
+    const bool has_intent = take_option(a, "--intent", iv);
     const bool has_float = take_flag(a, "--float");
+    if (has_intent) {
+        if (iv == "display") {
+            req.intent = RenderIntent::DISPLAY;
+        } else if (iv == "scene_linear") {
+            req.intent = RenderIntent::SCENE_LINEAR;
+        } else {
+            throw std::runtime_error(
+                "unsupported_intent: invalid --intent (expected display or "
+                "scene_linear): " +
+                iv);
+        }
+    }
     Glib::ustring pv;
     if (take_option(a, "--profile", pv)) {
         // a partial profile (sidecar) that overrides settings for this export
@@ -567,7 +648,7 @@ void cmd_export(Context &c, Args &a)
     } else if (fmt == "tif") {
         reject(has_quality, "--quality", "jpg");
         reject(has_subs, "--subsampling", "jpg");
-        req.bits = 16;
+        req.bits = (req.intent == RenderIntent::SCENE_LINEAR) ? 32 : 16;
         if (has_bits) {
             req.bits = num(bv, "--bits", 8, 32);
             if (req.bits != 8 && req.bits != 16 && req.bits != 32) {
@@ -596,12 +677,77 @@ void cmd_export(Context &c, Args &a)
         req.bits = 32;
     }
 
+    if (req.intent == RenderIntent::SCENE_LINEAR) {
+        if (req.format != "tif" || !req.isFloat || req.bits != 32) {
+            throw std::runtime_error(
+                "unsupported_intent: scene_linear export requires 32-bit "
+                "float TIFF (--format tif --bits 32 --float)");
+        }
+        if (req.fast) {
+            throw std::runtime_error(
+                "unsupported_intent: scene_linear export cannot be combined "
+                "with --fast");
+        }
+    }
+
     if (!c.host.current()) {
         no_image();
     }
     auto reply = c.reply;
-    c.host.whenReady(reply, [=](CommandTarget &t) {
-        t.exportImage(req, image_reply(reply, req.format));
+    auto audit = std::make_shared<ExportAuditInfo>();
+    req.auditOut = audit.get();
+    c.host.whenReady(reply, [req, reply, audit](CommandTarget &t) {
+        const auto format = req.format;
+        const auto intent = req.intent;
+        t.exportImage(
+            req,
+            [reply, format, intent, audit](
+                bool ok, const Glib::ustring &msg, int w, int h) {
+                if (!ok) {
+                    reply->fail(msg);
+                    return;
+                }
+                json::Value r = json::Value::object();
+                r.set("file", msg);
+                if (w >= 0 && h >= 0) {
+                    r.set("width", w).set("height", h);
+                }
+                if (!format.empty()) {
+                    r.set("format", format);
+                }
+                if (w < 0 || h < 0) {
+                    r.set("queued", true);
+                }
+                const std::string intentStr =
+                    !audit->renderIntent.empty()
+                        ? audit->renderIntent
+                        : (intent == RenderIntent::SCENE_LINEAR
+                               ? std::string("scene_linear")
+                               : std::string("display"));
+                r.set("render_intent", intentStr);
+                if (w >= 0 && h >= 0) {
+                    json::Value suppressed = json::Value::array();
+                    for (const auto &s : audit->suppressedTools) {
+                        suppressed.push(s);
+                    }
+                    r.set("requested_drt", audit->requestedDrt)
+                        .set("effective_drt", audit->effectiveDrt)
+                        .set("suppressed_tools", suppressed)
+                        .set("actual_view", audit->actualView)
+                        .set("stock_sha256", audit->stockSha256)
+                        .set("standards_sha256", audit->standardsSha256)
+                        .set("model_type", audit->modelType)
+                        .set("quality", audit->quality)
+                        .set("working_profile", audit->workingProfile)
+                        .set("output_profile", audit->outputProfile)
+                        .set("gamut_compressor_active",
+                             audit->gamutCompressorActive)
+                        .set("gamut_compressed", audit->gamutCompressed)
+                        .set("gamut_affected_frac", audit->gamutAffectedFrac)
+                        .set("gamut_path", audit->gamutPath);
+                }
+                reply->ok(r);
+            });
     });
 }
 
@@ -731,16 +877,23 @@ void cmd_sample_spots(Context &c, Args &a)
 void cmd_stage_stats(Context &c, Args &a)
 {
     const char *usage =
-        "usage: stage-stats [--stage converted] [--bins N] [--maxsize N] "
-        "[--region X0,Y0,X1,Y1] [--preview OUT.jpg] [--overwrite]";
+        "usage: stage-stats [--stage converted|projection_input|projected] "
+        "[--bins N] [--maxsize N] [--region X0,Y0,X1,Y1] [--preview OUT.jpg] "
+        "[--overwrite]";
     StageStatsRequest req;
     Glib::ustring stage_val, bins_val, maxsize_val, region_val, preview_val;
     if (take_option(a, "--stage", stage_val)) {
         if (stage_val == "converted") {
             req.stage = SpotStage::CONVERTED;
+        } else if (stage_val == "projection_input") {
+            req.stage = SpotStage::PROJECTION_INPUT;
+        } else if (stage_val == "projected") {
+            req.stage = SpotStage::PROJECTED;
         } else {
             throw std::runtime_error(
-                "invalid --stage (expected converted): " + stage_val);
+                "invalid --stage (expected converted, projection_input or "
+                "projected): " +
+                stage_val);
         }
     }
     if (take_option(a, "--bins", bins_val)) {
@@ -782,6 +935,11 @@ void cmd_stage_stats(Context &c, Args &a)
     if (take_option(a, "--preview", preview_val)) {
         if (preview_val.empty()) {
             throw std::runtime_error("--preview path must not be empty");
+        }
+        if (req.stage != SpotStage::CONVERTED) {
+            throw std::runtime_error(
+                "stage_unavailable: --preview is not supported for "
+                "projection_input or projected stages");
         }
         req.imagePath = abspath(preview_val, c.cwd).raw();
     }
@@ -1121,6 +1279,140 @@ void cmd_snapshot_overwrite(Context &c, Args &a)
 }
 
 
+void cmd_list_print_stocks(Context &c, Args &a)
+{
+    if (!a.empty()) {
+        throw std::runtime_error("usage: list-print-stocks");
+    }
+    PrintProjectionError err;
+    const auto entries = listBuiltInPrintStocks(&err);
+    if (!err.ok()) {
+        throw std::runtime_error(err.full());
+    }
+    json::Value arr = json::Value::array();
+    for (const auto &e : entries) {
+        json::Value views = json::Value::array();
+        for (const auto &v : e.allowedViews) {
+            views.push(v);
+        }
+        json::Value prov = json::Value::object();
+        prov.set("method", e.method)
+            .set("license", e.license)
+            .set("attribution", e.attribution);
+        json::Value item = json::Value::object();
+        item.set("id", e.id)
+            .set("name", e.name)
+            .set("medium", e.medium)
+            .set("file", e.file)
+            .set("sha256", e.sha256)
+            .set("model", e.modelType)
+            .set("model_type", e.modelType)
+            .set("method", e.method)
+            .set("approximation", e.approximation)
+            .set("license", e.license)
+            .set("attribution", e.attribution)
+            .set("default_view", e.defaultView)
+            .set("views", views)
+            .set("allowed_views", views)
+            .set("provenance", prov)
+            .set("available", e.available)
+            .set("unavailable_reason", e.unavailableReason);
+        if (!e.available && !e.unavailableReason.empty()) {
+            item.set("reason", e.unavailableReason);
+        }
+        arr.push(item);
+    }
+    json::Value r = json::Value::object();
+    r.set("stocks", arr);
+    c.reply->ok(r);
+}
+
+
+void cmd_validate_print_stock(Context &c, Args &a)
+{
+    const char *usage =
+        "usage: validate-print-stock PATH [--image FILE] [--attach FILE]...";
+    const auto resolvePathArg = [&c](const Glib::ustring &arg) -> Glib::ustring {
+        if (arg.empty()) {
+            return {};
+        }
+        const std::string rawArg = arg.raw();
+        const bool isUncOrUri =
+            (rawArg.size() >= 2 &&
+             ((rawArg[0] == '\\' && rawArg[1] == '\\') ||
+              (rawArg[0] == '/' && rawArg[1] == '/'))) ||
+            (rawArg.find("://") != std::string::npos);
+        return isUncOrUri ? arg : abspath(arg, c.cwd);
+    };
+
+    Glib::ustring imageArg;
+    const bool hasImageOpt = take_option(a, "--image", imageArg);
+    std::vector<Glib::ustring> attachedFiles;
+    Glib::ustring attachArg;
+    while (take_option(a, "--attach", attachArg)) {
+        if (!attachArg.empty()) {
+            attachedFiles.push_back(resolvePathArg(attachArg));
+        }
+    }
+    for (const auto &x : a) {
+        if (x.compare(0, 2, "--") == 0) {
+            throw std::runtime_error("unknown option: " + x);
+        }
+    }
+    if (a.size() != 1) {
+        throw std::runtime_error(usage);
+    }
+
+    Glib::ustring activeImage;
+    if (hasImageOpt) {
+        activeImage = resolvePathArg(imageArg);
+    } else if (CommandTarget *t = c.host.current()) {
+        Glib::ustring info;
+        if (t->getInfoText(info)) {
+            const std::string raw = info.raw();
+            if (raw.compare(0, 6, "file: ") == 0) {
+                const size_t eol = raw.find('\n');
+                activeImage =
+                    raw.substr(6, eol == std::string::npos ? std::string::npos
+                                                           : eol - 6);
+            }
+        }
+    }
+    const auto policy = buildPrintStockAccessPolicy(activeImage, attachedFiles);
+    const Glib::ustring path = resolvePathArg(a[0]);
+    PrintStock stock;
+    PrintProjectionError err;
+    if (!validatePrintStockFile(path, stock, err, &policy)) {
+        throw std::runtime_error(err.full());
+    }
+    json::Value views = json::Value::array();
+    for (const auto &v : stock.allowedViews) {
+        views.push(v);
+    }
+    json::Value prov = json::Value::object();
+    prov.set("author", stock.provenance.author)
+        .set("source", stock.provenance.source)
+        .set("revision", stock.provenance.revision)
+        .set("license", stock.provenance.license)
+        .set("process", stock.provenance.process)
+        .set("geometry", stock.provenance.geometry)
+        .set("method", stock.provenance.method)
+        .set("notes", stock.provenance.notes);
+    json::Value r = json::Value::object();
+    r.set("valid", true)
+        .set("id", stock.id)
+        .set("name", stock.name)
+        .set("medium", stock.mediumString())
+        .set("sha256", stock.sha256)
+        .set("model", stock.modelTypeString())
+        .set("method", stock.provenance.method)
+        .set("default_view", stock.defaultView)
+        .set("views", views)
+        .set("provenance", prov);
+    c.reply->ok(r);
+}
+
+
 void cmd_get_version(Context &c, Args &a)
 {
     if (a.size() != 0) {
@@ -1133,6 +1425,31 @@ void cmd_get_version(Context &c, Args &a)
         Glib::build_filename(gui::Options::ART_base_dir, "AboutThisBuild.txt");
 
     r.set("version", std::string(ART_VERSION));
+    r.set("print_projection_protocol", 1);
+
+    json::Value ppTargets = json::Value::array();
+    ppTargets.push("kodak_2383_v1");
+    ppTargets.push("kodak_2393_v1");
+    ppTargets.push("kodak_endura_premier_v1");
+    ppTargets.push("fuji_crystal_archive_typeii_v1");
+    ppTargets.push("agx_neutral_v1");
+    ppTargets.push("custom");
+    r.set("print_projection_targets", ppTargets);
+
+    json::Value statsStages = json::Value::array();
+    statsStages.push("converted");
+    if (c.host.supportsProjectionStageStats()) {
+        statsStages.push("projection_input");
+        statsStages.push("projected");
+    }
+    r.set("stage_stats_stages", statsStages);
+
+    json::Value exportIntents = json::Value::array();
+    exportIntents.push("display");
+    if (c.host.supportsSceneLinearExport()) {
+        exportIntents.push("scene_linear");
+    }
+    r.set("export_intents", exportIntents);
     
     if (Glib::file_test(about_file_name, Glib::FILE_TEST_EXISTS)) {
         FILE *f = g_fopen(about_file_name.c_str(), "rt");
@@ -1199,6 +1516,8 @@ void registerActiveImageVerbs(Dispatcher &d)
     d.add("get-spot-wb", cmd_get_spot_wb);
     d.add("sample-spots", cmd_sample_spots);
     d.add("stage-stats", cmd_stage_stats);
+    d.add("list-print-stocks", cmd_list_print_stocks);
+    d.add("validate-print-stock", cmd_validate_print_stock);
     d.add("get-clut-params", cmd_get_clut_params);
     d.add("export", cmd_export);
     d.add("get-version", cmd_get_version);

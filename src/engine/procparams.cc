@@ -2364,6 +2364,154 @@ bool FilmSimulationParams::operator!=(const FilmSimulationParams &other) const
     return !(*this == other);
 }
 
+PrintProjectionParams::PrintProjectionParams()
+    : enabled(false), version(1), target(Target::AgxNeutralV1), stockURI(),
+      stockSHA256(), view(View::Stock), printExposureEV(0.0),
+      lightsRGB{{0.0, 0.0, 0.0}}, preflash(0.0), printGamma(1.0),
+      viewingFlare(0.0)
+{
+}
+
+bool PrintProjectionParams::operator==(
+    const PrintProjectionParams &other) const
+{
+    return enabled == other.enabled && version == other.version &&
+           target == other.target && stockURI == other.stockURI &&
+           stockSHA256 == other.stockSHA256 && view == other.view &&
+           printExposureEV == other.printExposureEV &&
+           lightsRGB == other.lightsRGB && preflash == other.preflash &&
+           printGamma == other.printGamma &&
+           viewingFlare == other.viewingFlare;
+}
+
+bool PrintProjectionParams::operator!=(
+    const PrintProjectionParams &other) const
+{
+    return !(*this == other);
+}
+
+const char *PrintProjectionParams::targetToString(Target t)
+{
+    switch (t) {
+    case Target::AgxNeutralV1:
+        return "agx_neutral_v1";
+    case Target::Kodak2383V1:
+        return "kodak_2383_v1";
+    case Target::Kodak2393V1:
+        return "kodak_2393_v1";
+    case Target::KodakEnduraPremierV1:
+        return "kodak_endura_premier_v1";
+    case Target::FujiCrystalArchiveTypeIIV1:
+        return "fuji_crystal_archive_typeii_v1";
+    case Target::Custom:
+        return "custom";
+    }
+    return "agx_neutral_v1";
+}
+
+bool PrintProjectionParams::targetFromString(const Glib::ustring &s,
+                                             Target &out)
+{
+    if (s == "agx_neutral_v1") {
+        out = Target::AgxNeutralV1;
+        return true;
+    }
+    if (s == "kodak_2383_v1") {
+        out = Target::Kodak2383V1;
+        return true;
+    }
+    if (s == "kodak_2393_v1") {
+        out = Target::Kodak2393V1;
+        return true;
+    }
+    if (s == "kodak_endura_premier_v1") {
+        out = Target::KodakEnduraPremierV1;
+        return true;
+    }
+    if (s == "fuji_crystal_archive_typeii_v1") {
+        out = Target::FujiCrystalArchiveTypeIIV1;
+        return true;
+    }
+    if (s == "custom") {
+        out = Target::Custom;
+        return true;
+    }
+    return false;
+}
+
+const char *PrintProjectionParams::viewToString(View v)
+{
+    switch (v) {
+    case View::Stock:
+        return "stock";
+    case View::Fixed:
+        return "fixed";
+    case View::Xenon:
+        return "xenon";
+    case View::D50:
+        return "d50";
+    case View::D65:
+        return "d65";
+    case View::Embedded:
+        return "embedded";
+    }
+    return "stock";
+}
+
+bool PrintProjectionParams::viewFromString(const Glib::ustring &s, View &out)
+{
+    if (s == "stock") {
+        out = View::Stock;
+        return true;
+    }
+    if (s == "fixed") {
+        out = View::Fixed;
+        return true;
+    }
+    if (s == "xenon") {
+        out = View::Xenon;
+        return true;
+    }
+    if (s == "d50") {
+        out = View::D50;
+        return true;
+    }
+    if (s == "d65") {
+        out = View::D65;
+        return true;
+    }
+    if (s == "embedded") {
+        out = View::Embedded;
+        return true;
+    }
+    return false;
+}
+
+std::vector<PrintProjectionParams::View>
+PrintProjectionParams::allowedViewsForTarget(Target t)
+{
+    switch (t) {
+    case Target::AgxNeutralV1:
+        return {View::Stock, View::Fixed};
+    case Target::Kodak2383V1:
+    case Target::Kodak2393V1:
+        return {View::Stock, View::Xenon};
+    case Target::KodakEnduraPremierV1:
+    case Target::FujiCrystalArchiveTypeIIV1:
+        return {View::Stock, View::D50, View::D65};
+    case Target::Custom:
+        return {View::Stock, View::Fixed, View::Xenon, View::D50, View::D65,
+                View::Embedded};
+    }
+    return {View::Stock};
+}
+
+bool PrintProjectionParams::isViewCompatibleWithTarget(Target t, View v)
+{
+    const auto allowed = allowedViewsForTarget(t);
+    return std::find(allowed.begin(), allowed.end(), v) != allowed.end();
+}
+
 SoftLightParams::SoftLightParams(): enabled(false), strength(30) {}
 
 bool SoftLightParams::operator==(const SoftLightParams &other) const
@@ -3064,6 +3212,7 @@ void ProcParams::setDefaults()
     resize = ResizeParams();
     icm = ColorManagementParams();
     filmSimulation = FilmSimulationParams();
+    printProjection = PrintProjectionParams();
     softlight = SoftLightParams();
     dehaze = DehazeParams();
     grain = GrainParams();
@@ -3859,6 +4008,38 @@ int ProcParams::save(ProgressListener *pl, bool save_general, KeyFile &keyFile,
             // filmSimulation.lut_params, keyFile);
             save_lut_params(keyFile, "Film Simulation", "ClutParams",
                             filmSimulation.lut_params);
+        }
+
+        // Print Projection
+        if (RELEVANT_(printProjection)) {
+            saveToKeyfile("Print Projection", "Version",
+                          printProjection.version, keyFile);
+            saveToKeyfile("Print Projection", "Enabled",
+                          printProjection.enabled, keyFile);
+            saveToKeyfile("Print Projection", "Target",
+                          Glib::ustring(PrintProjectionParams::targetToString(
+                              printProjection.target)),
+                          keyFile);
+            auto uri = filenameToUri(printProjection.stockURI, basedir);
+            saveToKeyfile("Print Projection", "StockURI", uri, keyFile);
+            saveToKeyfile("Print Projection", "StockSHA256",
+                          printProjection.stockSHA256, keyFile);
+            saveToKeyfile("Print Projection", "View",
+                          Glib::ustring(PrintProjectionParams::viewToString(
+                              printProjection.view)),
+                          keyFile);
+            saveToKeyfile("Print Projection", "PrintExposureEV",
+                          printProjection.printExposureEV, keyFile);
+            saveToKeyfile("Print Projection", "LightsRGB",
+                          std::vector<double>(printProjection.lightsRGB.begin(),
+                                              printProjection.lightsRGB.end()),
+                          keyFile);
+            saveToKeyfile("Print Projection", "Preflash",
+                          printProjection.preflash, keyFile);
+            saveToKeyfile("Print Projection", "PrintGamma",
+                          printProjection.printGamma, keyFile);
+            saveToKeyfile("Print Projection", "ViewingFlare",
+                          printProjection.viewingFlare, keyFile);
         }
 
         // RGB curves
@@ -5710,6 +5891,152 @@ int ProcParams::load(ProgressListener *pl, bool load_general,
             }
         }
 
+        if (keyFile.has_group("Print Projection") &&
+            RELEVANT_(printProjection)) {
+            auto ppErr = [&](const char *key, const Glib::ustring &detail) {
+                std::cerr << "[Print Projection] invalid " << key << ": "
+                          << detail << "\n";
+                filmNegIdError = true;
+            };
+            if (keyFile.has_key("Print Projection", "Version")) {
+                int ver = 1;
+                if (assignFromKeyfile(keyFile, "Print Projection", "Version",
+                                      ver)) {
+                    printProjection.version = ver;
+                } else {
+                    ppErr("Version", "expected integer");
+                }
+            }
+            assignFromKeyfile(keyFile, "Print Projection", "Enabled",
+                              printProjection.enabled);
+            if (printProjection.enabled && printProjection.version != 1) {
+                ppErr("Version",
+                      Glib::ustring::compose("unsupported version %1",
+                                             printProjection.version));
+            }
+            bool targetLoaded = false;
+            bool viewLoaded = false;
+            {
+                Glib::ustring s;
+                if (assignFromKeyfile(keyFile, "Print Projection", "Target",
+                                      s)) {
+                    if (!PrintProjectionParams::targetFromString(
+                            s, printProjection.target)) {
+                        ppErr("Target", s);
+                    } else {
+                        targetLoaded = true;
+                    }
+                }
+            }
+            {
+                // Do not stat or open custom stock paths during ProcParams::load
+                // (especially when dormant / enabled == false).
+                Glib::ustring s;
+                if (assignFromKeyfile(keyFile, "Print Projection", "StockURI",
+                                      s)) {
+                    printProjection.stockURI = filenameFromUri(s, basedir);
+                }
+            }
+            {
+                Glib::ustring s;
+                if (assignFromKeyfile(keyFile, "Print Projection",
+                                      "StockSHA256", s)) {
+                    if (!s.empty()) {
+                        bool ok = (s.raw().size() == 64);
+                        for (char ch : s.raw()) {
+                            if (!((ch >= '0' && ch <= '9') ||
+                                  (ch >= 'a' && ch <= 'f'))) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) {
+                            ppErr("StockSHA256",
+                                  "expected 64 lowercase hex characters");
+                        } else {
+                            printProjection.stockSHA256 = s;
+                        }
+                    } else {
+                        printProjection.stockSHA256.clear();
+                    }
+                }
+            }
+            {
+                Glib::ustring s;
+                if (assignFromKeyfile(keyFile, "Print Projection", "View", s)) {
+                    if (!PrintProjectionParams::viewFromString(
+                            s, printProjection.view)) {
+                        ppErr("View", s);
+                    } else {
+                        viewLoaded = true;
+                    }
+                }
+            }
+            if (targetLoaded && !viewLoaded) {
+                if (!PrintProjectionParams::isViewCompatibleWithTarget(
+                        printProjection.target, printProjection.view)) {
+                    printProjection.view = PrintProjectionParams::View::Stock;
+                }
+            } else if (viewLoaded && (targetLoaded || !pedited)) {
+                if (!PrintProjectionParams::isViewCompatibleWithTarget(
+                        printProjection.target, printProjection.view)) {
+                    ppErr(
+                        "View",
+                        Glib::ustring::compose(
+                            "view \"%1\" is incompatible with target \"%2\"",
+                            PrintProjectionParams::viewToString(
+                                printProjection.view),
+                            PrintProjectionParams::targetToString(
+                                printProjection.target)));
+                }
+            }
+            auto loadBoundedDouble = [&](const char *key, double lo, double hi,
+                                         double &dst) {
+                double val = dst;
+                if (assignFromKeyfile(keyFile, "Print Projection", key, val)) {
+                    if (!std::isfinite(val) || val < lo || val > hi) {
+                        ppErr(key, Glib::ustring::compose(
+                                       "out of range [%1, %2]", lo, hi));
+                    } else {
+                        dst = val;
+                    }
+                }
+            };
+            loadBoundedDouble("PrintExposureEV", -8.0, 8.0,
+                              printProjection.printExposureEV);
+            {
+                std::vector<double> vals;
+                NumberList list = {vals};
+                if (assignFromKeyfile(keyFile, "Print Projection", "LightsRGB",
+                                      list)) {
+                    if (vals.size() != 3) {
+                        ppErr("LightsRGB", "expected three values");
+                    } else {
+                        bool ok = true;
+                        for (double v : vals) {
+                            if (!std::isfinite(v) || v < -100.0 || v > 100.0) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) {
+                            ppErr("LightsRGB",
+                                  "values must be finite in [-100, 100]");
+                        } else {
+                            for (int i = 0; i < 3; ++i) {
+                                printProjection.lightsRGB[i] = vals[i];
+                            }
+                        }
+                    }
+                }
+            }
+            loadBoundedDouble("Preflash", 0.0, 1.0, printProjection.preflash);
+            loadBoundedDouble("PrintGamma", 0.25, 4.0,
+                              printProjection.printGamma);
+            loadBoundedDouble("ViewingFlare", 0.0, 0.20,
+                              printProjection.viewingFlare);
+        }
+
         if (keyFile.has_group("RGB Curves") && RELEVANT_(rgbCurves)) {
             if (ppVersion >= 329) {
                 assignFromKeyfile(keyFile, "RGB Curves", "Enabled",
@@ -6868,7 +7195,8 @@ bool ProcParams::operator==(const ProcParams &other) const
            ppEQ_(perspective) && ppEQ_(gradient) && ppEQ_(pcvignette) &&
            ppEQ_(cacorrection) && ppEQ_(vignetting) && ppEQ_(chmixer) &&
            ppEQ_(blackwhite) && ppEQ_(hsl) && ppEQ_(resize) && ppEQ_(raw) &&
-           ppEQ_(icm) && ppEQ_(filmSimulation) && ppEQ_(softlight) &&
+           ppEQ_(icm) && ppEQ_(filmSimulation) && ppEQ_(printProjection) &&
+           ppEQ_(softlight) &&
            ppEQ_(rgbCurves) && ppEQ_(metadata) && ppEQ_(dehaze) &&
            ppEQ_(grain) && ppEQ_(smoothing) && ppEQ_(colorcorrection) &&
            ppEQ_(filmNegative) && ppEQ_(spot);

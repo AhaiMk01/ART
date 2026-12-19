@@ -39,6 +39,7 @@
 #include "imageio.h"
 #include "improccoordinator.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "linalgebra.h"
 #include "opthelper.h"
 #include "pixelsmap.h"
@@ -946,7 +947,30 @@ namespace {
 
 const char *stageName(SpotStage s)
 {
-    return s == SpotStage::CONVERTED ? "converted" : "source";
+    switch (s) {
+    case SpotStage::CONVERTED:
+        return "converted";
+    case SpotStage::PROJECTION_INPUT:
+        return "projection_input";
+    case SpotStage::PROJECTED:
+        return "projected";
+    case SpotStage::SOURCE:
+    default:
+        return "source";
+    }
+}
+
+void jstr(std::ostream &o, const std::string &s)
+{
+    o << '"';
+    for (unsigned char ch : s) {
+        if (ch == '"' || ch == '\\') {
+            o << '\\' << char(ch);
+        } else if (ch >= 0x20) {
+            o << char(ch);
+        }
+    }
+    o << '"';
 }
 
 const char *stageUnit(SpotStage)
@@ -1240,6 +1264,7 @@ bool filmStageStats(Imagefloat *img, const ProcParams &params,
 {
     res = StageStatsResult();
     res.stage = req.stage;
+    res.bins = req.bins;
     res.film = filmStageName(params);
     if (req.stage != SpotStage::CONVERTED) {
         res.error = "the stage must be converted";
@@ -1454,16 +1479,419 @@ bool filmStageStats(Imagefloat *img, const ProcParams &params,
     return true;
 }
 
+bool projectionStageStats(Imagefloat *img, const ProcParams &params,
+                          const StageStatsRequest &req, StageStatsResult &res,
+                          const PrintProjectionMetrics *metrics,
+                          const std::vector<std::string> &suppressedTools)
+{
+    res = StageStatsResult();
+    res.stage = req.stage;
+    res.bins = req.bins;
+    res.domain = (req.stage == SpotStage::PROJECTION_INPUT) ? "scene_edited"
+                                                            : "display_linear";
+    res.workingProfile = img ? img->colorSpace().raw()
+                             : params.icm.workingProfile.raw();
+    res.suppressedTools = suppressedTools;
+    res.effectiveDrt = procparams::PrintProjectionParams::targetToString(
+        params.printProjection.target);
+    res.actualView.clear();
+
+    if (req.stage != SpotStage::PROJECTION_INPUT &&
+        req.stage != SpotStage::PROJECTED) {
+        res.error = "stage_unavailable: expected projection_input or projected";
+        return false;
+    }
+    if (!req.imagePath.empty()) {
+        res.error = "stage_unavailable: preview JPEG is not supported for "
+                    "projection_input or projected stages";
+        return false;
+    }
+    if (req.bins < 2 || req.bins > 1024 || req.maxsize < 0) {
+        res.error = "bins must be from 2 to 1024 and maxsize >= 0";
+        return false;
+    }
+    if (req.hasRegion &&
+        !(std::isfinite(req.x0) && std::isfinite(req.y0) &&
+          std::isfinite(req.x1) && std::isfinite(req.y1) && req.x0 >= 0 &&
+          req.y0 >= 0 && req.x1 <= 1 && req.y1 <= 1 && req.x0 < req.x1 &&
+          req.y0 < req.y1)) {
+        res.error = "the region must satisfy 0 <= x0 < x1 <= 1 and "
+                    "0 <= y0 < y1 <= 1";
+        return false;
+    }
+
+    res.lo = -6553.5;
+    res.hi = 131070.0;
+
+    // Make a RGB mode-safe view without mutating caller expectations
+    img->setMode(Imagefloat::Mode::RGB, true);
+    img->syncCpu();
+    const int iw = img->getWidth();
+    const int ih = img->getHeight();
+    if (iw <= 0 || ih <= 0) {
+        res.error = "stage_unavailable: empty image";
+        return false;
+    }
+    res.sourceWidth = iw;
+    res.sourceHeight = ih;
+
+    res.region[0] = req.hasRegion ? req.x0 : 0.0;
+    res.region[1] = req.hasRegion ? req.y0 : 0.0;
+    res.region[2] = req.hasRegion ? req.x1 : 1.0;
+    res.region[3] = req.hasRegion ? req.y1 : 1.0;
+
+    int rx0 = 0, ry0 = 0, rx1 = iw, ry1 = ih;
+    if (req.hasRegion) {
+        rx0 = std::max(0, std::min(iw - 1, static_cast<int>(std::floor(req.x0 * iw))));
+        ry0 = std::max(0, std::min(ih - 1, static_cast<int>(std::floor(req.y0 * ih))));
+        rx1 = std::max(rx0 + 1, std::min(iw, static_cast<int>(std::ceil(req.x1 * iw))));
+        ry1 = std::max(ry0 + 1, std::min(ih, static_cast<int>(std::ceil(req.y1 * ih))));
+    }
+    const int sw = rx1 - rx0;
+    const int sh = ry1 - ry0;
+    int ow = sw, oh = sh;
+    const int longest = std::max(sw, sh);
+    if (req.maxsize > 0 && longest > req.maxsize) {
+        const double s = double(req.maxsize) / double(longest);
+        ow = std::max(1, std::min(sw, static_cast<int>(std::floor(sw * s + 0.5))));
+        oh = std::max(1, std::min(sh, static_cast<int>(std::floor(sh * s + 0.5))));
+        res.sampled = true;
+    } else {
+        res.sampled = false;
+    }
+    res.width = ow;
+    res.height = oh;
+
+    // Box-average in linear light if downscaling, else copy region directly
+    std::vector<float> vals[3];
+    for (int c = 0; c < 3; ++c) {
+        vals[c].resize(size_t(ow) * oh);
+    }
+    long long finitePixels = 0;
+    long long anyAboveOne = 0;
+    long long allAboveOne = 0;
+    if (ow == sw && oh == sh) {
+        for (int oy = 0; oy < oh; ++oy) {
+            const float *rr = img->r(ry0 + oy);
+            const float *rg = img->g(ry0 + oy);
+            const float *rb = img->b(ry0 + oy);
+            for (int ox = 0; ox < ow; ++ox) {
+                const float r = rr[rx0 + ox];
+                const float g = rg[rx0 + ox];
+                const float b = rb[rx0 + ox];
+                const size_t idx = size_t(oy) * ow + ox;
+                vals[0][idx] = r;
+                vals[1][idx] = g;
+                vals[2][idx] = b;
+                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                    ++finitePixels;
+                    const float mx = std::max(r, std::max(g, b));
+                    const float mn = std::min(r, std::min(g, b));
+                    if (mx > 65535.f) {
+                        ++anyAboveOne;
+                    }
+                    if (mn > 65535.f) {
+                        ++allAboveOne;
+                    }
+                }
+            }
+        }
+    } else {
+        Imagefloat ds(ow, oh);
+        ds.syncCpuForWrite();
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+        for (int oy = 0; oy < oh; ++oy) {
+            const int ya = ry0 + static_cast<int>(int64_t(oy) * sh / oh);
+            const int yb = std::max(
+                ya + 1, ry0 + static_cast<int>(int64_t(oy + 1) * sh / oh));
+            for (int ox = 0; ox < ow; ++ox) {
+                const int xa = rx0 + static_cast<int>(int64_t(ox) * sw / ow);
+                const int xb = std::max(
+                    xa + 1, rx0 + static_cast<int>(int64_t(ox + 1) * sw / ow));
+                double sr = 0, sg = 0, sb = 0;
+                for (int y = ya; y < yb; ++y) {
+                    const float *r = img->r(y);
+                    const float *g = img->g(y);
+                    const float *b = img->b(y);
+                    for (int x = xa; x < xb; ++x) {
+                        sr += r[x];
+                        sg += g[x];
+                        sb += b[x];
+                    }
+                }
+                const double n = double(yb - ya) * (xb - xa);
+                ds.r(oy, ox) = static_cast<float>(sr / n);
+                ds.g(oy, ox) = static_cast<float>(sg / n);
+                ds.b(oy, ox) = static_cast<float>(sb / n);
+            }
+        }
+        for (int y = 0; y < oh; ++y) {
+            const float *rr = ds.r(y);
+            const float *rg = ds.g(y);
+            const float *rb = ds.b(y);
+            for (int x = 0; x < ow; ++x) {
+                const float r = rr[x], g = rg[x], b = rb[x];
+                const size_t idx = size_t(y) * ow + x;
+                vals[0][idx] = r;
+                vals[1][idx] = g;
+                vals[2][idx] = b;
+                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                    ++finitePixels;
+                    const float mx = std::max(r, std::max(g, b));
+                    const float mn = std::min(r, std::min(g, b));
+                    if (mx > 65535.f) {
+                        ++anyAboveOne;
+                    }
+                    if (mn > 65535.f) {
+                        ++allAboveOne;
+                    }
+                }
+            }
+        }
+    }
+
+    const double totalSampled = double(ow) * double(oh);
+    if (totalSampled > 0.0) {
+        res.anyAboveOneFrac = double(anyAboveOne) / totalSampled;
+        res.allAboveOneFrac = double(allAboveOne) / totalSampled;
+    }
+
+    // Channel stats with sorted linear interpolation percentiles at (N-1)*p
+    // and upper-endpoint inclusive histogram
+    const double span = res.hi - res.lo;
+    for (int c = 0; c < 3; ++c) {
+        StageChannelStats &out = res.ch[c];
+        out = StageChannelStats();
+        out.hist.assign(req.bins, 0);
+        std::vector<float> fin;
+        fin.reserve(vals[c].size());
+        double sum = 0.0;
+        double mn = std::numeric_limits<double>::infinity();
+        double mx = -std::numeric_limits<double>::infinity();
+        long long negCount = 0;
+        long long aboveOneCount = 0;
+        for (float f : vals[c]) {
+            if (!std::isfinite(f)) {
+                ++out.nonfinite;
+                continue;
+            }
+            const double d = f;
+            fin.push_back(f);
+            sum += d;
+            mn = std::min(mn, d);
+            mx = std::max(mx, d);
+            if (d < 0.0) {
+                ++negCount;
+            }
+            if (d > 65535.0) {
+                ++aboveOneCount;
+            }
+            if (d < res.lo) {
+                ++out.below;
+            } else if (d > res.hi) {
+                ++out.above;
+            } else {
+                int bin = static_cast<int>(((d - res.lo) / span) * req.bins);
+                if (bin >= req.bins) {
+                    bin = req.bins - 1;
+                }
+                if (bin < 0) {
+                    bin = 0;
+                }
+                ++out.hist[bin];
+            }
+        }
+        if (!fin.empty()) {
+            out.min = mn;
+            out.max = mx;
+            out.mean = sum / double(fin.size());
+            out.negativeFrac = double(negCount) / totalSampled;
+            out.aboveOneFrac = double(aboveOneCount) / totalSampled;
+            std::sort(fin.begin(), fin.end());
+            auto pctInterp = [&fin](double p) -> double {
+                const double pos = p * double(fin.size() - 1);
+                const size_t i0 = static_cast<size_t>(std::floor(pos));
+                const size_t i1 = std::min(fin.size() - 1, i0 + 1);
+                const double frac = pos - double(i0);
+                return double(fin[i0]) * (1.0 - frac) + double(fin[i1]) * frac;
+            };
+            out.p01 = pctInterp(0.01);
+            out.p50 = pctInterp(0.50);
+            out.p99 = pctInterp(0.99);
+        }
+    }
+
+    res.projTotalPixels = uint64_t(sw) * uint64_t(sh);
+    if (metrics) {
+        if (!metrics->effectiveDrt.empty()) {
+            res.effectiveDrt = metrics->effectiveDrt;
+        }
+        res.stockSha256 = metrics->stockSha256;
+        res.standardsSha256 = metrics->standardsSha256;
+        res.modelType = metrics->modelType;
+        res.quality = metrics->quality;
+        res.actualView = metrics->actualView;
+        if (metrics->totalPixels > 0) {
+            res.hasProjectionMetrics = true;
+            res.projIsAgx = metrics->isAgx;
+            res.projTotalPixels = metrics->totalPixels;
+            res.negVirtualCount = metrics->negativeVirtualPixels;
+            const double denom = double(metrics->totalPixels);
+            res.negVirtualFrac = double(metrics->negativeVirtualPixels) / denom;
+            for (int c = 0; c < 3; ++c) {
+                res.hdLowHits[c] = metrics->hdLowHits[c];
+                res.hdHighHits[c] = metrics->hdHighHits[c];
+                res.agxLowRailHits[c] = metrics->agxLowRailHits[c];
+                res.agxHighRailHits[c] = metrics->agxHighRailHits[c];
+                res.hdLowHitFrac[c] = double(metrics->hdLowHits[c]) / denom;
+                res.hdHighHitFrac[c] = double(metrics->hdHighHits[c]) / denom;
+                res.agxLowRailHitFrac[c] =
+                    double(metrics->agxLowRailHits[c]) / denom;
+                res.agxHighRailHitFrac[c] =
+                    double(metrics->agxHighRailHits[c]) / denom;
+            }
+        }
+    }
+    return true;
+}
+
 std::string stageStatsJson(const StageStatsResult &res)
 {
     std::ostringstream o;
     o.imbue(std::locale::classic());
     o.precision(9);
+    if (res.stage == SpotStage::PROJECTION_INPUT ||
+        res.stage == SpotStage::PROJECTED) {
+        o << "{\"stage\":\"" << stageName(res.stage) << "\",\"unit\":\""
+          << stageUnit(res.stage) << "\",\"domain\":";
+        jstr(o, res.domain);
+        o << ",\"working_profile\":";
+        jstr(o, res.workingProfile);
+        o << ",\"width\":" << res.width << ",\"height\":" << res.height
+          << ",\"source_width\":" << res.sourceWidth
+          << ",\"source_height\":" << res.sourceHeight << ",\"region\":[";
+        for (int i = 0; i < 4; ++i) {
+            if (i) {
+                o << ",";
+            }
+            jnum(o, res.region[i]);
+        }
+        o << "],\"sampled\":" << (res.sampled ? "true" : "false")
+          << ",\"bins\":" << (res.bins > 0 ? res.bins : int(res.ch[0].hist.size()))
+          << ",\"range\":[";
+        jnum(o, res.lo);
+        o << ",";
+        jnum(o, res.hi);
+        o << "],\"any_above_one_frac\":";
+        jnum(o, res.anyAboveOneFrac);
+        o << ",\"all_above_one_frac\":";
+        jnum(o, res.allAboveOneFrac);
+        o << ",\"channels\":[";
+        for (int c = 0; c < 3; ++c) {
+            const StageChannelStats &s = res.ch[c];
+            o << (c ? "," : "") << "{";
+            const char *names[] = {"min",          "max",           "mean",
+                                   "p01",          "p50",           "p99",
+                                   "negative_frac", "above_one_frac"};
+            const double nums[] = {s.min,          s.max,          s.mean,
+                                   s.p01,          s.p50,          s.p99,
+                                   s.negativeFrac, s.aboveOneFrac};
+            for (int i = 0; i < 8; ++i) {
+                o << "\"" << names[i] << "\":";
+                jnum(o, nums[i]);
+                o << ",";
+            }
+            o << "\"underflow_count\":" << s.below
+              << ",\"overflow_count\":" << s.above
+              << ",\"nonfinite\":" << s.nonfinite << ",\"hist\":[";
+            for (size_t i = 0; i < s.hist.size(); ++i) {
+                o << (i ? "," : "") << s.hist[i];
+            }
+            o << "]}";
+        }
+        o << "],\"projection_metrics\":{";
+        o << "\"effective_drt\":";
+        jstr(o, res.effectiveDrt);
+        o << ",\"suppressed_tools\":[";
+        for (size_t i = 0; i < res.suppressedTools.size(); ++i) {
+            if (i) {
+                o << ",";
+            }
+            jstr(o, res.suppressedTools[i]);
+        }
+        o << "],\"stock_sha256\":";
+        jstr(o, res.stockSha256);
+        o << ",\"standards_sha256\":";
+        jstr(o, res.standardsSha256);
+        o << ",\"model\":";
+        jstr(o, res.modelType);
+        o << ",\"quality\":";
+        jstr(o, res.quality);
+        o << ",\"actual_view\":";
+        jstr(o, res.actualView);
+        if (res.projTotalPixels > 0) {
+            o << ",\"pixel_count\":" << res.projTotalPixels;
+        }
+        if (res.hasProjectionMetrics) {
+            if (res.projIsAgx) {
+                o << ",\"agx_low_rail_hits\":[" << res.agxLowRailHits[0] << ","
+                  << res.agxLowRailHits[1] << "," << res.agxLowRailHits[2]
+                  << "],\"agx_high_rail_hits\":[" << res.agxHighRailHits[0]
+                  << "," << res.agxHighRailHits[1] << ","
+                  << res.agxHighRailHits[2]
+                  << "],\"agx_rail_hit_frac\":{\"low\":[";
+                for (int c = 0; c < 3; ++c) {
+                    if (c) {
+                        o << ",";
+                    }
+                    jnum(o, res.agxLowRailHitFrac[c]);
+                }
+                o << "],\"high\":[";
+                for (int c = 0; c < 3; ++c) {
+                    if (c) {
+                        o << ",";
+                    }
+                    jnum(o, res.agxHighRailHitFrac[c]);
+                }
+                o << "]}";
+            } else {
+                o << ",\"negative_virtual_count\":" << res.negVirtualCount
+                  << ",\"negative_virtual_frac\":";
+                jnum(o, res.negVirtualFrac);
+                o << ",\"hd_low_hits\":[" << res.hdLowHits[0] << ","
+                  << res.hdLowHits[1] << "," << res.hdLowHits[2]
+                  << "],\"hd_high_hits\":[" << res.hdHighHits[0] << ","
+                  << res.hdHighHits[1] << "," << res.hdHighHits[2]
+                  << "],\"hd_low_hit_frac\":[";
+                for (int c = 0; c < 3; ++c) {
+                    if (c) {
+                        o << ",";
+                    }
+                    jnum(o, res.hdLowHitFrac[c]);
+                }
+                o << "],\"hd_high_hit_frac\":[";
+                for (int c = 0; c < 3; ++c) {
+                    if (c) {
+                        o << ",";
+                    }
+                    jnum(o, res.hdHighHitFrac[c]);
+                }
+                o << "]";
+            }
+        }
+        o << "}}";
+        return o.str();
+    }
+
     o << "{\"stage\":\"" << stageName(res.stage) << "\",\"unit\":\""
       << stageUnit(res.stage) << "\",\"film\":\"" << res.film
       << "\",\"width\":" << res.width << ",\"height\":" << res.height
       << ",\"source_width\":" << res.sourceWidth
-      << ",\"source_height\":" << res.sourceHeight << ",\"w\":";
+      << ",\"source_height\":" << res.sourceHeight
+      << ",\"bins\":" << (res.bins > 0 ? res.bins : int(res.ch[0].hist.size()))
+      << ",\"w\":";
     jnum(o, res.w);
     o << ",\"range\":[";
     jnum(o, res.lo);

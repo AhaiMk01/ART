@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "../ipprintprojection.h"
 #include "../procparams.h"
 #include "../rtengine.h"
 #include "remote_reply.h"
@@ -62,6 +63,8 @@ struct ExportRequest {
     bool overwrite = false;  // replace an existing file
     Glib::ustring profile;   // absolute; a partial profile (.arp) applied to
                              // the parameters of the export only (empty: none)
+    RenderIntent intent = RenderIntent::DISPLAY;
+    ExportAuditInfo *auditOut = nullptr;
 };
 
 // Completion of a command that writes an image: on success `msg` is the file
@@ -189,6 +192,9 @@ public:
     {
         return imagefile + ".arp";
     }
+    // Host capability queries for `get-version`
+    virtual bool supportsSceneLinearExport() const { return true; }
+    virtual bool supportsProjectionStageStats() const { return true; }
 };
 
 
@@ -234,6 +240,13 @@ void registerActiveImageVerbs(Dispatcher &d);
 
 // `f` made absolute (and normalised) against `cwd`
 Glib::ustring abspath(const Glib::ustring &f, const std::string &cwd);
+// Build an enforced agent access policy for custom print stock access:
+// roots = built-in print_stocks dir, active image's parent dir (if any), and
+// ART_PRINT_STOCK_ROOTS entries; exactFiles = attachedFiles +
+// ART_PRINT_STOCK_ATTACHED entries (exact file grants only).
+PrintStockAccessPolicy buildPrintStockAccessPolicy(
+    const Glib::ustring &activeImageFile = Glib::ustring(),
+    const std::vector<Glib::ustring> &attachedFiles = {});
 // removes the option `name` from args; true if present
 bool take_flag(Args &args, const Glib::ustring &name);
 // removes the option `name <value>` from args; false if not present, throws

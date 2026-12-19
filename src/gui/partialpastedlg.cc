@@ -59,6 +59,7 @@ std::vector<ToggleInfo> get_toggles(ParamsEdited &pedited)
 
         {"PARTIALPASTE_CHANNELMIXERBW", &pedited.blackwhite, 2, nullptr},
         {"PARTIALPASTE_FILMSIMULATION", &pedited.filmSimulation, 2, nullptr},
+        {"PARTIALPASTE_PRINTPROJECTION", &pedited.printProjection, 2, nullptr},
         {"PARTIALPASTE_SOFTLIGHT", &pedited.softlight, 2, nullptr},
         {"PARTIALPASTE_PCVIGNETTE", &pedited.pcvignette, 2, nullptr},
         {"PARTIALPASTE_GRADIENT", &pedited.gradient, 2, nullptr},

@@ -68,7 +68,7 @@ class PreviewCatcher: public eng::DetailedCropListener {
 public:
     PreviewCatcher(int cx, int cy, int cw, int ch, int skip):
         cx_(cx), cy_(cy), cw_(cw), ch_(ch), skip_(skip), ready_(false),
-        w_(0), h_(0)
+        failed_(false), w_(0), h_(0)
     {
     }
 
@@ -82,6 +82,8 @@ public:
         ch_ = ch;
         skip_ = skip;
         ready_ = false;
+        failed_ = false;
+        error_.clear();
     }
 
     void getWindow(int &cx, int &cy, int &cw, int &ch, int &skip) override
@@ -108,18 +110,33 @@ public:
         w_ = imgtrue->getWidth();
         h_ = imgtrue->getHeight();
         data_.assign(imgtrue->getData(), imgtrue->getData() + 3 * w_ * h_);
+        failed_ = false;
+        error_.clear();
         ready_ = true;
     }
 
-    bool take(std::vector<unsigned char> &data, int &w, int &h)
+    void cropFailed(const Glib::ustring &error) override
+    {
+        std::lock_guard<std::mutex> lck(mtx_);
+        failed_ = true;
+        error_ = error.empty() ? Glib::ustring("preview render failed") : error;
+        ready_ = true;
+    }
+
+    bool take(std::vector<unsigned char> &data, int &w, int &h, bool &failed,
+              Glib::ustring &error)
     {
         std::lock_guard<std::mutex> lck(mtx_);
         if (!ready_) {
             return false;
         }
-        data.swap(data_);
-        w = w_;
-        h = h_;
+        failed = failed_;
+        error = error_;
+        if (!failed_) {
+            data.swap(data_);
+            w = w_;
+            h = h_;
+        }
         return true;
     }
 
@@ -127,6 +144,8 @@ private:
     int cx_, cy_, cw_, ch_, skip_;
     std::mutex mtx_;
     bool ready_;
+    bool failed_;
+    Glib::ustring error_;
     int w_, h_;
     std::vector<unsigned char> data_;
 };
@@ -293,6 +312,9 @@ void EditSession::open(const Glib::ustring &filename)
         ipc_->setPreviewScale(10); // as the editor does
         fname_ = filename;
         sidecar_ = paramFileFor(filename);
+        static_cast<eng::ImProcCoordinator *>(ipc_.get())
+            ->setPrintStockAccessPolicy(
+                remote::buildPrintStockAccessPolicy(fname_));
 
         // the sidecar, if there is one, else the default profile
         pp::ProcParamsWithSnapshots saved;
@@ -622,8 +644,10 @@ void EditSession::renderPreview(
     std::vector<unsigned char> buf;
     int w = 0, h = 0;
     bool got = false;
+    bool failed = false;
+    Glib::ustring renderErr;
     for (int ticks = 0; ticks < 3000 && !got; ++ticks) { // 60 s
-        got = catcher.take(buf, w, h);
+        got = catcher.take(buf, w, h, failed, renderErr);
         if (!got) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -639,6 +663,10 @@ void EditSession::renderPreview(
     // would also touch the processor
     crop->waitIdle();
     preview_->stuck = false;
+    if (failed) {
+        done(false, renderErr, 0, 0);
+        return;
+    }
     if (!keep) {
         // DetailedCrop::destroy() does nothing: the crop must be deleted (its
         // destructor leaves the list of the processor and frees its buffers,
@@ -704,6 +732,7 @@ void EditSession::exportImage(
     opts.isFloat = req.isFloat;
     opts.tiffUncompressed = req.uncompressed;
     opts.fast = req.fast;
+    opts.intent = req.intent;
     normalizeExportOptions(opts);
 
     pp::ProcParams params;
@@ -728,14 +757,26 @@ void EditSession::exportImage(
         done(false, "impossible to create the processing job", 0, 0);
         return;
     }
+    job->setPrintStockAccessPolicy(
+        remote::buildPrintStockAccessPolicy(fname_));
+    ExportAuditInfo localAudit;
+    ExportAuditInfo *audit = req.auditOut ? req.auditOut : &localAudit;
+    std::string exportErr;
     int w = 0, h = 0;
-    const int rc = runExportJob(job, opts, req.outfile, nullptr, w, h);
+    const int rc =
+        runExportJob(job, opts, req.outfile, nullptr, w, h, audit, &exportErr);
     if (rc == 1) {
-        done(false, "failure in processing " + fname_, 0, 0);
+        done(false,
+             exportErr.empty() ? ("failure in processing " + fname_)
+                               : Glib::ustring(exportErr),
+             0, 0);
     } else if (rc != 0) {
         // do not leave a truncated file behind
         g_unlink(req.outfile.c_str());
-        done(false, "failure in saving to " + req.outfile, 0, 0);
+        done(false,
+             exportErr.empty() ? ("failure in saving to " + req.outfile)
+                               : Glib::ustring(exportErr),
+             0, 0);
     } else {
         if (hooks_.embedParams && hooks_.embedParams()) {
             // the export is done: failing to embed the parameters is not an
@@ -855,6 +896,8 @@ bool EditSession::stageStats(const eng::StageStatsRequest &req,
         err = "impossible to create the processing job";
         return false;
     }
+    job->setPrintStockAccessPolicy(
+        remote::buildPrintStockAccessPolicy(fname_));
     int errorCode = 0;
     const bool ok = eng::stageStats(job, req, res, errorCode);
     eng::ProcessingJob::destroy(job);

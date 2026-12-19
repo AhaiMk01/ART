@@ -58,6 +58,7 @@ set(NONCLISOURCEFILES
     filepanel.cc
     filethumbnailbuttonset.cc
     filmsimulation.cc
+    printprojection.cc
     filterpanel.cc
     flatcurveeditorsubgroup.cc
     flatfield.cc

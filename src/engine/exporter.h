@@ -39,21 +39,32 @@ struct ExportOptions {
     bool isFloat = false;
     bool tiffUncompressed = true;
     bool fast = false; // the fast export pipeline (ART-cli -f)
+    RenderIntent intent = RenderIntent::DISPLAY;
 };
 
 // fill in what is left to default (format, bits)
 void normalizeExportOptions(ExportOptions &opts);
 
+// Validate intent/writer/output-profile compatibility at a single boundary.
+// Returns true if valid; otherwise false with a typed error in `errOut`.
+bool validateExportOptions(const ExportOptions &opts,
+                           const art::engine::procparams::ProcParams &params,
+                           std::string &errOut);
+
 // merge the profile that goes with the output format (if any) into `params`
+// (no-op for RenderIntent::SCENE_LINEAR).
 void applyExportProfile(art::engine::procparams::ProcParams &params,
                         const ExportOptions &opts);
 
 // Render `job` (which becomes invalid) and write the result to `outfile`.
-// `opts` must be normalised. Returns 0 on success; otherwise 1 if the
-// processing failed and 2 if the file could not be written. On success
-// `w` and `h` are the size of the image.
+// `opts` must be normalised. Automatically enforces `opts.intent` on `job`
+// and validates writer compatibility at one boundary. Returns 0 on success;
+// otherwise 1 if validation or processing failed and 2 if the file could not
+// be written. On success `w` and `h` are the size of the image.
 int runExportJob(art::engine::ProcessingJob *job, const ExportOptions &opts,
                  const Glib::ustring &outfile,
-                 art::engine::ProgressListener *pl, int &w, int &h);
+                 art::engine::ProgressListener *pl, int &w, int &h,
+                 art::engine::ExportAuditInfo *auditOut = nullptr,
+                 std::string *errorOut = nullptr);
 
 }} // namespace art::engine

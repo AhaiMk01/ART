@@ -27,6 +27,7 @@
 #include "image8.h"
 #include "imagesource.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "procevents.h"
 #include "rtengine.h"
 #include "stagecache.h"
@@ -172,6 +173,7 @@ protected:
     // written with mProcessing held
     PipelineTimes previewTimes_;
     ProcParams params;
+    ProcParams effectiveParams;
     ProcParams paramsBackup;
     TweakOperator *tweakOperator;
     // Guards the span from backupParams()/tweakOperator->tweakParams() to
@@ -188,6 +190,7 @@ protected:
     Glib::ustring lastOutputProfile;
     RenderingIntent lastOutputIntent;
     bool lastOutputBPC;
+    PrintStockAccessPolicy printStockAccessPolicy_;
 
     // members of the updater:
     std::mutex updater_mutex_;
@@ -255,6 +258,20 @@ public:
                            RenderingIntent &intent) const override;
     void setSoftProofing(bool softProof, GamutCheck gamutCheck) override;
     void setSharpMask(bool sharpMask) override;
+    void setPrintStockAccessPolicy(const PrintStockAccessPolicy &policy)
+    {
+        art::utils::MyMutex::MyLock lock(mProcessing);
+        printStockAccessPolicy_ = policy;
+        ipf.setPrintProjectionAccessPolicy(
+            printStockAccessPolicy_.enforced ? &printStockAccessPolicy_
+                                             : nullptr);
+    }
+    void clearPrintStockAccessPolicy()
+    {
+        art::utils::MyMutex::MyLock lock(mProcessing);
+        printStockAccessPolicy_ = PrintStockAccessPolicy();
+        ipf.setPrintProjectionAccessPolicy(nullptr);
+    }
     bool updateTryLock() override
     {
         // return updaterThreadStart.trylock();

@@ -10,6 +10,7 @@ set(THEMEDIR "themes")
 
 set(CTLSCRIPTSDIR "ctlscripts")
 set(LUTSDIR "luts")
+set(PRINTSTOCKSDIR "print_stocks")
 
 
 file(GLOB IMG_SVG LIST_DIRECTORIES false "images/svg/*")
@@ -65,6 +66,12 @@ install(DIRECTORY "images/icons" DESTINATION "${DATADIR}/images")
 
 install(DIRECTORY ${CTLSCRIPTSDIR} DESTINATION "${DATADIR}" COMPONENT libart_data FILES_MATCHING PATTERN "*.ctl")
 install(DIRECTORY ${LUTSDIR} DESTINATION "${DATADIR}" COMPONENT libart_data FILES_MATCHING REGEX ".*[^~]$")
+install(DIRECTORY ${PRINTSTOCKSDIR} DESTINATION "${DATADIR}" COMPONENT libart_data FILES_MATCHING REGEX ".*[^~]$")
+install(FILES
+    "${PRINTSTOCKSDIR}/SPEKTRAFILM_LICENSE.txt"
+    "${PRINTSTOCKSDIR}/COLOUR_BSD3_LICENSE.txt"
+    DESTINATION "${DATADIR}/${PRINTSTOCKSDIR}"
+    COMPONENT libart_data)
 
 # The lensfun database is not part of the source tree: point
 # LENSFUNDB_SOURCE_DIR at a version_1 directory (e.g. the one lensfun-update-data

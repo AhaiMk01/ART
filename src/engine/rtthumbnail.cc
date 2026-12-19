@@ -28,6 +28,7 @@
 #include "image8.h"
 #include "improccoordinator.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "median.h"
 #include "mytime.h"
 #include "rawimage.h"
@@ -37,10 +38,13 @@
 #include "settings.h"
 #include "stdimagesource.h"
 #include "utils.h"
+#include <deque>
 #include <glib/gstdio.h>
 #include <glibmm.h>
 #include <lcms2.h>
 #include <locale.h>
+#include <mutex>
+#include <unordered_map>
 #define BENCHMARK
 #include "StopWatch.h"
 #include "clutstore.h"
@@ -52,6 +56,47 @@ namespace art { namespace engine {
 
 
 namespace {
+
+struct RenderedThumbIdRegistry {
+    std::mutex mtx;
+    std::unordered_map<const IImage8 *, RenderedThumbnailIdentity> map;
+    std::deque<const IImage8 *> order;
+};
+
+RenderedThumbIdRegistry &renderedThumbIdRegistry()
+{
+    static RenderedThumbIdRegistry reg;
+    return reg;
+}
+
+std::string buildRenderedThumbnailExtraKey(
+    const std::string &ppKey, const procparams::ColorManagementParams &icm,
+    bool monitorBPC)
+{
+    std::string key = "pp=";
+    key += ppKey;
+    key += "|out=";
+    if (icm.outputProfile.empty() ||
+        icm.outputProfile == procparams::ColorManagementParams::NoICMString) {
+        key += "noicm";
+    } else if (icm.outputProfile ==
+               procparams::ColorManagementParams::NoProfileString) {
+        key += "none";
+    } else {
+        auto content = ICCStore::getInstance()->getContent(icm.outputProfile);
+        if (!content.getData().empty()) {
+            key += Glib::Checksum::compute_checksum(
+                Glib::Checksum::CHECKSUM_MD5, content.getData());
+        } else {
+            key += "missing:";
+            key += icm.outputProfile.raw();
+        }
+    }
+    key += "|oi=" + std::to_string(int(icm.outputIntent));
+    key += "|obpc=" + std::string(icm.outputBPC ? "1" : "0");
+    key += "|mbpc=" + std::string(monitorBPC ? "1" : "0");
+    return key;
+}
 
 void scale_colors(art::engine::RawImage *ri, float scale_mul[4], float cblack[4],
                   bool multiThread)
@@ -1141,10 +1186,13 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
     int fw = baseImg->getWidth();
     int fh = baseImg->getHeight();
 
-    ImProcFunctions ipf(&params,
+    ProcParams effParams;
+    resolveEffectiveProcParams(params, effParams);
+    ImProcFunctions ipf(&effParams,
                         forHistogramMatching); // enable multithreading when
                                                // forHistogramMatching is true
     ipf.setPipeline(ImProcFunctions::Pipeline::THUMBNAIL);
+    ipf.resetPrintProjectionState();
 
     const std::string resolvedTRC =
         isRaw ? std::string("raw_linear")
@@ -1200,11 +1248,6 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
     double tscale = 0.0;
     getDimensions(origFW, origFH, tscale);
     ipf.setScale((origFW * tscale) / rwidth);
-    // ipf.updateColorProfiles
-    // (ICCStore::getInstance()->getDefaultMonitorProfileName(),
-    // options.rtSettings.monitorIntent, false, false);
-    ipf.setMonitorTransform(
-        ICCStore::getInstance()->getThumbnailMonitorTransform());
 
     bool stop = ipf.process(ImProcFunctions::Stage::STAGE_0, baseImg);
 
@@ -1239,17 +1282,80 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
 
     stop = stop || ipf.process(ImProcFunctions::Stage::STAGE_1, baseImg);
     stop = stop || ipf.process(ImProcFunctions::Stage::STAGE_2, baseImg);
+
+    PrintProjectionMetrics thumbMetrics;
+    if (effParams.printProjection.enabled) {
+        ipf.setPrintProjectionMetricsOut(&thumbMetrics);
+    }
     stop = stop || ipf.process(ImProcFunctions::Stage::STAGE_3, baseImg);
+    ipf.setPrintProjectionMetricsOut(nullptr);
+
+    if (ipf.printProjectionFailed()) {
+        delete baseImg;
+        return nullptr;
+    }
+
+    // P2 G: Build rendered print-projection identity from the exact Stage 3
+    // execution (never recomputed from disk after rendering).
+    std::string renderedPpKey;
+    bool renderedIdentityValid = true;
+    if (!effParams.printProjection.enabled) {
+        renderedPpKey = "off";
+    } else if (ipf.printProjectionApplied()) {
+        if (thumbMetrics.isAgx) {
+            renderedPpKey =
+                "v1|agx_neutral_v1|analytic|" + thumbMetrics.actualView;
+        } else {
+            renderedPpKey = "v1|" + thumbMetrics.effectiveDrt + "|" +
+                            thumbMetrics.actualView + "|" +
+                            thumbMetrics.stockSha256 + "|" +
+                            thumbMetrics.standardsSha256;
+        }
+    } else {
+        renderedPpKey = "unapplied";
+        renderedIdentityValid = false;
+    }
 
     // obtain final image
     Image8 *readyImg = nullptr;
+    RenderedThumbnailIdentity renderedId;
     if (forMonitor) {
         readyImg = new Image8(fw, fh);
-        ipf.rgb2monitor(baseImg, readyImg, true);
+        if (ipf.printProjectionApplied()) {
+            // P1 #1: Print projection outputs output-encoded RGB, NOT Lab;
+            // route through an output-profile RGB -> monitor RGB transform
+            // matching the managed editor preview.
+            ipf.updateColorProfiles(
+                ICCStore::getInstance()->getDefaultMonitorProfileName(),
+                settings->monitorIntent, false, GAMUT_CHECK_OFF);
+            renderedId.monitorHash =
+                ICCStore::getInstance()->getThumbnailMonitorHash();
+            renderedId.extraIdentityKey = buildRenderedThumbnailExtraKey(
+                renderedPpKey, effParams.icm, settings->monitorBPC);
+            renderedId.valid = renderedIdentityValid;
+            ipf.rgb2monitor(baseImg, readyImg, false);
+        } else {
+            ipf.setMonitorTransform(
+                ICCStore::getInstance()->getThumbnailMonitorTransform());
+            renderedId.monitorHash =
+                ICCStore::getInstance()->getThumbnailMonitorHash();
+            renderedId.extraIdentityKey = buildRenderedThumbnailExtraKey(
+                renderedPpKey, effParams.icm, settings->monitorBPC);
+            renderedId.valid = renderedIdentityValid;
+            ipf.rgb2monitor(baseImg, readyImg, true);
+            ipf.setMonitorTransform(nullptr);
+        }
     } else {
-        readyImg = ipf.rgb2out(baseImg, 0, 0, fw, fh, params.icm, false);
+        readyImg = ipf.rgb2out(baseImg, 0, 0, fw, fh, effParams.icm, false);
     }
     delete baseImg;
+    if (!readyImg || ipf.printProjectionFailed()) {
+        delete readyImg;
+        return nullptr;
+    }
+    if (forMonitor) {
+        recordRenderedThumbnailIdentity(readyImg, renderedId);
+    }
 
     // calculate scale
     if (params.coarse.rotate == 90 || params.coarse.rotate == 270) {
@@ -1259,8 +1365,6 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
     }
 
     myscale = 1.0 / myscale;
-
-    ipf.setMonitorTransform(nullptr);
 
     return readyImg;
 }
@@ -2184,5 +2288,40 @@ Thumbnail *Thumbnail::loadInfoFromRaw(const Glib::ustring &fname,
     return tpp;
 }
 
+void recordRenderedThumbnailIdentity(const IImage8 *img,
+                                     const RenderedThumbnailIdentity &id)
+{
+    if (!img) {
+        return;
+    }
+    auto &reg = renderedThumbIdRegistry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    if (reg.map.find(img) == reg.map.end()) {
+        reg.order.push_back(img);
+        while (reg.order.size() > 256) {
+            const IImage8 *oldest = reg.order.front();
+            reg.order.pop_front();
+            reg.map.erase(oldest);
+        }
+    }
+    reg.map[img] = id;
+}
+
+bool takeRenderedThumbnailIdentity(const IImage8 *img,
+                                   RenderedThumbnailIdentity &out)
+{
+    if (!img) {
+        return false;
+    }
+    auto &reg = renderedThumbIdRegistry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    auto it = reg.map.find(img);
+    if (it == reg.map.end()) {
+        return false;
+    }
+    out = std::move(it->second);
+    reg.map.erase(it);
+    return true;
+}
 
 } } // namespace art::engine

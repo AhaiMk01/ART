@@ -18,6 +18,7 @@
  *  along with ART.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "stagecache.h"
+#include "ipprintprojection.h"
 #include "refreshmap.h"
 
 #include <algorithm>
@@ -92,6 +93,7 @@ StageCache::StageCache():
     cuts_(stageCuts()),
     bufs_(cuts_.size(), nullptr),
     states_(cuts_.size()),
+    proj_applied_(cuts_.size(), false),
     valid_(cuts_.size(), false),
     have_last_(false),
     first_step_(IPF::numSteps()),
@@ -131,6 +133,8 @@ void StageCache::free()
 void StageCache::invalidate()
 {
     std::fill(valid_.begin(), valid_.end(), false);
+    std::fill(proj_applied_.begin(), proj_applied_.end(), false);
+    last_asset_key_.clear();
     have_last_ = false;
 }
 
@@ -205,13 +209,33 @@ bool StageCache::run(ImProcFunctions &ipf, const procparams::ProcParams &params,
                      int todo, const Imagefloat *src, bool prev_stop,
                      bool refine)
 {
+    ipf.resetPrintProjectionState();
+
     const int N = IPF::numSteps();
     const int s0 = firstDirtyStep(todo);
     first_step_ = N;
-    // an update that was abandoned halfway leaves its images unfinished
+
+    // P2 #10: invalidate cuts at/after printProjection if external stock or
+    // spectral standards bytes changed even when ProcParams stayed equal.
+    const std::string assetKey = computePrintProjectionAssetKey(
+        params.printProjection, ipf.printProjectionAccessPolicy());
+    if (have_last_ && assetKey != last_asset_key_) {
+        const int projStep = IPF::stepIndex("printProjection");
+        if (projStep >= 0) {
+            for (size_t j = 0; j < cuts_.size(); ++j) {
+                if (cuts_[j] > projStep) {
+                    valid_[j] = false;
+                    proj_applied_[j] = false;
+                }
+            }
+        }
+    }
+
+    // an update that was abandoned halfway or failed leaves its images unfinished
     const bool unfinished =
         std::find(valid_.begin(), valid_.end(), false) != valid_.end();
     if (s0 >= N && !unfinished) {
+        ipf.setPrintProjectionApplied(printProjectionApplied());
         return stopped();
     }
 
@@ -235,6 +259,7 @@ bool StageCache::run(ImProcFunctions &ipf, const procparams::ProcParams &params,
     }
     for (size_t j = base + 1; j < cuts_.size(); ++j) {
         valid_[j] = false; // being recomputed
+        proj_applied_[j] = false;
     }
 
     ImProcFunctions::StopState st;
@@ -242,10 +267,12 @@ bool StageCache::run(ImProcFunctions &ipf, const procparams::ProcParams &params,
     int first = 0;
     if (base < 0) {
         st.prev = prev_stop;
+        ipf.setPrintProjectionApplied(false);
     } else {
         st = states_[base];
         cur = bufs_[base];
         first = cuts_[base];
+        ipf.setPrintProjectionApplied(proj_applied_[base]);
     }
     first_step_ = first;
 
@@ -263,11 +290,24 @@ bool StageCache::run(ImProcFunctions &ipf, const procparams::ProcParams &params,
     for (size_t j = base + 1; j < cuts_.size(); ++j) {
         cur->copyTo(bufs_[j]);
         ipf.processSteps(first, cuts_[j], bufs_[j], st);
+        if (ipf.printProjectionFailed()) {
+            // Never mark a failed cut as valid; keep downstream cuts invalid
+            // so any subsequent retry or disable re-evaluates cleanly.
+            for (size_t k = j; k < cuts_.size(); ++k) {
+                valid_[k] = false;
+                proj_applied_[k] = false;
+            }
+            last_asset_key_.clear();
+            return false;
+        }
         states_[j] = st;
+        proj_applied_[j] = ipf.printProjectionApplied();
         valid_[j] = true;
         cur = bufs_[j];
         first = cuts_[j];
     }
+
+    last_asset_key_ = assetKey;
 
     if (verify_) {
         verify(ipf, params, src, prev_stop);
@@ -282,6 +322,8 @@ void StageCache::verify(ImProcFunctions &ipf,
                         const procparams::ProcParams &params,
                         const Imagefloat *src, bool prev_stop)
 {
+    const bool savedApplied = ipf.printProjectionApplied();
+    ipf.resetPrintProjectionState();
     const Imagefloat *out = final();
     std::unique_ptr<Imagefloat> ref(
         new Imagefloat(out->getWidth(), out->getHeight()));
@@ -289,6 +331,8 @@ void StageCache::verify(ImProcFunctions &ipf,
     ImProcFunctions::StopState st;
     st.prev = prev_stop;
     ipf.processSteps(0, IPF::numSteps(), ref.get(), st);
+    ipf.resetPrintProjectionState();
+    ipf.setPrintProjectionApplied(savedApplied);
 
     ref->syncCpu();
     out->syncCpu();
@@ -297,6 +341,7 @@ void StageCache::verify(ImProcFunctions &ipf,
         return;
     }
     const int w = out->getWidth(), h = out->getHeight();
+    constexpr float VERIFY_TOL = 1.31f; // ~2e-5 * 65535 (Design line 335)
     double maxdiff = 0, sum = 0;
     size_t bad = 0;
     int bx = 0, by = 0;
@@ -306,7 +351,7 @@ void StageCache::verify(ImProcFunctions &ipf,
                                 std::abs(ref->g(y, x) - out->g(y, x)),
                                 std::abs(ref->b(y, x) - out->b(y, x))});
             sum += d;
-            if (!(d <= 4.f)) { // also catches NaNs
+            if (!(d <= VERIFY_TOL)) { // also catches NaNs
                 ++bad;
             }
             if (!(d <= maxdiff)) {
@@ -318,9 +363,9 @@ void StageCache::verify(ImProcFunctions &ipf,
     }
     fprintf(stderr,
             "StageCache VERIFY (n=%d, redo from step %d): %s: max diff %g at "
-            "(%d, %d), mean %g, %zu samples > 4\n",
+            "(%d, %d), mean %g, %zu samples > %g\n",
             int(cuts_.size()), first_step_, bad ? "MISMATCH" : "ok", maxdiff,
-            bx, by, sum / (double(w) * h), bad);
+            bx, by, sum / (double(w) * h), bad, double(VERIFY_TOL));
 }
 
 
