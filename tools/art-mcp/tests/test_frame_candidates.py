@@ -1,0 +1,239 @@
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fake_backend import DEFAULT_PROFILE, FakeArtBackend
+from PIL import Image
+
+from art_mcp import keyfile
+from art_mcp.axi import cli
+from art_mcp.axi.state import DiskStore, FileImageLocks, StatePreviews
+from art_mcp.render.session import RenderSession
+
+SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "film-negative" / "scripts" / "frame_candidates.py"
+spec = importlib.util.spec_from_file_location("film_frame_candidates", SCRIPT)
+fc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fc)
+
+SIZE = (300, 200)
+BASE, HOLE, MASK = 150, 235, 4
+
+
+def negative(box, bounded="base", seed=0, fade_right=0, blank=False):
+    """A scan of one frame: the picture in ``box`` (left, top, right, bottom, inclusive) on film base with
+    sprocket holes along the top and bottom, or inside an opaque holder mask."""
+    width, height = SIZE
+    rng = np.random.default_rng(seed)
+    a = np.full((height, width), BASE if bounded == "base" else MASK, np.uint8)
+    left, top, right, bottom = box
+    if not blank:
+        low, high = (40, 120) if bounded == "base" else (60, 200)
+        picture = rng.integers(low, high, (bottom - top + 1, right - left + 1)).astype(float)
+        if fade_right:
+            ramp = np.linspace(0, 1, fade_right)
+            picture[:, -fade_right:] = picture[:, -fade_right:] * (1 - ramp) + BASE * ramp
+        a[top : bottom + 1, left : right + 1] = picture.astype(np.uint8)
+    if bounded == "base":
+        for x in range(4, width - 10, 24):
+            a[0:6, x : x + 10] = HOLE
+            a[height - 6 : height, x : x + 10] = HOLE
+    return Image.fromarray(np.stack([a, a, a], axis=-1), "RGB")
+
+
+def boxes(lefts, top=14, width=250, height=170):
+    return [(left, top, left + width - 1, top + height - 1) for left in lefts]
+
+
+def close(found, box):
+    return found is not None and all(abs(a - b) <= 1 for a, b in zip(found, box, strict=True))
+
+
+def test_base_bounded_roll_gives_boxes_and_base_squares_outside_them():
+    truth = boxes([20, 26, 31, 24, 28])
+    roll, frames = fc.analyse([negative(box, seed=i) for i, box in enumerate(truth)])
+    assert roll["rows"]["bounded_by"] == roll["columns"]["bounded_by"] == "base"
+    assert abs(roll["columns"]["base_spacing"]["median"] - 250) <= 1
+    for box, frame in zip(truth, frames, strict=True):
+        assert close(frame["box"], box)
+        assert frame["from_roll"] == []
+        assert {side for side, *_ in frame["squares"]} == {"top", "bottom", "left", "right"}
+        pixels = np.asarray(negative(box, seed=truth.index(box)))[:, :, 0]
+        for _, x, y, size in frame["squares"]:
+            assert (pixels[y : y + size, x : x + size] == BASE).all()
+
+
+def test_an_edge_the_frame_does_not_show_is_placed_from_the_roll():
+    truth = boxes([20, 26, 31, 24, 28])
+    images = [negative(box, seed=i) for i, box in enumerate(truth)]
+    images[2] = negative(truth[2], seed=2, fade_right=60)
+    _, frames = fc.analyse(images)
+    assert close(frames[2]["box"], truth[2])
+    assert frames[2]["from_roll"] == ["right"]
+    assert "right" not in {side for side, *_ in frames[2]["squares"]}
+    assert all(frame["from_roll"] == [] for i, frame in enumerate(frames) if i != 2)
+
+
+def test_scene_edge_stronger_than_a_frame_edge_does_not_move_the_box():
+    truth = boxes([20, 26, 31, 24, 28])
+    images = [negative(box, seed=i) for i, box in enumerate(truth)]
+    left, top, right, bottom = truth[1]
+    a = np.asarray(images[1]).copy()
+    a[top : bottom + 1, left + 150 : right + 1] = 148  # nearly as thin as the base: a weak right edge
+    a[top : bottom + 1, left + 100 : left + 150] = 20  # and a strong edge inside the picture
+    images[1] = Image.fromarray(a, "RGB")
+    _, frames = fc.analyse(images)
+    assert close(frames[1]["box"], truth[1])
+    assert "right" in frames[1]["own"]
+
+
+def test_mask_bounded_roll_gives_boxes_and_no_base():
+    truth = boxes([20, 22, 21, 20, 23])
+    roll, frames = fc.analyse([negative(box, bounded="mask", seed=i) for i, box in enumerate(truth)])
+    assert roll["rows"]["bounded_by"] == roll["columns"]["bounded_by"] == "mask"
+    for box, frame in zip(truth, frames, strict=True):
+        assert close(frame["box"], box)
+        assert frame["squares"] == []
+
+
+def test_frame_turned_a_quarter_is_read_with_the_rest_and_reported_as_it_lies():
+    truth = boxes([20, 26, 31, 24, 28])
+    images = [negative(box, seed=i) for i, box in enumerate(truth)]
+    images[3] = images[3].transpose(Image.Transpose.TRANSPOSE)
+    _, frames = fc.analyse(images)
+    left, top, right, bottom = truth[3]
+    assert close(frames[3]["box"], (top, left, bottom, right))
+    assert {side for side, *_ in frames[3]["squares"]} == {"top", "bottom", "left", "right"}
+    pixels = np.asarray(images[3])[:, :, 0]
+    for _, x, y, size in frames[3]["squares"]:
+        assert (pixels[y : y + size, x : x + size] == BASE).all()
+    assert all(close(frame["box"], box) for i, (frame, box) in enumerate(zip(frames, truth, strict=True)) if i != 3)
+
+
+def test_frame_with_edges_on_one_axis_only_gets_no_box():
+    truth = boxes([20, 26, 31, 24, 28])
+    images = [negative(box, seed=i) for i, box in enumerate(truth)]
+    a = np.full((SIZE[1], SIZE[0]), BASE, np.uint8)
+    a[:, 40:260] = 80  # a band from the top of the scan to the bottom: no top or bottom edge
+    images.append(Image.fromarray(np.stack([a, a, a], axis=-1), "RGB"))
+    _, frames = fc.analyse(images)
+    assert frames[-1] == {"box": None, "steps": {}, "from_roll": [], "own": {}, "inset": 0, "squares": []}
+
+
+def test_blank_frame_gets_no_box():
+    truth = boxes([20, 26, 31, 24, 28])
+    images = [negative(box, seed=i) for i, box in enumerate(truth)]
+    images.append(negative(truth[0], blank=True))
+    _, frames = fc.analyse(images)
+    assert frames[-1]["box"] is None and frames[-1]["squares"] == []
+    assert all(frame["box"] is not None for frame in frames[:-1])
+
+
+@pytest.fixture
+def backend():
+    return FakeArtBackend(frame_size=(1200, 800))
+
+
+@pytest.fixture
+def axi(tmp_path, monkeypatch, backend):
+    reports = []
+    monkeypatch.setenv("ART_AXI_HOME", str(tmp_path / "axi"))
+    monkeypatch.setattr(cli, "emit", reports.append)
+    monkeypatch.setattr(fc, "emit", reports.append)
+
+    def factory(ctx):
+        return RenderSession(
+            backend, tmp_path, StatePreviews(ctx.home / "previews"),
+            store=DiskStore(ctx.home), locks=FileImageLocks(ctx.home / "locks"),
+        )  # fmt: skip
+
+    def run(command, *args):
+        """`frames` is the skill script; any other command is art-axi's."""
+        argv = [str(a) for a in args]
+        code = fc.main(argv, factory) if command == "frames" else cli.run([command, *argv], factory)
+        return code, reports.pop()
+
+    return run
+
+
+@pytest.fixture
+def roll(tmp_path, backend):
+    folder = tmp_path / "roll"
+    folder.mkdir()
+    frames = []
+    for name in ("01.tif", "02.tif", "03.tif"):
+        path = folder / name
+        Image.new("RGB", (128, 64), (100, 110, 120)).save(path)
+        backend.metadata_by_path[str(path)] = {}
+        frames.append(path)
+    return frames
+
+
+def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_path, monkeypatch):
+    truth = boxes([20, 26, 31])
+    scans = iter(negative(box, seed=i) for i, box in enumerate(truth))
+    monkeypatch.setattr(fc, "load_preview", lambda path: next(scans))
+    folder = roll[0].parent
+    profile = keyfile.loads(DEFAULT_PROFILE)
+    profile.setdefault("Crop", {}).update({"Enabled": "true", "X": "100", "Y": "100", "W": "600", "H": "400"})
+    stored = keyfile.dumps(profile)
+    sidecar = roll[1].with_suffix(".tif.arp")
+    sidecar.write_text(stored)
+    assert axi("open", roll[2])[0] == 0
+    state = DiskStore(tmp_path / "axi")
+    before = state.get(roll[2]).changes.profile
+    listing = sorted(p.name for p in folder.iterdir())
+
+    out_file = tmp_path / "work" / "frames.jpg"
+    code, out = axi("frames", folder, "--thumb", "200", "--out", out_file)
+
+    assert code == 0 and out["failed"] == []
+    assert [f["name"] for f in out["frames"]] == ["01.tif", "02.tif", "03.tif"]
+    # A preview pixel is 1200 / 1024 pixels of the whole frame: the crop is off in the copies.
+    scale = 1200 / 1024
+    for frame, box in zip(out["frames"], truth, strict=True):
+        x, y, w, h = (int(v) for v in frame["crop"].split(","))
+        assert abs(x - box[0] * scale) <= 2 * scale and abs(y - box[1] * scale) <= 2 * scale
+        assert abs(w - 249 * scale) <= 3 * scale and abs(h - 169 * scale) <= 3 * scale
+        assert frame["inset"] >= 2
+    assert {row["side"] for row in out["base"]} == {"top", "bottom", "left", "right"}
+    for row in out["base"]:
+        x, y, size = (int(v) for v in row["spot"].split(","))
+        assert 0 <= x < 1200 and 0 <= y < 800 and size >= 2
+        assert row["avg_g"] is not None and row["d_vs_frame_mD_g"] is not None
+    with Image.open(out_file) as image:
+        assert image.width > 200
+    assert state.get(roll[2]).changes.profile == before
+    assert [wp.image for wp in state.all()] == [roll[2].resolve()]
+    assert sidecar.read_text() == stored
+    assert sorted(p.name for p in folder.iterdir()) == listing
+
+
+def test_frames_without_edges_come_back_without_candidates(axi, roll):
+    code, out = axi("frames", *roll, "--thumb", "100")
+    assert code == 0
+    assert [f["crop"] for f in out["frames"]] == [None, None, None]
+    assert out["base"] == []
+    assert out["roll"]["rows"]["bounded_by"] is None
+
+
+def test_a_frame_that_cannot_be_read_is_reported_and_left_out(axi, roll):
+    code, out = axi("frames", *roll, roll[0].parent / "09.tif", "--thumb", "100")
+    assert code == 1
+    assert [f["name"] for f in out["frames"]] == ["01.tif", "02.tif", "03.tif"]
+    assert [f["name"] for f in out["failed"]] == ["09.tif"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        (),
+        ("--all", "x.tif"),
+        ("only.tif.arp",),
+        ("x.tif", "--thumb", "8"),
+        ("x.tif", "--columns", "0"),
+        ("x.tif", "--out", "s.png"),
+    ],
+)
+def test_usage_errors(axi, args):
+    assert axi("frames", *args)[0] == 2
