@@ -83,6 +83,62 @@ def test_frame_without_neutrals_takes_its_light_group_mean(tmp_path):
     assert r["frames"]["10"]["B"]["final"] == pytest.approx(0.5, abs=1e-6)
 
 
+def test_keep_light_renders_every_other_light_as_recorded(tmp_path, capsys):
+    # one rule for the roll: the lamp frame (with neutrals) and the night frame
+    # (without) both take the daylight mean; daylight frames are fitted as before
+    offs = {"01": (-0.1, 0.2), "02": (-0.12, 0.22), "03": (-0.11, 0.21), "09": (-0.3, 0.5)}
+    extra = {"04": dict(light="daylight", squares=[]), "10": dict(light="night", squares=[])}
+    picks = roll(tmp_path, offs, light={"09": "lamp"}, extra=extra)
+    fold = ("--green", f"{DEN_G},{S_G}")
+    plain = run(tmp_path, picks, *fold)
+    assert "R" not in plain["frames"]["10"] and "edit_profile" not in plain["frames"]["10"]
+    assert plain["no_offset"] == ["10"]
+    assert "--keep-light" in capsys.readouterr().out
+    r = run(tmp_path, picks, *fold, "--keep-light", "daylight")
+    day = r["frames"]["04"]
+    for f in ("09", "10"):
+        fr = r["frames"][f]
+        assert fr["as_recorded"] == "daylight" and r["no_offset"] == []
+        for ch in "RB":
+            assert fr[ch]["final"] == day[ch]["final"] and fr[ch]["lam"] == 0.0
+        assert fr["namicolor"]["namicolor_shift"] == day["namicolor"]["namicolor_shift"]
+    assert r["frames"]["09"]["B"]["fit"] == pytest.approx(0.5, abs=1e-6)  # still reported
+    for f in ("01", "02", "03", "04"):
+        assert r["frames"][f]["B"] == plain["frames"][f]["B"]
+    # the lamp's colour is not a misfit: its rows stay out of the final residuals
+    assert r["residual_summary"]["B"]["final_max_abs_mD"] < 20
+    assert "left out of the final" in capsys.readouterr().out
+    for group in ("sun", "night"):  # no such group; a group with no neutrals
+        with pytest.raises(SystemExit):
+            pf.main([str(picks), "--keep-light", group])
+
+
+def test_an_unset_slope_stands_in_for_nothing(tmp_path, capsys):
+    # two frames do not set a slope; without --slopes or --prior the roll's own
+    # number is shown as such and no offset, verdict or profile is built on it
+    picks = roll(tmp_path, {"01": (-0.1, 0.2), "02": (-0.12, 0.22)})
+    data = json.loads(picks.read_text())
+    D = np.array([K[0] * 1.1 + 0.2, 1.1, K[2] * 1.1 - 0.2])
+    data["frames"]["01"]["squares"].append(dict(material="granite", object_id="rock", basis="uncertain",
+                                                avg=list(lin(D)), sd=[50.0] * 3, size=32))
+    for fr in data["frames"].values():
+        fr["searches"] = 2
+    picks.write_text(json.dumps(data))
+    r = run(tmp_path, picks, "--green", f"{DEN_G},{S_G}")
+    out = capsys.readouterr().out
+    assert r["checks"]
+    for ch in "RB":
+        assert r["slopes"][ch]["k"] is None and r["slopes"][ch]["slope_source"] == "unset"
+    assert r["slopes"]["R"]["roll_k"] == pytest.approx(K[0], abs=1e-6)
+    assert "k_R not set; the roll alone gives" in out and "disagrees" not in out
+    assert r["uncertain"] == [] and r["residual_summary"] == {}
+    assert all("R" not in fr and "edit_profile" not in fr for fr in r["frames"].values())
+    # a prior stands in for it: offsets, comparisons and profiles come back
+    r = run(tmp_path, picks, "--green", f"{DEN_G},{S_G}", "--prior", "0.8,1.05,0.05")
+    assert r["slopes"]["R"]["k"] is not None and r["uncertain"]
+    assert "edit_profile" in r["frames"]["01"]
+
+
 def test_deviation_from_the_rest_of_the_light(tmp_path):
     offs = {f"{i:02d}": (-0.1, 0.2) for i in range(5)}
     offs["05"] = (-0.1, 0.12)  # an off-white "white"
@@ -238,3 +294,372 @@ def test_mask_fits_the_density_art_aligns(tmp_path):
     assert r["slopes"]["B"]["k"] == pytest.approx(K[2], abs=1e-6)
     r0 = run(tmp_path, p)  # without the mask the fit sees other slopes
     assert abs(r0["slopes"]["R"]["k"] - K[0]) > 0.01
+
+
+def test_uniform_surface_recovers_slope_without_polluting_neutral_offsets(tmp_path):
+    # Each frame has only ONE neutral material (zero neutral slope span), plus
+    # a shaded non-neutral uniform_surface with a large intrinsic colour shift
+    # (+0.35 D in R, -0.25 D in B). Combined fit must set the slope accurately
+    # while keeping every frame's neutral offset strictly unpolluted.
+    offs = {f"{i:02d}": (-0.10 - 0.02 * i, 0.20 + 0.01 * i) for i in range(4)}
+    frames = {}
+    for i, (f, (oR, oB)) in enumerate(offs.items()):
+        dg_mat = 1.0 + 0.05 * i
+        D_mat = np.array([K[0] * dg_mat + oR, dg_mat, K[2] * dg_mat + oB])
+        sq = [dict(material="white paint", object_id="sign", basis="material",
+                   avg=list(lin(D_mat)), sd=[30.0] * 3, size=32)]
+        # Coloured uniform wall with shading from D_G = 0.7 to 1.4 (and two repeats at "bright")
+        c_shift = np.array([0.35 - 0.05 * i, 0.0, -0.25 + 0.04 * i])
+        for lvl, dg in (("dark", 0.7), ("bright", 1.4), ("bright", 1.4)):
+            D_s = np.array([K[0] * dg + oR, dg, K[2] * dg + oB]) + c_shift
+            sq.append(dict(material="beige stucco", object_id="wall", basis="uniform_surface",
+                           level=lvl, avg=list(lin(D_s)), sd=[30.0] * 3, size=32))
+        frames[f] = dict(light="daylight", s=1.0, searches=1, squares=sq)
+    p = tmp_path / "surf.json"
+    p.write_text(json.dumps(dict(frames=frames)))
+    r = run(tmp_path, p, "--green", f"{DEN_G},{S_G}")
+    assert r["checks"] == []
+    assert r["slopes"]["R"]["k"] == pytest.approx(K[0], abs=1e-6)
+    assert r["slopes"]["B"]["k"] == pytest.approx(K[2], abs=1e-6)
+    assert r["slopes"]["R"]["informative_frames"] == 4
+    assert len(r["uniform_surface"]) == 8  # 2 levels ("dark", "bright") x 4 frames
+    for f, (oR, oB) in offs.items():
+        assert r["frames"][f]["R"]["fit"] == pytest.approx(oR, abs=1e-6)
+        assert r["frames"][f]["B"]["fit"] == pytest.approx(oB, abs=1e-6)
+
+
+def test_uniform_surface_without_level_keeps_squares_distinct(tmp_path):
+    # Omitting `level` keeps each square on the same `(frame, object_id)` as a
+    # separate brightness observation instead of averaging them into one point.
+    frames = {}
+    for i in range(4):
+        sq = [dict(material="white paint", object_id="card", basis="material",
+                   avg=list(lin(np.array([K[0] * 1.0 - 0.1, 1.0, K[2] * 1.0 + 0.2]))),
+                   sd=[30.0] * 3, size=32)]
+        for dg in (0.65, 1.25):
+            D_s = np.array([K[0] * dg + 0.25, dg, K[2] * dg - 0.15])
+            sq.append(dict(material="concrete", object_id="pier", basis="uniform_surface",
+                           avg=list(lin(D_s)), sd=[30.0] * 3, size=32))
+        frames[f"F{i}"] = dict(light="daylight", s=1.0, squares=sq)
+    p = tmp_path / "nolevel.json"
+    p.write_text(json.dumps(dict(frames=frames)))
+    r = run(tmp_path, p)
+    assert r["checks"] == []
+    assert r["slopes"]["R"]["k"] == pytest.approx(K[0], abs=1e-6)
+    assert r["slopes"]["B"]["k"] == pytest.approx(K[2], abs=1e-6)
+    assert len(r["uniform_surface"]) == 8
+
+
+def test_uniform_surface_only_sets_slope_with_uncertain_offsets(tmp_path):
+    # No material rows, 4 frames of uniform_surface pairs + uncertain boulders:
+    # slope is SET by the roll (never by uncertain), offsets come from uncertain.
+    frames = {}
+    for i in range(4):
+        oR, oB = -0.10, 0.20
+        # Put a tilted uncertain boulder that would bias k if ever included in slope
+        D_u = np.array([1.25 * (0.8 + 0.2 * i) + oR, 0.8 + 0.2 * i, 0.70 * (0.8 + 0.2 * i) + oB])
+        sq = [dict(material="granite", object_id="rock", basis="uncertain",
+                   avg=list(lin(D_u)), sd=[30.0] * 3, size=32)]
+        for dg in (0.7, 1.3):
+            D_s = np.array([K[0] * dg + oR + 0.3, dg, K[2] * dg + oB - 0.2])
+            sq.append(dict(material="plaster", object_id="wall", basis="uniform_surface",
+                           avg=list(lin(D_s)), sd=[30.0] * 3, size=32))
+        frames[f"F{i}"] = dict(light="daylight", s=1.0, squares=sq)
+    p = tmp_path / "surf_unc.json"
+    p.write_text(json.dumps(dict(frames=frames)))
+    r = run(tmp_path, p)
+    assert r["checks"] == []
+    assert r["slopes"]["R"]["slope_source"] == "roll"
+    assert r["slopes"]["R"]["k"] == pytest.approx(K[0], abs=1e-6)
+    assert r["slopes"]["B"]["k"] == pytest.approx(K[2], abs=1e-6)
+    assert "offsets from uncertain rows only" in r["weak"]
+    assert r["material"] == []
+    assert r["uncertain_doubt"] >= pf.TOL / 1000.0
+    for i in range(4):
+        assert r["frames"][f"F{i}"]["R"]["se"] >= pf.TOL / 1000.0
+        assert r["frames"][f"F{i}"]["B"]["se"] >= pf.TOL / 1000.0
+
+
+def test_uniform_surface_scale_does_not_leak_into_neutral_shrinkage(tmp_path):
+    # Codex P1-1 regression: adding clean synthetic uniform_surface rows must NOT
+    # deflate neutral MAD scale, neutral SE, or shrinkage lambda at fixed slope.
+    offs = {"00": (-0.10, 0.20), "01": (-0.08, 0.22), "02": (-0.06, 0.24)}
+    frames_mat = {}
+    for f, (oR, oB) in offs.items():
+        D_m = np.array([K[0] * 0.8 + oR, 0.8, K[2] * 0.8 + oB])
+        frames_mat[f] = dict(
+            light="daylight", s=1.0,
+            squares=[dict(material="white paint", object_id="card", basis="material",
+                          avg=list(lin(D_m)), sd=[1.0] * 3, size=32)],
+        )
+    p_mat = tmp_path / "mat_only.json"
+    p_mat.write_text(json.dumps(dict(frames=frames_mat)))
+    r_mat = run(tmp_path, p_mat, "--slopes", f"{K[0]},{K[2]}")
+
+    frames_both = json.loads(p_mat.read_text())["frames"]
+    for s_idx in range(4):
+        frames_both[f"S{s_idx}"] = dict(
+            light="indoor", s=1.0,
+            squares=[
+                dict(material="stucco", object_id="wall", basis="uniform_surface",
+                     level=lvl,
+                     avg=list(lin(np.array([K[0] * dg + 0.15, dg, K[2] * dg - 0.10]))),
+                     sd=[1.0] * 3, size=32)
+                for lvl, dg in (("dark", 0.5), ("bright", 1.1))
+            ],
+        )
+    p_both = tmp_path / "mat_and_surf.json"
+    p_both.write_text(json.dumps(dict(frames=frames_both)))
+    r_both = run(tmp_path, p_both, "--slopes", f"{K[0]},{K[2]}")
+
+    for f in offs:
+        for ch in ("R", "B"):
+            assert r_both["frames"][f][ch]["se"] == pytest.approx(r_mat["frames"][f][ch]["se"], rel=1e-9)
+            assert r_both["frames"][f][ch]["lam"] == pytest.approx(r_mat["frames"][f][ch]["lam"], rel=1e-9)
+            assert r_both["frames"][f][ch]["se"] >= pf.SIG_MODEL - 1e-9
+
+
+def test_uniform_surface_does_not_combine_span_across_groups_or_fake_frames(tmp_path):
+    # 1 material at 0.6 + 1 uniform_surface at 1.4 in each frame => 0 within-group span.
+    # Also 2 frames each having 3 surfaces => still only 2 informative frames (< 3 => NOT SET).
+    frames = {}
+    for i in range(2):
+        sq = [dict(material="white paint", object_id="m", basis="material",
+                   avg=list(lin(np.array([K[0] * 0.6 - 0.1, 0.6, K[2] * 0.6 + 0.2]))),
+                   sd=[30.0] * 3, size=32)]
+        for s_idx in range(3):
+            for dg in (0.7, 1.3):
+                D_s = np.array([K[0] * dg + 0.1 * s_idx, dg, K[2] * dg - 0.1 * s_idx])
+                sq.append(dict(material="concrete", object_id=f"w{s_idx}", basis="uniform_surface",
+                               avg=list(lin(D_s)), sd=[30.0] * 3, size=32))
+        frames[f"F{i}"] = dict(light="daylight", s=1.0, searches=2, squares=sq)
+    # Third frame has only 1 material + 1 single-spot uniform_surface far apart in D_G
+    frames["F2"] = dict(light="daylight", s=1.0, searches=2, squares=[
+        dict(material="white paint", object_id="m", basis="material",
+             avg=list(lin(np.array([K[0] * 0.6 - 0.1, 0.6, K[2] * 0.6 + 0.2]))),
+             sd=[30.0] * 3, size=32),
+        dict(material="concrete", object_id="lonely", basis="uniform_surface",
+             avg=list(lin(np.array([K[0] * 1.5 + 0.2, 1.5, K[2] * 1.5 - 0.1]))),
+             sd=[30.0] * 3, size=32),
+    ])
+    p = tmp_path / "two_frames.json"
+    p.write_text(json.dumps(dict(frames=frames)))
+    r = run(tmp_path, p)
+    assert r["checks"]  # NOT SET: only 2 informative frames
+    assert r["slopes"]["R"]["informative_frames"] == 2
+    assert r["slopes"]["R"]["data_se"] is None
+    assert r["slopes"]["R"]["k"] is None
+
+
+def test_uniform_surface_warns_when_disagreeing_with_material(tmp_path, capsys):
+    frames = {}
+    for i in range(3):
+        sq = []
+        for j, dg in enumerate((0.7, 1.3)):
+            D_m = np.array([0.80 * dg - 0.1, dg, 1.05 * dg + 0.2])
+            sq.append(dict(material="white paint", object_id=f"m{j}", basis="material",
+                           avg=list(lin(D_m)), sd=[30.0] * 3, size=32))
+            # Deliberately biased surface (e.g. sunlit vs blue-sky shadow -> k_B off by +0.20)
+            D_s = np.array([0.80 * dg + 0.2, dg, 1.25 * dg - 0.1])
+            sq.append(dict(material="stucco", object_id="bad_wall", basis="uniform_surface",
+                           avg=list(lin(D_s)), sd=[30.0] * 3, size=32))
+        frames[f"F{i}"] = dict(light="daylight", s=1.0, squares=sq)
+    p = tmp_path / "disagree.json"
+    p.write_text(json.dumps(dict(frames=frames)))
+    r = run(tmp_path, p)
+    out = capsys.readouterr().out
+    assert "by_basis" in r["slopes"]["B"]
+    assert r["slopes"]["B"]["by_basis"]["material"] == pytest.approx(1.05, abs=1e-4)
+    assert r["slopes"]["B"]["by_basis"]["uniform_surface"] == pytest.approx(1.25, abs=1e-4)
+    assert r["slopes"]["B"]["by_basis"]["diff"] == pytest.approx(0.20, abs=1e-4)
+    assert r["slopes"]["B"]["by_basis"]["diff_boot90"] is not None
+    assert "disagrees between material" in out
+    assert any("k_B disagrees" in w for w in r["weak"])
+
+
+def test_uniform_surface_warns_with_single_informative_surface_frame(tmp_path, capsys):
+    # 2 informative material frames + 1 informative uniform_surface frame that
+    # disagrees by +0.23 (e.g. glossy table specular glare on Pro 160NS) MUST warn,
+    # whereas a 0-informative (<0.3 D_G span) noisy surface must NOT warn.
+    frames = {}
+    for i in range(2):
+        sq = []
+        for j, dg in enumerate((0.7, 1.3)):
+            D_m = np.array([0.80 * dg - 0.1, dg, 1.15 * dg + 0.2])
+            sq.append(dict(material="white paint", object_id=f"m{j}", basis="material",
+                           avg=list(lin(D_m)), sd=[30.0] * 3, size=32))
+        frames[f"M{i}"] = dict(light="daylight", s=1.0, squares=sq)
+    # Single informative uniform_surface frame with biased k_B = 1.40
+    sq_s = [dict(material="white paint", object_id="m0", basis="material",
+                 avg=list(lin(np.array([0.80 * 0.9 - 0.1, 0.9, 1.15 * 0.9 + 0.2]))),
+                 sd=[30.0] * 3, size=32)]
+    for dg in (0.6, 1.2):
+        D_s = np.array([0.80 * dg + 0.2, dg, 1.40 * dg - 0.1])
+        sq_s.append(dict(material="wood table", object_id="table", basis="uniform_surface",
+                         avg=list(lin(D_s)), sd=[30.0] * 3, size=32))
+    frames["S0"] = dict(light="indoor", s=1.0, squares=sq_s)
+    p = tmp_path / "one_inf_surf.json"
+    p.write_text(json.dumps(dict(frames=frames)))
+    r = run(tmp_path, p)
+    out = capsys.readouterr().out
+    assert r["slopes"]["B"]["by_basis"]["material_informative_frames"] == 2
+    assert r["slopes"]["B"]["by_basis"]["uniform_surface_informative_frames"] == 1
+    assert r["slopes"]["B"]["by_basis"]["diff_boot90"] is None
+    assert "fewer than 2 informative frames" in r["slopes"]["B"]["by_basis"]["diff_boot_reason"]
+    assert "disagrees between material" in out
+    assert any("k_B disagrees" in w for w in r["weak"])
+
+    # Now shrink S0 surface span below 0.3 D_G -> 0 informative surface frames -> no warning
+    frames["S0"]["squares"] = frames["S0"]["squares"][:1] + [
+        dict(material="wood table", object_id="table", basis="uniform_surface",
+             avg=list(lin(np.array([0.80 * dg + 0.2, dg, 1.40 * dg - 0.1]))),
+             sd=[30.0] * 3, size=32)
+        for dg in (0.80, 0.95)
+    ]
+    p2 = tmp_path / "zero_inf_surf.json"
+    p2.write_text(json.dumps(dict(frames=frames)))
+    r2 = run(tmp_path, p2)
+    out2 = capsys.readouterr().out
+    assert r2["slopes"]["B"]["by_basis"]["uniform_surface_informative_frames"] == 0
+    assert "disagrees between material" not in out2
+
+
+def test_soft_toe_emits_valid_hd_curves_and_suppresses_shadow_cast(tmp_path):
+    # Warm-indoor frame: blue neutral density sits closer to film base than green/red.
+    offs = {f"{i:02d}": (-0.05, -0.18) for i in range(4)}
+    base_d = np.array([0.15, 0.22, 0.30])
+    base_rgb = ",".join(str(float(v)) for v in lin(base_d))
+    picks_p = roll(tmp_path, offs)
+
+    r_lin = run(tmp_path, picks_p, "--base", base_rgb, "--black-mode", "open_linear")
+    r_toe = run(tmp_path, picks_p, "--base", base_rgb, "--soft-toe", "2.5")
+
+    assert r_toe["manifest"]["black_mode"] == "open_linear"
+    assert r_toe["manifest"]["soft_toe_p"] == pytest.approx(2.5)
+    nc = r_toe["frames"]["00"]["namicolor"]
+    parse_adjustments(r_toe["frames"]["00"]["edit_profile"]["adjustments"])
+    assert nc["black_mode"] == "open_linear"
+    assert nc["namicolor_gain"] == [0.0, 0.0, 0.0]
+    assert nc["namicolor_shift"] == [0.0, 0.0, 0.0]
+
+    # Each channel has strictly increasing (d, h) knots starting right at base_d[ch]
+    curves = {}
+    for ch, key in ((0, "hd_curve_r"), (1, "hd_curve_g"), (2, "hd_curve_b")):
+        pts = nc[key]
+        assert len(pts) == len(pf.SOFT_TOE_OFFSETS_D) + 1
+        ds = np.array([pt[0] for pt in pts])
+        hs = np.array([pt[1] for pt in pts])
+        assert ds[0] == pytest.approx(base_d[ch], abs=1e-9)
+        assert np.all(np.diff(ds) > 0.0)
+        assert np.all(np.diff(hs) > 0.0)
+        # Bounded sub-base slope (<= 0.45 EV per 0.01 D)
+        end_slope_ev = float(pf.pchip_slopes(ds, hs)[0]) * 0.01 / math.log10(2.0)
+        assert 0.0 < end_slope_ev <= 0.45
+        curves[ch] = (ds, hs)
+
+    # Diagnostics must evaluate emitted PCHIP curves (not stale linear gain/shift)
+    bcheck = r_toe["frames"]["00"]["diagnostics"]["base_anchor_check"]
+    assert bcheck["mode"] == "soft_toe_pchip"
+    for ch in range(3):
+        h_pchip_base = pf.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch])
+        assert bcheck["h"][ch] == pytest.approx(h_pchip_base, abs=1e-9)
+
+    # Midtone fidelity: at D_base + 0.75 D, exact PCHIP soft-toe matches open_linear within 0.002 dex
+    nc_lin = r_lin["frames"]["00"]["namicolor"]
+    g = nc_lin["namicolor_input_gain"]
+    log16 = math.log10(16.0)
+    for ch in range(3):
+        d_mid = base_d[ch] + 0.75
+        q_lin = (1.0 + g * (d_mid - log16) + nc_lin["namicolor_shift"][ch]) / (1.0 - nc_lin["namicolor_gain"][ch])
+        h_lin = (1023.0 * q_lin - 685.0) / 300.0
+        h_toe = pf.pchip_eval(curves[ch][0], curves[ch][1], d_mid)
+        assert abs(h_toe - h_lin) < 0.002
+
+    # Deep warm-indoor shadow (+0.06 G, +0.01 B above base): evaluated via exact PCHIP
+    # (no clamping!), soft-toe pulls B down sharply relative to G (>0.4 EV suppression).
+    d_sh = base_d + np.array([0.08, 0.06, 0.01])
+    h_lin_sh = []
+    h_toe_sh = []
+    for ch in range(3):
+        q_l = (1.0 + g * (d_sh[ch] - log16) + nc_lin["namicolor_shift"][ch]) / (1.0 - nc_lin["namicolor_gain"][ch])
+        h_lin_sh.append((1023.0 * q_l - 685.0) / 300.0)
+        h_toe_sh.append(pf.pchip_eval(curves[ch][0], curves[ch][1], d_sh[ch]))
+    bg_lin_ev = (h_lin_sh[2] - h_lin_sh[1]) / math.log10(2.0)
+    bg_toe_ev = (h_toe_sh[2] - h_toe_sh[1]) / math.log10(2.0)
+    assert bg_lin_ev - bg_toe_ev > 0.4
+
+    # Sub-base grain noise (-0.01 D below base_d) extrapolates smoothly and boundedly
+    for ch in range(3):
+        h_at_base = pf.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch])
+        h_below = pf.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch] - 0.01)
+        drop_ev = (h_at_base - h_below) / math.log10(2.0)
+        assert 0.0 < drop_ev <= 0.45
+
+
+def test_soft_toe_warns_when_neutral_reference_sits_in_toe_and_missing_matrix_basis(tmp_path, capsys):
+    # Neutral sitting at +0.06 G, +0.01 B above base triggers toe_neutral_shifts_ev warning;
+    # non-identity --matrix without --basis triggers MatrixBasis warning.
+    base_d = np.array([0.15, 0.22, 0.30])
+    base_rgb = ",".join(str(float(v)) for v in lin(base_d))
+    frames = {
+        "F0": dict(
+            light="warm", s=1.0,
+            squares=[dict(material="dark sign", object_id="sign", basis="material",
+                          avg=list(lin(base_d + np.array([0.08, 0.06, 0.01]))),
+                          sd=[20.0] * 3, size=32)],
+        )
+    }
+    p = tmp_path / "dark_neutral.json"
+    p.write_text(json.dumps(dict(frames=frames)))
+    M = "1.0,0.2,0.0,0.0,1.0,0.0,0.0,0.0,1.0"
+    r = run(tmp_path, p, "--slopes", f"{K[0]},{K[2]}", "--base", base_rgb, "--soft-toe", "2.5", "--matrix", M)
+    out = capsys.readouterr().out
+    assert "sits inside the soft-toe transition" in out
+    assert "non-identity --matrix emitted without a valid JSON --basis" in out
+    assert "toe_neutral_shifts_ev" in r["frames"]["F0"]["diagnostics"]
+
+    # Mismatched input_gamma in --basis must also be rejected and warned
+    bad_basis = json.dumps(dict(v=1, color_space="input", profile="(none)", input_gamma="2.2", source="TestCam"))
+    r_badg = run(tmp_path, p, "--slopes", f"{K[0]},{K[2]}", "--base", base_rgb, "--soft-toe", "2.5",
+                 "--matrix", M, "--basis", bad_basis)
+    out_badg = capsys.readouterr().out
+    assert "non-identity --matrix emitted without a valid JSON --basis" in out_badg
+    assert "matrix_basis" not in r_badg["frames"]["F0"]["namicolor"]
+
+
+def test_soft_toe_exposure_multiplier_s_invariance(tmp_path):
+    offs = {f"{i:02d}": (-0.1, 0.2) for i in range(4)}
+    s_map = {"01": 2.0}
+    base_d_ref = np.array([0.16, 0.22, 0.29])
+    base_rgb_f01 = ",".join(str(float(v)) for v in lin(base_d_ref - math.log10(2.0)))
+    r = run(tmp_path, roll(tmp_path, offs, s=s_map), "--base", base_rgb_f01, "--base-frame", "01", "--soft-toe")
+
+    # Frame 00 (s=1) and frame 01 (s=2) must map the same physical density D_ref
+    # to the exact same h_soft (frame 01's knots shift by -log10(2) in d, identical h).
+    nc0 = r["frames"]["00"]["namicolor"]
+    nc1 = r["frames"]["01"]["namicolor"]
+    for key in ("hd_curve_r", "hd_curve_g", "hd_curve_b"):
+        d0 = np.array([pt[0] for pt in nc0[key]])
+        h0 = np.array([pt[1] for pt in nc0[key]])
+        d1 = np.array([pt[0] for pt in nc1[key]])
+        h1 = np.array([pt[1] for pt in nc1[key]])
+        np.testing.assert_allclose(d1, d0 - math.log10(2.0), atol=1e-9)
+        np.testing.assert_allclose(h1, h0, atol=1e-9)
+
+
+def test_soft_toe_guardrails(tmp_path, capsys):
+    offs = {f"{i:02d}": (-0.1, 0.2) for i in range(4)}
+    p = roll(tmp_path, offs)
+    base_rgb = ",".join(str(float(v)) for v in lin(np.array([0.15, 0.22, 0.30])))
+    with pytest.raises(SystemExit, match="--soft-toe requires --base"):
+        run(tmp_path, p, "--green", f"{DEN_G},{S_G}", "--soft-toe")
+    with pytest.raises(SystemExit, match="BlackMode=open_linear"):
+        run(tmp_path, p, "--base", base_rgb, "--soft-toe", "--black-mode", "luminance_black")
+    with pytest.raises(SystemExit, match="sharpness P"):
+        run(tmp_path, p, "--base", base_rgb, "--soft-toe", "0.1")
+    # Mis-sampled dense --base (e.g. film holder mask denser than on-film R/B) must warn cleanly
+    dense_base_rgb = ",".join(str(float(v)) for v in lin(np.array([0.85, 0.22, 1.35])))
+    r_bad = run(tmp_path, p, "--base", dense_base_rgb, "--soft-toe")
+    out_bad = capsys.readouterr().out
+    assert "at or below --base in R/B" in out_bad
+    assert any("at or below --base in R/B" in w for w in r_bad["weak"])

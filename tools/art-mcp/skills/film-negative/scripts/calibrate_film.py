@@ -107,6 +107,11 @@ DEFAULT_W = 0.9
 DEFAULT_FLOOR = 1.0 / 65535.0
 DENSITY_PIVOT = 0.7
 BLACK_MODES = ("open_linear", "luminance_black", "cineon_channel")
+SOFT_TOE_DEFAULT_P = 2.5
+SOFT_TOE_FRACS = (0.06, 0.15, 0.28, 0.46, 0.70)  # up to 5 interior knots + 1 base knot = <=6 added knots
+SOFT_TOE_MIN_STEP_D = 0.012
+SOFT_TOE_MAX_SLOPE_DEX_PER_D = 12.0  # <= ~0.40 EV per 0.01 D sub-base grain extrapolation cap
+SOFT_TOE_MAX_ADDED_KNOTS = len(SOFT_TOE_FRACS) + 1
 
 # Exact ART Cineon black-mode constants (matching src/engine/filmnegativeproc.cc)
 CINEON_SPAN = (685.0 - 95.0) / 300.0
@@ -1450,6 +1455,8 @@ def fit_calibration(
     reg_md: float = 0.02,
     reg_mrgb: float = 0.01,
     max_iter: int = 100,
+    base_density: np.ndarray | list[float] | tuple[float, float, float] | None = None,
+    soft_toe_p: float | None = None,
 ) -> dict[str, Any]:
     """Jointly fit (M_D, monotonic PCHIP H&D curves R/G/B, M_RGB) under exact `black_mode`."""
     if black_mode not in BLACK_MODES:
@@ -1627,7 +1634,7 @@ def fit_calibration(
     for i, n in enumerate(other_names):
         fitted_shifts[n] = float(b_shifts_final[i])
 
-    return {
+    model_out = {
         "density_matrix": M_D,
         "color_matrix": M_RGB,
         "hd_knots_d": hd_knots_d,
@@ -1644,6 +1651,134 @@ def fit_calibration(
             "pass2": conv2,
         },
     }
+    if base_density is not None:
+        p_val = SOFT_TOE_DEFAULT_P if soft_toe_p is None else float(soft_toe_p)
+        model_out = apply_soft_toe_to_model(model_out, base_density, p=p_val)
+    return model_out
+
+
+def soft_toe_log10(h_raw: np.ndarray, h_base: float, p: float) -> np.ndarray:
+    """Apply smooth 1-parameter H&D soft-toe anchored at `h_base`:
+
+        h_soft = h_raw + log(-expm1(-p * ln(10) * (h_raw - h_base))) / (p * ln(10))
+    """
+    p_val = float(p)
+    if not (math.isfinite(p_val) and 0.5 <= p_val <= 20.0):
+        raise ValueError(f"soft-toe sharpness p must be finite in [0.5, 20.0] (got {p!r})")
+    h_arr = np.asarray(h_raw, dtype=np.float64)
+    dh = h_arr - float(h_base)
+    if np.any(dh <= 0.0):
+        raise ValueError("soft_toe_log10 requires h_raw > h_base")
+    x = p_val * LN10 * dh
+    neg_expm1 = np.where(x >= 37.0, 1.0, -np.expm1(-x))
+    return h_arr + np.log(np.maximum(neg_expm1, 1e-300)) / (p_val * LN10)
+
+
+def apply_soft_toe_to_model(
+    model: dict[str, Any],
+    base_density: np.ndarray | list[float] | tuple[float, float, float],
+    p: float = SOFT_TOE_DEFAULT_P,
+) -> dict[str, Any]:
+    """Extend a fitted calibration model's `HDCurve{R,G,B}` downward to a
+    measured unexposed film-base scan density `base_density` using a smooth
+    1-parameter soft-toe tail under `BlackMode=open_linear`.
+
+    Eliminates linear PCHIP extrapolation color casts in deep shadows below the
+    darkest ColorChecker bracket while preserving midtone/highlight accuracy.
+    """
+    if model.get("black_mode", "open_linear") != "open_linear":
+        raise ValueError(
+            f"soft-toe extension requires black_mode='open_linear' (got {model.get('black_mode')!r}); "
+            "combining soft-toe HDCurve with luminance_black or cineon_channel double-subtracts shadows"
+        )
+    p_val = float(p)
+    if not (math.isfinite(p_val) and 0.5 <= p_val <= 20.0):
+        raise ValueError(f"soft-toe sharpness p must be finite in [0.5, 20.0] (got {p!r})")
+    d_base_scan = np.asarray(base_density, dtype=np.float64).reshape(3)
+    if not np.all(np.isfinite(d_base_scan)) or np.any(d_base_scan < 0.0):
+        raise ValueError(f"base_density must be 3 finite non-negative densities (got {base_density!r})")
+
+    M_D = np.asarray(model["density_matrix"], dtype=np.float64).reshape(3, 3)
+    d_base_ana = 0.7 + M_D @ (d_base_scan - 0.7)
+
+    new_d: list[np.ndarray] = []
+    new_h: list[np.ndarray] = []
+    for c in range(3):
+        xs = np.asarray(model["hd_knots_d"][c], dtype=np.float64)
+        ys = np.asarray(model["hd_knots_h"][c], dtype=np.float64)
+        if len(xs) + SOFT_TOE_MAX_ADDED_KNOTS > 32:
+            raise ValueError(
+                f"soft-toe adds up to {SOFT_TOE_MAX_ADDED_KNOTS} knots to {len(xs)} fitted knots "
+                "(exceeds ART 32-knot limit)"
+            )
+        d0 = float(d_base_ana[c])
+        x0 = float(xs[0])
+        y0 = float(ys[0])
+        gap = float(x0 - d0)
+        if gap <= 0.01:
+            raise ValueError(
+                f"channel {c} analytical base density ({d0:.4f}) is not strictly below "
+                f"lowest fitted H&D knot ({x0:.4f}); verify --base matches this scan basis"
+            )
+        s0 = float(pchip_slopes(xs, ys)[0])
+        if not math.isfinite(s0) or s0 <= 1e-6:
+            s0 = float((ys[1] - ys[0]) / (xs[1] - xs[0]))
+
+        # Keep ALL fitted ColorChecker knots `(xs, ys)` verbatim and splice a C1-at-x0,
+        # continuous-in-gap, slope-bounded soft-toe tail on `[d0, x0)`:
+        #   - All adjacent tail intervals satisfy `>= SOFT_TOE_MIN_STEP_D` (0.012 D)
+        #   - Regularization `eps_d` caps analytical derivative at `d0` <= MAX_SLOPE
+        #   - Smooth gap ramp `w_gap = (gap / (gap + 0.04))^2` prevents chart first-interval
+        #     bow on tight gaps while preserving full soft-toe rolloff on normal CC gaps
+        s_eff = min(s0, SOFT_TOE_MAX_SLOPE_DEX_PER_D * 0.95)
+        eps_d = max(
+            SOFT_TOE_MIN_STEP_D,
+            -math.log(max(1.0 - s_eff / SOFT_TOE_MAX_SLOPE_DEX_PER_D, 1e-6)) / (p_val * LN10 * s_eff),
+        )
+        w_gap = (gap / (gap + 0.04)) ** 2
+
+        n_int = min(SOFT_TOE_MAX_ADDED_KNOTS, max(1, int(math.floor(gap / SOFT_TOE_MIN_STEP_D))))
+        if n_int == 1:
+            t_knots = np.array([0.0], dtype=np.float64)
+        else:
+            raw_t = np.linspace(0.0, 1.0, n_int + 1, dtype=np.float64)[:-1]
+            t_pow = raw_t ** 1.35
+            t_full = np.append(t_pow, 1.0)
+            t_knots = t_pow if (float(np.min(np.diff(t_full))) * gap >= SOFT_TOE_MIN_STEP_D) else raw_t
+
+        d_tail = d0 + gap * t_knots
+        z_tail = s_eff * (d_tail - d0 + eps_d)
+        z_x0 = s_eff * (gap + eps_d)
+        phi_tail = soft_toe_log10(z_tail, 0.0, p_val) - z_tail
+        phi_x0 = float(soft_toe_log10(np.array([z_x0]), 0.0, p_val)[0] - z_x0)
+        h_tail = y0 + s_eff * (d_tail - x0) + w_gap * ((1.0 - t_knots) ** 2) * (phi_tail - phi_x0)
+
+        all_xs = np.concatenate([d_tail, xs])
+        all_ys = np.concatenate([h_tail, ys])
+
+        # Enforce actual Fritsch-Carlson endpoint derivative <= SOFT_TOE_MAX_SLOPE_DEX_PER_D
+        if len(all_xs) >= 3 and float(pchip_slopes(all_xs, all_ys)[0]) > SOFT_TOE_MAX_SLOPE_DEX_PER_D:
+            h0 = all_xs[1] - all_xs[0]
+            h1 = all_xs[2] - all_xs[1]
+            delta0 = (all_ys[1] - all_ys[0]) / h0
+            delta1 = (all_ys[2] - all_ys[1]) / h1
+            delta0_cap = (SOFT_TOE_MAX_SLOPE_DEX_PER_D * (h0 + h1) + h0 * delta1) / (2.0 * h0 + h1)
+            all_ys[0] = all_ys[1] - max(1e-3, min(delta0, delta0_cap)) * h0
+
+        if not (np.all(np.isfinite(all_xs)) and np.all(np.isfinite(all_ys))):
+            raise RuntimeError(f"non-finite values in soft-toe H&D curve {c}")
+        if np.any(np.diff(all_xs) <= 0.0) or np.any(np.diff(all_ys) <= 0.0):
+            raise RuntimeError(f"soft-toe H&D curve {c} is not strictly increasing")
+        new_d.append(all_xs)
+        new_h.append(all_ys)
+
+    out = dict(model)
+    out["hd_knots_d"] = new_d
+    out["hd_knots_h"] = new_h
+    out["soft_toe_p"] = p_val
+    out["base_density"] = [float(v) for v in d_base_scan]
+    out["base_density_analytical"] = [float(v) for v in d_base_ana]
+    return out
 
 
 def _aggregate_eval_metrics(per_bracket: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -1680,6 +1815,9 @@ def cross_validate(
     flare: tuple[float, float, float] = (0.0, 0.0, 0.0),
     black_mode: str = "open_linear",
     trc: str | float = "linear",
+    base_raw: np.ndarray | list[float] | tuple[float, float, float] | None = None,
+    base_density: np.ndarray | list[float] | tuple[float, float, float] | None = None,
+    soft_toe_p: float | None = None,
 ) -> dict[str, Any]:
     """Leak-free cross-validation on `train_names` -> held-out `val_names`.
 
@@ -1722,9 +1860,18 @@ def cross_validate(
     train_p = {n: decoded[n] for n in train_names}
     train_e = {n: bracket_evs[n] for n in train_names}
 
+    fold_base_density = None
+    if base_density is not None:
+        fold_base_density = np.asarray(base_density, dtype=np.float64).reshape(3)
+    elif base_raw is not None:
+        b_lin = apply_trc_decode(np.asarray(base_raw, dtype=np.float64).reshape(1, 3), applied_trc)[0]
+        fl_arr = np.asarray(flare, dtype=np.float64)
+        fold_base_density = -np.log10(np.maximum(b_lin - fl_arr, floor))
+
     cal = fit_calibration(
         train_p, train_e, illuminant,
         n_knots=n_knots, W=W, floor=floor, flare=flare, black_mode=black_mode,
+        base_density=fold_base_density, soft_toe_p=soft_toe_p,
     )
     naive = fit_naive_linear_namicolor(
         train_p, train_e, illuminant,
@@ -2092,6 +2239,21 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     ap.add_argument("--flare", default="0,0,0", help="Linear flare fraction r,g,b in [0, 0.5] (default 0,0,0)")
     ap.add_argument("--black-mode", choices=BLACK_MODES, default="open_linear")
     ap.add_argument(
+        "--base", default=None,
+        help="Optional unexposed film-base raw transmittance R,G,B in (0, 1] (decoded with --trc) "
+             "to anchor a smooth soft-toe H&D tail below the darkest ColorChecker bracket",
+    )
+    ap.add_argument(
+        "--base-density", default=None,
+        help="Optional unexposed film-base linearized scan density R,G,B (>= 0, mutually exclusive with --base) "
+             "for the soft-toe H&D tail",
+    )
+    ap.add_argument(
+        "--soft-toe", nargs="?", const=SOFT_TOE_DEFAULT_P, default=None, type=float, metavar="P",
+        help=f"Soft-toe sharpness P in [0.5, 20.0] (default {SOFT_TOE_DEFAULT_P} when --base/--base-density is given); "
+             "requires --base or --base-density and --black-mode open_linear",
+    )
+    ap.add_argument(
         "--input-profile", default=None,
         help="Explicit ART InputProfile for .arp snippet (default: '(none)' for linear/power, '(cameraICC)' for srgb)",
     )
@@ -2132,6 +2294,38 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             raise ValueError(f"--ref-bracket must be finite (got {a.ref_bracket!r})")
         if a.trc.strip().lower() != "auto":
             parse_trc_spec(a.trc, validate_art_range=True)
+        if a.base is not None and a.base_density is not None:
+            raise ValueError("specify --base or --base-density, not both")
+        base_raw_arr: np.ndarray | None = None
+        base_density_arg: np.ndarray | None = None
+        if a.base is not None:
+            bv = [float(v) for v in a.base.split(",")]
+            if len(bv) != 3 or any(not math.isfinite(v) or v <= 0.0 or v > 1.0 for v in bv):
+                raise ValueError("--base must be 3 finite floats in (0, 1] (normalized transmittance)")
+            base_raw_arr = np.asarray(bv, dtype=np.float64)
+        if a.base_density is not None:
+            bdv = [float(v) for v in a.base_density.split(",")]
+            if len(bdv) != 3 or any(not math.isfinite(v) or v < 0.0 for v in bdv):
+                raise ValueError("--base-density must be 3 finite non-negative densities")
+            base_density_arg = np.asarray(bdv, dtype=np.float64)
+        soft_toe_p: float | None = None
+        if a.soft_toe is not None:
+            if base_raw_arr is None and base_density_arg is None:
+                raise ValueError("--soft-toe requires --base or --base-density to anchor the film base")
+            soft_toe_p = float(a.soft_toe)
+        elif base_raw_arr is not None or base_density_arg is not None:
+            soft_toe_p = SOFT_TOE_DEFAULT_P
+        if soft_toe_p is not None:
+            if not (math.isfinite(soft_toe_p) and 0.5 <= soft_toe_p <= 20.0):
+                raise ValueError(f"--soft-toe sharpness P must be finite in [0.5, 20.0] (got {soft_toe_p!r})")
+            if a.black_mode != "open_linear":
+                raise ValueError(
+                    f"--soft-toe / --base requires --black-mode open_linear (got {a.black_mode!r})"
+                )
+            if a.knots + SOFT_TOE_MAX_ADDED_KNOTS > 32:
+                raise ValueError(
+                    f"--knots {a.knots} + {SOFT_TOE_MAX_ADDED_KNOTS} soft-toe knots exceeds ART 32-knot limit"
+                )
     except ValueError as exc:
         sys.exit(f"invalid parameter: {exc}")
 
@@ -2246,6 +2440,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     raw_patches, evs, tr_ids, val_group, a.illuminant,
                     n_knots=a.knots, W=a.w, floor=a.floor, flare=flare,
                     black_mode=a.black_mode, trc=cv_trc_arg,
+                    base_raw=base_raw_arr, base_density=base_density_arg, soft_toe_p=soft_toe_p,
                 )
                 folds.append({
                     "val_ev": float(g_ev),
@@ -2281,6 +2476,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 raw_patches, evs, train_ids, val_ids, a.illuminant,
                 n_knots=a.knots, W=a.w, floor=a.floor, flare=flare,
                 black_mode=a.black_mode, trc=cv_trc_arg,
+                base_raw=base_raw_arr, base_density=base_density_arg, soft_toe_p=soft_toe_p,
             )
             val_summary = {
                 "mode": "holdout_ev_groups",
@@ -2298,9 +2494,17 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             }
 
         # 3. Final production calibration fit on ALL brackets under exact selected black_mode
+        final_base_density: np.ndarray | None = None
+        if base_density_arg is not None:
+            final_base_density = base_density_arg
+        elif base_raw_arr is not None:
+            b_lin = apply_trc_decode(base_raw_arr.reshape(1, 3), chosen_trc_label)[0]
+            final_base_density = -np.log10(np.maximum(b_lin - np.asarray(flare, dtype=np.float64), a.floor))
+
         final_model = fit_calibration(
             lin_patches, evs, a.illuminant,
             n_knots=a.knots, W=a.w, floor=a.floor, flare=flare, black_mode=a.black_mode,
+            base_density=final_base_density, soft_toe_p=soft_toe_p,
         )
     except (ValueError, RuntimeError) as exc:
         sys.exit(f"calibration failed: {exc}")
@@ -2379,6 +2583,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "floor": float(a.floor),
         "flare": list(flare),
         "black_mode": a.black_mode,
+        "soft_toe_p": final_model.get("soft_toe_p"),
+        "base_density": final_model.get("base_density"),
+        "base_density_analytical": final_model.get("base_density_analytical"),
         "scan_paths": scan_paths,
         "align_ncc": align_scores,
         "patch_qc": patch_qc,

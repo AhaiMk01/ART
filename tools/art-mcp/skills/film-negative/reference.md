@@ -587,11 +587,22 @@ not sum to 1!):
 - **Sample normalization (fitting)**: add `+(M @ [1, 1, 1]) * log10(s)` to each
   frame's masked densities (`+log10(s)` when `M = I`).
 - **Profile compensation (applied once to the unnormalized frame)**:
-  ```
-  NamiColorShift_frame,c = NamiColorShift_ref,c + NamiColorInputGain * (M @ [1, 1, 1])_c * log10(s)
-  ```
-  `scripts/pooled_fit.py` applies this exact vector compensation consistently to
-  picks, `--base` (via `--base-frame`), and folded per-frame `NamiColorShift`.
+  - **Linear NamiColor (`HDCurve` empty)**:
+    ```
+    NamiColorShift_frame,c = NamiColorShift_ref,c + NamiColorInputGain * (M @ [1, 1, 1])_c * log10(s)
+    ```
+    `scripts/pooled_fit.py` applies this exact vector compensation consistently to
+    picks, `--base` (via `--base-frame`), and folded per-frame `NamiColorShift`.
+  - **Active `HDCurveR/G/B` (calibrated `.filmcal.json` or `--soft-toe`)**:
+    translate the **density knot abscissae `d`** (NOT `NamiColorShift`, which
+    acts post-curve on `h`!):
+    ```
+    d_knot_frame,c = d_knot_ref,c - (M @ [1, 1, 1])_c * log10(s)
+    # or equivalently, across scanner gain sessions using measured unexposed rebate:
+    d_knot_frame = d_knot_cal + M @ (D_base_frame - D_base_cal)
+    ```
+    `scripts/pooled_fit.py --soft-toe` applies this per-frame density translation
+    automatically for every frame's `s`.
   Never double-count by applying both sample normalization and profile shift to
   the same input.
 
@@ -604,23 +615,34 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
 `gamma`, `W`, `black_mode`, full-precision `flare`).
 
 1. **Evidence**: table from "Choosing neutral references". Fit `material` rows
-   only; compare `uncertain` rows against the fit (a frame with no `material`
-   row gets a weak offset from `uncertain` rows); `C` rows only describe light.
-2. **Observation model**: one observation per object per frame (average its
-   squares). Compute masked density `D` with vector exposure normalization
-   `+(M @ [1, 1, 1]) * log10(s)`, full 3x3 covariance `M @ diag(sd_raw^2) @ M^T`
-   (with consistent object-mean variance `sum(cov_i) / m^2`), and exact
+   for slopes and frame neutral offsets; optional `uniform_surface` rows
+   contribute slope evidence only via an independent per-surface intercept
+   `("surface", frame, object_id)` without ever affecting frame neutral offsets;
+   compare `uncertain` rows against the fit (a frame with no `material` row
+   gets a weak offset from `uncertain` rows); `C` rows only describe light.
+2. **Observation model**: for `material`, `uncertain`, and `C`, squares sharing
+   `(basis, frame, object_id)` average into one observation. For
+   `uniform_surface`, distinct brightness levels on one surface `(frame, object_id)`
+   stay separate observations (grouped by optional `level` if given, otherwise
+   one observation per square). Compute masked density `D` with vector exposure
+   normalization `+(M @ [1, 1, 1]) * log10(s)`, full 3x3 covariance
+   `M @ diag(sd_raw^2) @ M^T` (with consistent object-mean variance
+   `sum(cov_i) / m^2`), and exact
    `var = cov[c,c] + k^2 * cov[G,G] - 2*k*cov[c,G] + 0.008^2`. All numeric
    inputs (`s`, `flare`, `k`, `den_G`, `g`, `floor`, `gamma`, `W`) are
    validated positive/finite.
-3. **Robust pooled regression**: per channel `D_c = k_c * D_G + o_cf` using
-   within-frame Theil-Sen initialization and iterated Huber weights (`c = 1.345`)
-   on studentized residuals.
+3. **Robust pooled regression**: per channel `D_c = k_c * D_G + o_group` using
+   within-group Theil-Sen initialization and iterated Huber weights (`c = 1.345`)
+   on studentized residuals (`o_group` is `o_cf` for a frame's `material` rows
+   and an independent nuisance intercept `o_{c,f,obj}` for each
+   `uniform_surface`). When both `material` and `uniform_surface` carry slope
+   evidence, inspect the `slope by basis` cross-check and any disagreement
+   warning (`> 0.08` between `material` and `uniform_surface`).
 4. **Nonlinearity warning (multi-cause, NOT an automatic flare diagnosis)**:
-   strictly on true `material` rows with span >= `0.5 D_G`, sufficient
-   multi-object frames, full numerical rank (`matrix_rank(X) == ncol`), and
-   independent quadratic support orthogonal to `D_G` and frame intercepts, test
-   quadratic term `q_c * (D_G - 1.2)^2`. Sparse rolls (1 object/frame),
+   strictly on true slope rows (`material` + `uniform_surface`) with span >= `0.5 D_G`, sufficient
+   multi-observation groups, full numerical rank (`matrix_rank(X) == ncol`), and
+   independent quadratic support orthogonal to `D_G` and group intercepts, test
+   quadratic term `q_c * (D_G - 1.2)^2`. Sparse rolls (1 observation/group),
    rank-deficient 2-level designs, and uncertain-only fallbacks are reported as
    `tested: false`. If `|q| > 2.5 * SE`, `pooled_fit.py` emits a **nonlinearity
    warning** noting all four plausible causes:
@@ -634,19 +656,25 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
    measure flare only on an opaque mask/holder.
 5. **Slope-set checks, bootstrap validity, and search gate**:
    - Whole-frame bootstrap tracks failed resample rate and requires **both** at
-     least **3 informative frames** (frames with `material` span >= `0.3 D_G`,
-     NOT merely 3 total frames) **and** at least **50% valid resamples** before
-     computing a finite `data_se`; otherwise `data_se` is emitted as JSON `null`
-     with an explicit `data_se_reason` (strict RFC-8259 JSON, `allow_nan=False`,
-     never emitting `Infinity` or `NaN`).
+     least **3 informative frames** (frames carrying at least one intercept
+     group — `material` frame or one `uniform_surface` — with within-group span
+     >= `0.3 D_G`, NOT merely 3 total frames or cross-group span) **and** at
+     least **50% valid resamples** before computing a finite `data_se`;
+     otherwise `data_se` is emitted as JSON `null` with an explicit
+     `data_se_reason` (strict RFC-8259 JSON, `allow_nan=False`, never emitting
+     `Infinity` or `NaN`).
    - Slope is NOT SET if fewer than 3 informative frames exist, bootstrap valid
-     fraction < 50%, a single frame moves `k` beyond tolerance in leave-one-out,
+     fraction < 50%, a single frame moves `k` beyond tolerance in leave-one-out
+     (dropping all `material` and `uniform_surface` rows of that frame together),
      or `uncertain` rows in >= 3 frames disagree systematically in one direction.
    - **Search gate**: on a multi-frame roll where the slope is NOT SET, every
-     frame without `material` rows must be searched a second time (`"searches": 2`)
-     before the fold is printed. Falling back to `--prior` (even with zero
-     `material` rows) **never** bypasses this gate; only an explicit same-basis
-     `--slopes` preset skips it.
+     frame without `material` rows or a multi-spot `uniform_surface` must be
+     searched a second time (`"searches": 2`) before the fold is printed.
+     Falling back to `--prior` (even with zero `material` rows) **never**
+     bypasses this gate; only an explicit same-basis `--slopes` preset skips it.
+   - With the slope NOT SET and neither `--slopes` nor `--prior` given, the
+     script reports what the roll alone gives (JSON `roll_k`, `k: null`) and
+     stops: no offsets, residuals, uncertain-row comparisons or NamiColor.
    - When the slope remains unset after the second search, use a same-basis
      `--slopes` preset or a `--prior kR,kB,sd` from `film-slopes.json` (or
      `1,1,0.15` when no record exists).
@@ -655,6 +683,11 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
    `lam = tau^2 / (tau^2 + SE^2)`, `tau^2` pooled across R and B). Never group
    by capture settings (shutter, session, frame order). Inspect **both** raw fit
    residuals and **post-shrinkage final residuals** printed by `pooled_fit.py`.
+   A frame with no neutrals takes its group's mean; a group with no neutrals
+   has no offset. `--keep-light GROUP` applies the "light as recorded" rule to
+   the whole roll: every frame of another group, with or without neutrals,
+   takes `GROUP`'s mean (its own fit is still listed, and its rows stay out of
+   the final residual RMS because they show the scene light).
 7. **Fold into physical NamiColor**: keeping green `den_G` and `s_G`,
    `a = 1 - g * log10(16)`:
    - `den_c = k_c * den_G`, `gain_c = 1 - den_c`
@@ -663,14 +696,27 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
      Cineon spacing).
    - Default `BlackMode`: **`luminance_black`** when `--base` is given (anchoring
      base green at code 95 and checking all 3 base channels in
-     `diagnostics.base_anchor_check`), or **`open_linear`** otherwise.
+     `diagnostics.base_anchor_check`), or **`open_linear`** otherwise (and always
+     `open_linear` when `--soft-toe` is used, to avoid double black subtraction).
+   - **Optional base-anchored soft-toe (`--base R,G,B --soft-toe [P]`)**:
+     replaces the sharp linear extension near film base with per-channel
+     14-knot monotonic PCHIP `HDCurveR/G/B` curves (including a bounded-slope
+     anchor knot right at `D_base` capping sub-base grain extrapolation to
+     `<= 12 dex/D`, i.e. `<= 0.40 EV / 0.01 D`)
+     `h_soft(D) = h_lin(D) + ln(-expm1(-P * ln(10) * (h_lin(D) - h_lin(D_base)))) / (P * ln(10))`
+     (default `P = 2.5`, valid `0.5..20.0`), baking linear gain and shift into
+     the curves (`namicolor_gain = [0, 0, 0]`, `namicolor_shift = [0, 0, 0]`,
+     `black_mode = "open_linear"`). Midtones/highlights match linear NamiColor
+     asymptotically (`< 0.002` dex above `D_base + 0.75 D`), while near-base
+     shadows roll off smoothly to neutral zero exposure per channel.
    - Each frame's JSON output separates a clean, strictly valid typed
      `edit_profile` (`adjustments.film_negative`: `enabled`, `film_type`,
      `input_gamma`, `namicolor_input_gain`, `namicolor_gain`, `namicolor_shift`,
      `black_mode`, `cineon_reference_white`, `transmission_floor`, `flare`,
-     `color_matrix`, `matrix_preset`, explicit `hd_curve_r/g/b: []` resets,
-     master/black `0`, `namicolor_fit_base=false`) from `diagnostics` (`gain`,
-     `shift`, `s_G`, `den_G`, `exponent`, `base_anchor_check`).
+     `color_matrix`, `matrix_preset`, explicit `hd_curve_r/g/b` resets or
+     soft-toe knots, master/black `0`, `namicolor_fit_base=false`) from
+     `diagnostics` (`gain`, `shift`, `s_G`, `den_G`, `exponent`,
+     `base_anchor_check`, and `soft_toe_p` / `d_base_frame` when enabled).
 
 ### Slope record
 
@@ -735,7 +781,12 @@ What `calibrate_film.py` performs:
    linear colorimetric matrix `ColorMatrix` ($M_{\text{RGB}}$, unit row sums)
    against CIE D65/D50 ColorChecker Classic linear Rec.2020 targets under the
    exact selected `BlackMode` (`open_linear`, `luminance_black`, or
-   `cineon_channel`).
+   `cineon_channel`). When `--base R,G,B` (raw transmittance in `(0, 1]`, decoded
+   with the active TRC) or `--base-density R,G,B` is provided under
+   `BlackMode=open_linear`, appends a 6-knot base-anchored soft-toe tail
+   (`--soft-toe [P]`, default `2.5`) below the darkest fitted knot so deep
+   shadows below the darkest ColorChecker bracket roll off smoothly to film base
+   instead of extrapolating linearly.
 4. **Leak-free EV-grouped cross-validation (`validation_de2000`)**: keys scans by
    unique path ID, groups repeat captures by EV, runs auto-TRC strictly inside
    each training split, fits conditional scalar Exposure on **only the 6 neutral
@@ -772,6 +823,25 @@ Principles:
   `uncertain` when known grey rock.
 - **One light**: surfaces lit by the frame's main light. Undersides, back-lit
   faces, sunlit cast shadows, and distant hazy surfaces are not `material`.
+- **Uniform-surface shading pairs (`uniform_surface`, slope-only)**: when
+  graded neutral materials are scarce, two or more spots at distinct brightness
+  levels on **one flat, single-normal, near-neutral / very low-saturation matte
+  surface** (plaster wall/ceiling, concrete, off-white/beige drywall, grey
+  stone, dry pavement) under **one illuminant** with pure geometric/distance
+  falloff (e.g. flash falloff, single-window interior falloff) may be tagged
+  `basis: "uniform_surface"` sharing `object_id` (and optional `level`).
+  Because narrow spans magnify any illuminant colour difference as
+  `Delta_light / Delta_D_G`, and chromatic surfaces place R, G, and B on
+  different parts of their H&D curves (plus dye cross-talk), **never** use:
+  - visibly coloured/chromatic surfaces (even in single-illuminant bracketed
+    ColorChecker tests on linear scans, chromatic patches bias `k_R`/`k_B` by
+    `+-0.10` to `+-0.28`),
+  - curved/angled outdoor surfaces whose top faces sky and whose side/underside
+    faces green grass, warm earth, or coloured ground (inflates `k_B` by ~+0.20),
+  - sunlit-vs-blue-sky-shadow pairs (depresses `k_B` by ~-0.30),
+  - multi-illuminant interiors.
+  Keep `SPAN = 0.3 D_G` unchanged for setting a slope; always inspect the
+  `slope by basis` cross-check and leave-one-frame-out diagnostics.
 - **Measurable**: well inside one material, clear of edges, text, reflections,
   and specular sheen. Only squares beyond doubt are `material`.
 - **Independent**: several objects across dark, mid, and bright bands; squares

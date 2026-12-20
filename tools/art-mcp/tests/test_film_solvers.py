@@ -1371,6 +1371,116 @@ class TestCalibrateFilmSyntheticRecovery:
             assert forbidden not in arp
 
 
+class TestCalibrateFilmSoftToe:
+    def _dummy_model(self, black_mode="open_linear"):
+        M_D = np.array([
+            [1.00, 0.25, -0.05],
+            [0.10, 1.00, -0.10],
+            [0.05, -0.10, 1.00],
+        ], dtype=np.float64)
+        M_RGB = np.eye(3, dtype=np.float64)
+        d_knots = [
+            np.linspace(0.35, 1.55, 7),
+            np.linspace(0.45, 1.65, 7),
+            np.linspace(0.55, 1.75, 7),
+        ]
+        h_knots = [
+            np.linspace(-1.85, 0.45, 7),
+            np.linspace(-1.85, 0.45, 7),
+            np.linspace(-1.85, 0.45, 7),
+        ]
+        return {
+            "density_matrix": M_D,
+            "color_matrix": M_RGB,
+            "hd_knots_d": d_knots,
+            "hd_knots_h": h_knots,
+            "reference_bracket": "CC0",
+            "reference_ev": 0.0,
+            "W": 0.9,
+            "floor": calibrate_film.DEFAULT_FLOOR,
+            "flare": [0.0, 0.0, 0.0],
+            "black_mode": black_mode,
+        }
+
+    def test_apply_soft_toe_extends_knots_preserves_chart_support_and_roundtrips(self):
+        model = self._dummy_model()
+        base_d_scan = np.array([0.16, 0.22, 0.29], dtype=np.float64)
+        st = calibrate_film.apply_soft_toe_to_model(model, base_d_scan, p=2.5)
+
+        assert st["soft_toe_p"] == pytest.approx(2.5)
+        assert st["base_density"] == pytest.approx(base_d_scan.tolist())
+        for c in range(3):
+            ds = st["hd_knots_d"][c]
+            hs = st["hd_knots_h"][c]
+            n_added = len(ds) - 7
+            assert 1 <= n_added <= calibrate_film.SOFT_TOE_MAX_ADDED_KNOTS
+            assert np.all(np.diff(ds) > 0.0)
+            assert np.all(np.diff(hs) > 0.0)
+            # ALL 7 fitted ColorChecker knots must be preserved verbatim (zero chart distortion!)
+            np.testing.assert_allclose(ds[n_added:], model["hd_knots_d"][c], atol=1e-12)
+            np.testing.assert_allclose(hs[n_added:], model["hd_knots_h"][c], atol=1e-12)
+            # Base knot bends strictly below linear tangent extrapolation with bounded sub-base slope
+            s0 = float(calibrate_film.pchip_slopes(model["hd_knots_d"][c], model["hd_knots_h"][c])[0])
+            h_extrap = model["hd_knots_h"][c][0] + s0 * (ds[0] - model["hd_knots_d"][c][0])
+            assert hs[0] < h_extrap - 0.15
+            sub_slope_ev = float(calibrate_film.pchip_slopes(ds, hs)[0]) * 0.01 / math.log10(2.0)
+            assert 0.0 < sub_slope_ev <= 0.45
+
+        arp = calibrate_film.build_arp_snippet(st, black_mode="open_linear")
+        test_patches = {"CC0": np.clip(10.0 ** (-np.linspace([0.20, 0.26, 0.33], [1.4, 1.5, 1.6], 24)), 1e-5, 1.0)}
+        err = calibrate_film.verify_serialized_model_parity(st, arp, test_patches, black_mode="open_linear")
+        assert err < 1e-6
+
+    def test_apply_soft_toe_narrow_gap_preserves_first_knot_and_bounds_extrapolation(self):
+        # Codex P1-4 regressions:
+        # 1) 7 linear knots, gap = 0.02 D: adjacent spacing >= 0.012 D, first chart interval
+        #    interior PCHIP drift < 0.05 EV, fitted knots exact (0 EV shift).
+        model = self._dummy_model()
+        model["density_matrix"] = np.eye(3, dtype=np.float64)
+        xs_lin = 0.4 + 0.2 * np.arange(7, dtype=np.float64)
+        ys_lin = 1.65 * (xs_lin - 0.4)
+        model["hd_knots_d"] = [xs_lin.copy() for _ in range(3)]
+        model["hd_knots_h"] = [ys_lin.copy() for _ in range(3)]
+        st = calibrate_film.apply_soft_toe_to_model(model, [0.38, 0.38, 0.38], p=2.5)
+        grid = np.linspace(xs_lin[0], xs_lin[1], 101)
+        orig_eval = calibrate_film.pchip_eval(xs_lin, ys_lin, grid)
+        for c in range(3):
+            ds = st["hd_knots_d"][c]
+            hs = st["hd_knots_h"][c]
+            n_added = len(ds) - 7
+            assert float(np.min(np.diff(ds))) >= calibrate_film.SOFT_TOE_MIN_STEP_D - 1e-12
+            np.testing.assert_allclose(ds[n_added:], xs_lin, atol=1e-12)
+            np.testing.assert_allclose(hs[n_added:], ys_lin, atol=1e-12)
+            drift_ev = float(np.max(np.abs(calibrate_film.pchip_eval(ds, hs, grid) - orig_eval))) / math.log10(2.0)
+            assert drift_ev < 0.05
+            assert float(calibrate_film.pchip_slopes(ds, hs)[0]) <= calibrate_film.SOFT_TOE_MAX_SLOPE_DEX_PER_D + 1e-9
+
+        # 2) Continuity across gap 0.017142 -> 0.017143 (and 0.012..0.050): no base jump
+        st_a = calibrate_film.apply_soft_toe_to_model(model, [0.4 - 0.017142] * 3, p=2.5)
+        st_b = calibrate_film.apply_soft_toe_to_model(model, [0.4 - 0.017143] * 3, p=2.5)
+        jump_ev = abs(st_a["hd_knots_h"][0][0] - st_b["hd_knots_h"][0][0]) / math.log10(2.0)
+        assert jump_ev < 0.01
+
+        # 3) Steep first chart interval (gap=0.016, 0.04-spaced knots): actual PCHIP end derivative <= 12.0
+        xs_s = 0.4 + 0.04 * np.arange(7, dtype=np.float64)
+        ys_s = np.array([0.0, 0.36, 0.4, 0.5, 0.6, 0.7, 0.8], dtype=np.float64)
+        model["hd_knots_d"] = [xs_s.copy() for _ in range(3)]
+        model["hd_knots_h"] = [ys_s.copy() for _ in range(3)]
+        st_s = calibrate_film.apply_soft_toe_to_model(model, [0.4 - 0.016] * 3, p=2.5)
+        for c in range(3):
+            ds = st_s["hd_knots_d"][c]
+            hs = st_s["hd_knots_h"][c]
+            assert float(calibrate_film.pchip_slopes(ds, hs)[0]) <= calibrate_film.SOFT_TOE_MAX_SLOPE_DEX_PER_D + 1e-9
+
+    def test_apply_soft_toe_rejects_non_open_linear_and_invalid_base(self):
+        with pytest.raises(ValueError, match="open_linear"):
+            calibrate_film.apply_soft_toe_to_model(self._dummy_model("luminance_black"), [0.16, 0.22, 0.29])
+        with pytest.raises(ValueError, match="not strictly below"):
+            calibrate_film.apply_soft_toe_to_model(self._dummy_model(), [0.50, 0.55, 0.65])
+        with pytest.raises(ValueError, match="sharpness p"):
+            calibrate_film.apply_soft_toe_to_model(self._dummy_model(), [0.16, 0.22, 0.29], p=0.2)
+
+
 # ===========================================================================
 # 3. black_curve.py legacy deprecation test
 # ===========================================================================
