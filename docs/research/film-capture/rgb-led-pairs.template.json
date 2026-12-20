@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "status": "draft",
+  "session": {
+    "session_id": null,
+    "setup_id": null,
+    "roll_id": null,
+    "film_stock": null,
+    "camera": null,
+    "lens": null,
+    "aperture_f": null,
+    "iso": null,
+    "light_and_controller": null,
+    "holder_diffuser_geometry": null,
+    "raw_recipe_arp": null,
+    "art_version": null,
+    "export_settings": {
+      "input_profile": "(none)",
+      "output_profile": "(none)",
+      "white_balance_multipliers": [1, 1, 1],
+      "film_negative_enabled": false,
+      "render_intent": "scene_linear",
+      "tiff_bit_depth": 32,
+      "raw_flat_field": "off",
+      "dark_processing": null
+    },
+    "camera_frame": {
+      "width_px": null,
+      "height_px": null,
+      "orientation": null,
+      "coordinate_space": "unflipped_untrimmed_art_frame_pixels"
+    },
+    "modes": {
+      "all_on": {"shutter_s": null, "led_drive": {"red": null, "green": null, "blue": null}},
+      "red": {"shutter_s": null, "led_drive": {"red": null, "green": 0, "blue": 0}},
+      "green": {"shutter_s": null, "led_drive": {"red": 0, "green": null, "blue": 0}},
+      "blue": {"shutter_s": null, "led_drive": {"red": 0, "green": 0, "blue": null}}
+    },
+    "drive_unit": null,
+    "lamp_switch_log": null
+  },
+  "groups": [
+    {
+      "group_id": "bare-fit",
+      "role": "bare_calibration",
+      "physical_target_id": null,
+      "repeat_of": null,
+      "shots": {"all_on": null, "red": null, "green": null, "blue": null},
+      "review": "pending"
+    },
+    {
+      "group_id": "bare-check",
+      "role": "bare_validation",
+      "physical_target_id": null,
+      "repeat_of": "bare-fit",
+      "shots": {"all_on": null, "red": null, "green": null, "blue": null},
+      "review": "pending"
+    },
+    {
+      "group_id": "dark",
+      "role": "lamp_off",
+      "physical_target_id": null,
+      "repeat_of": null,
+      "shots": {"all_on": null, "red": null, "green": null, "blue": null},
+      "review": "pending"
+    },
+    {
+      "group_id": "base",
+      "role": "film_base",
+      "physical_target_id": null,
+      "repeat_of": null,
+      "shots": {"all_on": null, "red": null, "green": null, "blue": null},
+      "review": "pending"
+    },
+    {
+      "group_id": "target",
+      "role": "step_wedge_or_chart",
+      "physical_target_id": null,
+      "repeat_of": null,
+      "shots": {"all_on": null, "red": null, "green": null, "blue": null},
+      "review": "pending"
+    },
+    {
+      "group_id": "frame-001",
+      "role": "negative",
+      "physical_target_id": null,
+      "repeat_of": null,
+      "shots": {"all_on": null, "red": null, "green": null, "blue": null},
+      "review": "pending"
+    }
+  ],
+  "files": {},
+  "reference_regions": {
+    "center": null,
+    "top_left": null,
+    "top_right": null,
+    "bottom_left": null,
+    "bottom_right": null,
+    "base": [],
+    "held_out": [],
+    "thin_shadows": []
+  },
+  "icc": {
+    "calibration_group_id": "bare-fit",
+    "measurements_path": "work/rig.measurements.json",
+    "measurements": {
+      "setup": null,
+      "unit": 65535,
+      "red": null,
+      "green": null,
+      "blue": null,
+      "all_on": null
+    },
+    "working": "Rec2020",
+    "profile_path": "work/rig.icc",
+    "report_path": "work/rig.icc.report.json"
+  },
+  "merge": {
+    "calibration_group_id": "bare-fit",
+    "channels": ["R", "G", "B"],
+    "bare_levels": null,
+    "unit": 65535,
+    "window_px": 1024,
+    "runs": [
+      {
+        "group_id": "frame-001",
+        "alignment": "measure_only",
+        "red_shift_dy_dx": null,
+        "blue_shift_dy_dx": null,
+        "out_path": "work/frame-001.sequential.tif",
+        "report_path": "work/frame-001.sequential.report.json"
+      }
+    ]
+  }
+}
