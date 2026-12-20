@@ -15,6 +15,10 @@ Keep source images and sidecars unchanged unless the user asks to save them. Con
 
 ## Establish usable evidence
 
+For a read-only capture check, run `scripts/preflight.py <folder>` before picking ([preflight.md](preflight.md) has the command and what each stage can show). Use repeated `--uniform-spot X,Y,SIZE` on known uniform references and `--converted` after fitting. Compare the picture area and perforations separately. Display endpoints cannot establish sensor clipping.
+
+For verified linear TIFFs with matching uncorrected references, apply [spatial flat-field correction](flat-field.md) before picking the base or fitting. Open the new float TIFF with the untagged linear recipe below, then remeasure. Skip this step when RAW spatial correction was already applied.
+
 Understand the requested result, available profiles and capture conditions before choosing adjustments. A roll normally shares its digitization setup; individual frame exposure, placement and scene lighting can still differ. Separate evidence of a changed setup from ordinary scene variation.
 
 Inspect input metadata first (`inspect_image` / `art-axi inspect`) and record `embedded_icc` and `resolved_input_trc` (`raw_linear`, `embedded_icc`, `explicit_profile`, `linear_icc`, `srgb_fallback`, `none`, `unsupported_icc_trc`, or `ocio_profile`). These are honest diagnostics, never hard blockers:
