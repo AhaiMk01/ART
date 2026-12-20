@@ -1211,6 +1211,10 @@ struct PrintProjectionParams {
         Kodak2393V1,
         KodakEnduraPremierV1,
         FujiCrystalArchiveTypeIIV1,
+        KodakPortraEnduraV1,
+        KodakSupraEnduraV1,
+        KodakUltraEnduraV1,
+        KodakEktacolorEdgeV1,
         Custom
     };
     enum class View {

@@ -542,6 +542,10 @@ PrintProjectionTarget = Literal[
     "kodak_2393_v1",
     "kodak_endura_premier_v1",
     "fuji_crystal_archive_typeii_v1",
+    "kodak_portra_endura_v1",
+    "kodak_supra_endura_v1",
+    "kodak_ultra_endura_v1",
+    "kodak_ektacolor_edge_v1",
     "custom",
 ]
 

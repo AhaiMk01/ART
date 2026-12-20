@@ -200,7 +200,7 @@ def validate_stock_access(
 
 
 def list_print_stocks(session: RenderSession) -> dict[str, Any]:
-    """List built-in Print Projection stocks reported by ART (4 derived stocks + agx_neutral_v1)."""
+    """List built-in Print Projection stocks reported by ART (derived spectral stocks + agx_neutral_v1)."""
     with session.backend.session() as eng:
         try:
             reply = session.run_on(eng, "list-print-stocks")

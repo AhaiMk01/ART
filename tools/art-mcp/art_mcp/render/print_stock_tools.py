@@ -21,7 +21,7 @@ def _json_result(data: dict) -> CallToolResult:
 def register(server: MCPServer, session: RenderSession) -> None:
     @server.tool()
     def list_print_stocks() -> CallToolResult:
-        """List built-in Print Projection stocks (4 derived spectral stocks + agx_neutral_v1)
+        """List built-in Print Projection stocks (derived spectral stocks + agx_neutral_v1)
         with id, name, medium, model_type, default_view, allowed_views, method, approximation,
         file, sha256, available, unavailable_reason, license and attribution."""
         with as_tool_errors():

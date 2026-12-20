@@ -70,6 +70,10 @@ PrintProjection::PrintProjection()
     targetCombo_->append(M("TP_PRINTPROJECTION_TARGET_2393"));
     targetCombo_->append(M("TP_PRINTPROJECTION_TARGET_ENDURA"));
     targetCombo_->append(M("TP_PRINTPROJECTION_TARGET_FUJI_CA2"));
+    targetCombo_->append(M("TP_PRINTPROJECTION_TARGET_PORTRA_ENDURA"));
+    targetCombo_->append(M("TP_PRINTPROJECTION_TARGET_SUPRA_ENDURA"));
+    targetCombo_->append(M("TP_PRINTPROJECTION_TARGET_ULTRA_ENDURA"));
+    targetCombo_->append(M("TP_PRINTPROJECTION_TARGET_EKTACOLOR_EDGE"));
     targetCombo_->append(M("TP_PRINTPROJECTION_TARGET_CUSTOM"));
     targetCombo_->set_active(0);
     targetConn_ = targetCombo_->signal_changed().connect(
@@ -154,6 +158,14 @@ PrintProjectionParams::Target PrintProjection::currentTarget() const
     case 4:
         return PrintProjectionParams::Target::FujiCrystalArchiveTypeIIV1;
     case 5:
+        return PrintProjectionParams::Target::KodakPortraEnduraV1;
+    case 6:
+        return PrintProjectionParams::Target::KodakSupraEnduraV1;
+    case 7:
+        return PrintProjectionParams::Target::KodakUltraEnduraV1;
+    case 8:
+        return PrintProjectionParams::Target::KodakEktacolorEdgeV1;
+    case 9:
         return PrintProjectionParams::Target::Custom;
     case 0:
     default:
@@ -189,8 +201,20 @@ void PrintProjection::setTargetCombo(PrintProjectionParams::Target t)
     case PrintProjectionParams::Target::FujiCrystalArchiveTypeIIV1:
         idx = 4;
         break;
-    case PrintProjectionParams::Target::Custom:
+    case PrintProjectionParams::Target::KodakPortraEnduraV1:
         idx = 5;
+        break;
+    case PrintProjectionParams::Target::KodakSupraEnduraV1:
+        idx = 6;
+        break;
+    case PrintProjectionParams::Target::KodakUltraEnduraV1:
+        idx = 7;
+        break;
+    case PrintProjectionParams::Target::KodakEktacolorEdgeV1:
+        idx = 8;
+        break;
+    case PrintProjectionParams::Target::Custom:
+        idx = 9;
         break;
     }
     targetCombo_->set_active(idx);

@@ -203,6 +203,10 @@ def test_print_projection_schema_in_describe_adjustments():
         "kodak_2393_v1",
         "kodak_endura_premier_v1",
         "fuji_crystal_archive_typeii_v1",
+        "kodak_portra_endura_v1",
+        "kodak_supra_endura_v1",
+        "kodak_ultra_endura_v1",
+        "kodak_ektacolor_edge_v1",
         "custom",
     ]
     assert described.fields["view"].enum == ["stock", "xenon", "d50", "d65", "embedded", "fixed"]
@@ -329,7 +333,14 @@ def test_print_projection_cross_field_view_and_custom_validation():
             assert exc.value.code == "out_of_range"
 
     # Paper stocks allow stock, d50, d65; reject xenon, embedded, fixed.
-    for paper_target in ("kodak_endura_premier_v1", "fuji_crystal_archive_typeii_v1"):
+    for paper_target in (
+        "kodak_endura_premier_v1",
+        "fuji_crystal_archive_typeii_v1",
+        "kodak_portra_endura_v1",
+        "kodak_supra_endura_v1",
+        "kodak_ultra_endura_v1",
+        "kodak_ektacolor_edge_v1",
+    ):
         for ok_view in ("stock", "d50", "d65"):
             wc = WorkingChanges(base)
             wc.edit(parse_adjustments({"print_projection": {"target": paper_target, "view": ok_view}}), [])
@@ -783,6 +794,10 @@ async def test_render_list_and_validate_print_stocks(render, stock_file, tmp_pat
             "kodak_2393_v1",
             "kodak_endura_premier_v1",
             "fuji_crystal_archive_typeii_v1",
+            "kodak_portra_endura_v1",
+            "kodak_supra_endura_v1",
+            "kodak_ultra_endura_v1",
+            "kodak_ektacolor_edge_v1",
         ]
         by_id = {s["id"]: s for s in stocks}
         assert by_id["agx_neutral_v1"]["allowed_views"] == ["fixed"]
@@ -791,8 +806,10 @@ async def test_render_list_and_validate_print_stocks(render, stock_file, tmp_pat
         assert by_id["kodak_endura_premier_v1"]["allowed_views"] == ["d50", "d65"]
         assert by_id["fuji_crystal_archive_typeii_v1"]["allowed_views"] == ["d50", "d65"]
         assert by_id["agx_neutral_v1"]["approximation"] is False
-        for stock_id in ("kodak_2383_v1", "kodak_2393_v1", "kodak_endura_premier_v1", "fuji_crystal_archive_typeii_v1"):
+        for stock_id in ids[1:]:
             assert by_id[stock_id]["approximation"] is True
+        for stock_id in ids[5:]:
+            assert by_id[stock_id]["allowed_views"] == ["d50", "d65"]
 
         # Valid stock inside authorized root succeeds.
         validated = await client.call_tool("validate_print_stock", {"path": str(auth_stock)})
@@ -913,6 +930,10 @@ def test_official_mcp_stage_stats_export_and_stocks(monkeypatch, tmp_path):
             "kodak_2393_v1",
             "kodak_endura_premier_v1",
             "fuji_crystal_archive_typeii_v1",
+            "kodak_portra_endura_v1",
+            "kodak_supra_endura_v1",
+            "kodak_ultra_endura_v1",
+            "kodak_ektacolor_edge_v1",
             "agx_neutral_v1",
             "custom",
         ],

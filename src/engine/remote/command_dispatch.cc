@@ -1432,6 +1432,10 @@ void cmd_get_version(Context &c, Args &a)
     ppTargets.push("kodak_2393_v1");
     ppTargets.push("kodak_endura_premier_v1");
     ppTargets.push("fuji_crystal_archive_typeii_v1");
+    ppTargets.push("kodak_portra_endura_v1");
+    ppTargets.push("kodak_supra_endura_v1");
+    ppTargets.push("kodak_ultra_endura_v1");
+    ppTargets.push("kodak_ektacolor_edge_v1");
     ppTargets.push("agx_neutral_v1");
     ppTargets.push("custom");
     r.set("print_projection_targets", ppTargets);

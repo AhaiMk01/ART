@@ -394,6 +394,10 @@ def test_get_version_advertises_print_projection_protocol(backend: LibArtBackend
         "kodak_2393_v1",
         "kodak_endura_premier_v1",
         "fuji_crystal_archive_typeii_v1",
+        "kodak_portra_endura_v1",
+        "kodak_supra_endura_v1",
+        "kodak_ultra_endura_v1",
+        "kodak_ektacolor_edge_v1",
         "agx_neutral_v1",
         "custom",
     }
@@ -401,12 +405,12 @@ def test_get_version_advertises_print_projection_protocol(backend: LibArtBackend
     assert set(ver["export_intents"]) >= {"display", "scene_linear"}
 
 
-async def test_list_print_stocks_returns_all_five_entries(server):
+async def test_list_print_stocks_returns_every_built_in_target(server):
     async with Client(server) as client:
         res = await client.call_tool("list_print_stocks", {})
     assert not res.is_error, res.content
     stocks = res.structured_content["stocks"]
-    assert len(stocks) == 5
+    assert len(stocks) == 9
     by_id = {s["id"]: s for s in stocks}
     assert set(by_id) == {
         "agx_neutral_v1",
@@ -414,6 +418,10 @@ async def test_list_print_stocks_returns_all_five_entries(server):
         "kodak_2393_v1",
         "kodak_endura_premier_v1",
         "fuji_crystal_archive_typeii_v1",
+        "kodak_portra_endura_v1",
+        "kodak_supra_endura_v1",
+        "kodak_ultra_endura_v1",
+        "kodak_ektacolor_edge_v1",
     }
     for entry in stocks:
         for req_key in (
@@ -440,8 +448,15 @@ async def test_list_print_stocks_returns_all_five_entries(server):
     assert by_id["kodak_2393_v1"]["allowed_views"] == ["xenon"]
     assert by_id["kodak_endura_premier_v1"]["allowed_views"] == ["d50", "d65"]
     assert by_id["fuji_crystal_archive_typeii_v1"]["allowed_views"] == ["d50", "d65"]
-    for stock_id in ("kodak_2383_v1", "kodak_2393_v1", "kodak_endura_premier_v1", "fuji_crystal_archive_typeii_v1"):
+    for stock_id in set(by_id) - {"agx_neutral_v1"}:
         assert by_id[stock_id]["approximation"] is True
+    for stock_id in (
+        "kodak_portra_endura_v1",
+        "kodak_supra_endura_v1",
+        "kodak_ultra_endura_v1",
+        "kodak_ektacolor_edge_v1",
+    ):
+        assert by_id[stock_id]["allowed_views"] == ["d50", "d65"]
 
 
 # -- 2. validate-print-stock access boundary & semantic validation ------------
@@ -1048,7 +1063,7 @@ def test_libart_inprocess_print_projection_smoke(half_black_gray_tiff: Path, tmp
         ver = eng.run("get-version")
         assert ver["print_projection_protocol"] >= 1
         stocks = eng.run("list-print-stocks")["stocks"]
-        assert len(stocks) == 5
+        assert len(stocks) == 9
         eng.run("open", str(half_black_gray_tiff))
         arp = tmp_path / "agx.arp"
         arp.write_text("[Print Projection]\nEnabled=true\nTarget=agx_neutral_v1\nView=fixed\n", encoding="utf-8")

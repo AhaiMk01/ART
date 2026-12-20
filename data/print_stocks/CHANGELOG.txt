@@ -3,7 +3,7 @@ ART Print Projection Stock Assets — Changelog & Provenance
 
 Attribution & License Notices
 -----------------------------
-The four built-in print stock profiles in this directory are derived
+The eight built-in print stock profiles in this directory are derived
 approximations (not independently measured print validations) based on:
 
     Derived from spektrafilm by Andrea Volpato
@@ -26,6 +26,51 @@ and disclaimer notice are shipped in `COLOUR_BSD3_LICENSE.txt` (SHA-256:
 `LICENSE` SHA-256:
 cd9efcd4b6ac5218189d90ffc25f9766f8411e62c5526c452145e1cc8b19baf7).
 
+
+2026-12-19 — Four more RA-4 papers from spektrafilm
+---------------------------------------------------
+Added the remaining print papers of spektrafilm 0.3.2 (commit
+3bb2c2d2801ff68b92019cf1dbcbb133d60832bc; every profile there with
+`support: paper`, `stage: printing` is now built in). Same conversion tool,
+options, gates and viewing contract (`default_view="d50"`,
+`allowed_views=["d50", "d65"]`) as `kodak_endura_premier_v1.json`; the tool
+reproduces that file byte for byte from its upstream profile.
+
+- kodak_portra_endura_v1.json ("Kodak Professional Portra Endura (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_portra_endura.json
+  * Upstream SHA-256           : e3bb6069e02d088d8080d38ce28035816038f62786e2aff9176bf4aeeb4820a0
+  * Output SHA-256             : f7454ee1ec9e4fec51d1e2990be6ee63c2b90c07fbe123ea96edab72a7918b03
+  * Native dye bands           : C 405-700 nm, M 405-695 nm, Y 405-700 nm
+  * PAV max |ΔD|               : C 0.001457, M 0.001254, Y 0.000847 (Dmax: 2.462 / 2.068 / 1.822)
+  * Direct gray solve          : grayLogH=[0.02721258, 0.03476055, 0.05329754], L2 residual=3.21e-09 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0235, max ΔE00=0.0574 (random max 0.0491), max abs ΔY=0.001001 (d50 random 0.000888, ramp 0.000975, midpoint 1/128 0.001001; d65 max abs ΔY=0.000999), d50 LUT gray Y=0.18006589 (|ΔY|=0.000066), ramp monotone=true
+
+- kodak_supra_endura_v1.json ("Kodak Professional Supra Endura (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_supra_endura.json
+  * Upstream SHA-256           : 3a0928013effbb33e81acd01db426937faa3a12021a267c54b4d96e916286bd6
+  * Output SHA-256             : a8ed76b3a6fe90e811ac374ec5d243bda6afbb4104f319b6d505291da60537e9
+  * Native dye bands           : C 405-700 nm, M 405-695 nm, Y 405-700 nm
+  * PAV max |ΔD|               : C 0.001575, M 0.001337, Y 0.001094 (Dmax: 2.477 / 2.008 / 1.924)
+  * Direct gray solve          : grayLogH=[0.03129395, 0.04207341, 0.02629899], L2 residual=7.36e-09 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0228, max ΔE00=0.0543 (random max 0.0506), max abs ΔY=0.000979 (d50 random 0.000867, ramp 0.000873, midpoint 1/128 0.000979; d65 max abs ΔY=0.000976), d50 LUT gray Y=0.18013714 (|ΔY|=0.000137), ramp monotone=true
+
+- kodak_ultra_endura_v1.json ("Kodak Professional Ultra Endura (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_ultra_endura.json
+  * Upstream SHA-256           : 319fa2514e9a6809fd09ce587c4f714effc035e7f9ebaeb3b55d9bc1b52c2a72
+  * Output SHA-256             : 4c570e4c9b81d3cc1ac082afbd4bcedd2111a56e841067a7642c2ea521627c71
+  * Native dye bands           : C 405-695 nm, M 405-700 nm, Y 405-695 nm
+  * PAV max |ΔD|               : C 0.001575, M 0.001236, Y 0.000977 (Dmax: 2.387 / 1.520 / 2.131)
+  * Direct gray solve          : grayLogH=[0.04090494, 0.06200150, 0.07419372], L2 residual=3.10e-09 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0259, max ΔE00=0.0607 (random max 0.0477), max abs ΔY=0.001171 (d50 random 0.000996, ramp 0.001140, midpoint 1/128 0.001171; d65 max abs ΔY=0.001166), d50 LUT gray Y=0.18008569 (|ΔY|=0.000086), ramp monotone=true
+
+- kodak_ektacolor_edge_v1.json ("Kodak Ektacolor Edge (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_ektacolor_edge.json
+  * Upstream SHA-256           : 5db23694d478c35cc0f96d42f94da79e552b2f8eb0853767449a24ac0f0f890e
+  * Output SHA-256             : d10042340e9064b109f2b708404b3262a06a2aaf9867146c534b27cdaa9b2cbc
+  * Native dye bands           : C 400-695 nm, M 400-695 nm, Y 405-695 nm
+  * PAV max |ΔD|               : C 0.001511, M 0.001326, Y 0.000847 (Dmax: 2.251 / 2.018 / 1.844)
+  * Direct gray solve          : grayLogH=[0.04378809, 0.03411647, 0.03590165], L2 residual=3.13e-09 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0214, max ΔE00=0.0561 (random max 0.0477), max abs ΔY=0.000911 (d50 random 0.000808, ramp 0.000862, midpoint 1/128 0.000911; d65 max abs ΔY=0.000910), d50 LUT gray Y=0.18010415 (|ΔY|=0.000104), ramp monotone=true
 
 2026-12-19 — Review hardening (129³ film LUTs, §7 views, D50 alignment, notices)
 --------------------------------------------------------------------------------

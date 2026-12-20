@@ -71,6 +71,74 @@
       "approximation": true,
       "license": "CC BY-SA 4.0",
       "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt)."
+    },
+    {
+      "id": "kodak_portra_endura_v1",
+      "name": "Kodak Professional Portra Endura (Derived)",
+      "medium": "paper",
+      "file": "kodak_portra_endura_v1.json",
+      "sha256": "f7454ee1ec9e4fec51d1e2990be6ee63c2b90c07fbe123ea96edab72a7918b03",
+      "model_type": "reflection",
+      "default_view": "d50",
+      "allowed_views": [
+        "d50",
+        "d65"
+      ],
+      "method": "derived",
+      "approximation": true,
+      "license": "CC BY-SA 4.0",
+      "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt)."
+    },
+    {
+      "id": "kodak_supra_endura_v1",
+      "name": "Kodak Professional Supra Endura (Derived)",
+      "medium": "paper",
+      "file": "kodak_supra_endura_v1.json",
+      "sha256": "a8ed76b3a6fe90e811ac374ec5d243bda6afbb4104f319b6d505291da60537e9",
+      "model_type": "reflection",
+      "default_view": "d50",
+      "allowed_views": [
+        "d50",
+        "d65"
+      ],
+      "method": "derived",
+      "approximation": true,
+      "license": "CC BY-SA 4.0",
+      "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt)."
+    },
+    {
+      "id": "kodak_ultra_endura_v1",
+      "name": "Kodak Professional Ultra Endura (Derived)",
+      "medium": "paper",
+      "file": "kodak_ultra_endura_v1.json",
+      "sha256": "4c570e4c9b81d3cc1ac082afbd4bcedd2111a56e841067a7642c2ea521627c71",
+      "model_type": "reflection",
+      "default_view": "d50",
+      "allowed_views": [
+        "d50",
+        "d65"
+      ],
+      "method": "derived",
+      "approximation": true,
+      "license": "CC BY-SA 4.0",
+      "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt)."
+    },
+    {
+      "id": "kodak_ektacolor_edge_v1",
+      "name": "Kodak Ektacolor Edge (Derived)",
+      "medium": "paper",
+      "file": "kodak_ektacolor_edge_v1.json",
+      "sha256": "d10042340e9064b109f2b708404b3262a06a2aaf9867146c534b27cdaa9b2cbc",
+      "model_type": "reflection",
+      "default_view": "d50",
+      "allowed_views": [
+        "d50",
+        "d65"
+      ],
+      "method": "derived",
+      "approximation": true,
+      "license": "CC BY-SA 4.0",
+      "attribution": "Derived approximation from spektrafilm by Andrea Volpato (https://github.com/andreavolpato/spektrafilm, commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc), licensed CC BY-SA 4.0, modified by ART (see CHANGELOG.txt and SPEKTRAFILM_LICENSE.txt)."
     }
   ]
 }

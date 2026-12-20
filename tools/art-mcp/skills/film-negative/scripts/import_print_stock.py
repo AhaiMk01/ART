@@ -91,6 +91,26 @@ KNOWN_SPEKTRAFILM_MAP: dict[str, dict[str, str]] = {
         "name": "Fujicolor Crystal Archive Type II (Derived)",
         "process": "RA-4 photographic reflection paper",
     },
+    "kodak_portra_endura": {
+        "id": "kodak_portra_endura_v1",
+        "name": "Kodak Professional Portra Endura (Derived)",
+        "process": "RA-4 photographic reflection paper",
+    },
+    "kodak_supra_endura": {
+        "id": "kodak_supra_endura_v1",
+        "name": "Kodak Professional Supra Endura (Derived)",
+        "process": "RA-4 photographic reflection paper",
+    },
+    "kodak_ultra_endura": {
+        "id": "kodak_ultra_endura_v1",
+        "name": "Kodak Professional Ultra Endura (Derived)",
+        "process": "RA-4 photographic reflection paper",
+    },
+    "kodak_ektacolor_edge": {
+        "id": "kodak_ektacolor_edge_v1",
+        "name": "Kodak Ektacolor Edge (Derived)",
+        "process": "RA-4 photographic reflection paper",
+    },
 }
 
 

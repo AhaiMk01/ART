@@ -2403,6 +2403,14 @@ const char *PrintProjectionParams::targetToString(Target t)
         return "kodak_endura_premier_v1";
     case Target::FujiCrystalArchiveTypeIIV1:
         return "fuji_crystal_archive_typeii_v1";
+    case Target::KodakPortraEnduraV1:
+        return "kodak_portra_endura_v1";
+    case Target::KodakSupraEnduraV1:
+        return "kodak_supra_endura_v1";
+    case Target::KodakUltraEnduraV1:
+        return "kodak_ultra_endura_v1";
+    case Target::KodakEktacolorEdgeV1:
+        return "kodak_ektacolor_edge_v1";
     case Target::Custom:
         return "custom";
     }
@@ -2430,6 +2438,22 @@ bool PrintProjectionParams::targetFromString(const Glib::ustring &s,
     }
     if (s == "fuji_crystal_archive_typeii_v1") {
         out = Target::FujiCrystalArchiveTypeIIV1;
+        return true;
+    }
+    if (s == "kodak_portra_endura_v1") {
+        out = Target::KodakPortraEnduraV1;
+        return true;
+    }
+    if (s == "kodak_supra_endura_v1") {
+        out = Target::KodakSupraEnduraV1;
+        return true;
+    }
+    if (s == "kodak_ultra_endura_v1") {
+        out = Target::KodakUltraEnduraV1;
+        return true;
+    }
+    if (s == "kodak_ektacolor_edge_v1") {
+        out = Target::KodakEktacolorEdgeV1;
         return true;
     }
     if (s == "custom") {
@@ -2498,6 +2522,10 @@ PrintProjectionParams::allowedViewsForTarget(Target t)
         return {View::Stock, View::Xenon};
     case Target::KodakEnduraPremierV1:
     case Target::FujiCrystalArchiveTypeIIV1:
+    case Target::KodakPortraEnduraV1:
+    case Target::KodakSupraEnduraV1:
+    case Target::KodakUltraEnduraV1:
+    case Target::KodakEktacolorEdgeV1:
         return {View::Stock, View::D50, View::D65};
     case Target::Custom:
         return {View::Stock, View::Fixed, View::Xenon, View::D50, View::D65,

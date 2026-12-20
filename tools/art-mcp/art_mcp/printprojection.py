@@ -36,6 +36,10 @@ TARGET_ALLOWED_VIEWS: dict[str, frozenset[str]] = {
     "kodak_2393_v1": frozenset({"stock", "xenon"}),
     "kodak_endura_premier_v1": frozenset({"stock", "d50", "d65"}),
     "fuji_crystal_archive_typeii_v1": frozenset({"stock", "d50", "d65"}),
+    "kodak_portra_endura_v1": frozenset({"stock", "d50", "d65"}),
+    "kodak_supra_endura_v1": frozenset({"stock", "d50", "d65"}),
+    "kodak_ultra_endura_v1": frozenset({"stock", "d50", "d65"}),
+    "kodak_ektacolor_edge_v1": frozenset({"stock", "d50", "d65"}),
     "custom": frozenset({"stock", "xenon", "d50", "d65", "embedded", "fixed"}),
 }
 
