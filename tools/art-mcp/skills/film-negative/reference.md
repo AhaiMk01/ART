@@ -34,7 +34,11 @@ For each frame:
    Apply coarse rotation in a separate edit before the crop request: crop
    bounds are checked against the active frame. Coarse rotation is the raw edit
    `[Coarse Transformation] Rotate` = `0`, `90`, `180` or `270`, in degrees
-   clockwise and added to the camera's orientation tag. Render to confirm that
+   clockwise and added to the camera's orientation tag. Mirroring is
+   `[Coarse Transformation] HorizontalFlip` (or `VerticalFlip`), applied after
+   the rotation, in the rotated frame. Film scanned from the wrong side is
+   mirrored in every frame of the strip: decide it once from readable text or
+   a known scene, not frame by frame. Render to confirm that
    orientation before measuring the rectangle.
    Identify the crop in that resulting frame. If alignment needs fine rotation,
    inspect the transformed result. Choose any inward margin from that frame's
@@ -65,6 +69,15 @@ Use that frame's crop and actual preview dimensions. Fine rotation or perspectiv
 warps invalidate this simple mapping; use an unwarped sampling view instead.
 `sample_spots` ignores crop, so a verified base patch may be sampled outside the
 final crop without leaving an unwanted border in the delivered picture.
+
+Crop does not move the pixel grid; rotation and mirroring do. A box or square
+found before an orientation change is in the old grid: values already sampled
+there stay valid, the coordinates do not. Find them again in the new
+orientation (`frame_candidates.py` reads each frame as its profile turns and
+mirrors it) rather than converting by hand. On a 38-frame roll with frames at
+`0`, `90` and `270` degrees, all mirrored, boxes found after orienting matched
+the ones found before and converted by hand to within the frames' own edge
+width.
 
 ## NamiColor and the processing basis
 
@@ -605,6 +618,35 @@ not sum to 1!):
     automatically for every frame's `s`.
   Never double-count by applying both sample normalization and profile shift to
   the same input.
+
+The formula is a model of the light that reached the sensor; the unexposed film
+base is a measurement of it. Where the frames show base, check the model before
+fitting, using the squares inside one frame (`d_vs_frame_mD` of
+`frame_candidates.py`) as the measure of what agreement means:
+
+- **Base colour** (`D_R - D_G`, `D_B - D_G` of the base) must be the same in
+  every frame; no exposure multiplier can change it. If it moves between frames,
+  a setting ahead of the logarithm differs per frame. Under
+  `color_space=working` the white balance is one: a camera on automatic white
+  balance stores a different one in each frame. Set one `[White Balance]` for
+  the roll (`Setting=CustomTemp` with one `Temperature` and `Green`, near what
+  the camera read, such as the median of the frames' readings), name it in the
+  fit's basis, and read the base and the candidates again. ART fills a `Camera`
+  white balance's `Temperature` and `Green` into a profile it loads from a
+  sidecar, so on working copies `art-axi profile <frame> --groups "White Balance" --all`
+  shows each frame's reading after `art-axi save`.
+- **Base level**, after dividing by the model's `s`, must then be the same in
+  every frame too. If it still moves, and the bare light in the perforations
+  moves with it, the light or the exposure varied in a way the metadata does not
+  record. Take `s_frame = base_G,frame / base_G,reference` from each frame's own
+  base instead, and give `--base` as the reference frame's (`s = 1`).
+
+Without visible base neither check exists: say so, and treat the shared setup
+as an assumption. On one camera-scanned roll of 38 frames the as-shot white
+balance ran from 3078 K to 3331 K and moved the base's `D_B - D_G` by ±30 mD
+between frames; one fixed value left ±6 mD. After shutter normalization the
+base level still moved ±55 mD, and the perforations moved with it on the five
+frames checked.
 
 ## Pooled roll fit (NamiColor — primary uncalibrated workflow)
 

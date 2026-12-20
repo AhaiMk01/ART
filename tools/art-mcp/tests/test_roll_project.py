@@ -168,6 +168,27 @@ def test_a_respelt_sidecar_alone_is_not_a_change(roll, run):
     assert code == 0 and out["unnamed_changes"] == []
 
 
+def test_a_file_name_art_respelt_names_the_same_file(roll, run, tmp_path):
+    """A tool writes a path; ART saves it as a URI, placed in the sidecar's folder when the file is there."""
+    far, near = tmp_path / "flats" / "flat 1.ARW", roll / "scans" / "dark.ARW"
+    plain = f"FlatFieldFile={far.as_posix()}\nDarkFrame={near}"
+    for name in FRAMES[:2]:
+        edit(roll / "scans" / f"{name}.ARW.arp", "FlatFieldFile=\n", plain + "\n")
+    assert run("record", roll / "roll.json", "flat", "--out", f"{roll / 'scans' / '*.arp'}#RAW")[0] == 0
+    sidecar = roll / "scans" / "01.ARW.arp"
+    edit(sidecar, plain, f"FlatFieldFile={far.as_uri()}\nDarkFrame=file://B/dark.ARW")
+    code, out = run("check", roll / "roll.json")
+    assert code == 0 and out["unnamed_changes"] == []
+
+    edit(sidecar, far.as_uri(), (far.parent / "flat 2.ARW").as_uri())
+    edit(roll / "scans" / "02.ARW.arp", f"DarkFrame={near}", "DarkFrame=file://S/dark.ARW")
+    code, out = run("check", roll / "roll.json")
+    assert code == 0 and [(c["path"], c["settings"]) for c in step(out, "flat")["outputs_changed"]] == [
+        ("scans/01.ARW.arp#RAW", ["RAW.FlatFieldFile"]),
+        ("scans/02.ARW.arp#RAW", ["RAW.DarkFrame"]),
+    ]
+
+
 def test_a_hand_edit_no_step_names_is_listed_until_a_step_names_it(roll, run):
     sidecar = roll / "scans" / "02.ARW.arp"
     edit(sidecar, "[Crop]\nEnabled=false", "[Crop]\nEnabled=true")

@@ -176,6 +176,9 @@ def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_pat
     folder = roll[0].parent
     profile = keyfile.loads(DEFAULT_PROFILE)
     profile.setdefault("Crop", {}).update({"Enabled": "true", "X": "100", "Y": "100", "W": "600", "H": "400"})
+    # A finished frame: its brightness and print are not the scan's either.
+    profile["Exposure"]["Compensation"] = "2"
+    profile["Print Projection"]["Enabled"] = "true"
     stored = keyfile.dumps(profile)
     sidecar = roll[1].with_suffix(".tif.arp")
     sidecar.write_text(stored)
@@ -196,6 +199,11 @@ def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_pat
         assert abs(x - box[0] * scale) <= 2 * scale and abs(y - box[1] * scale) <= 2 * scale
         assert abs(w - 249 * scale) <= 3 * scale and abs(h - 169 * scale) <= 3 * scale
         assert frame["inset"] >= 2
+    read = list(backend.preview_profiles.values())
+    assert len(read) == 3
+    for copy in read:
+        assert copy["Crop"]["Enabled"] == "false" and copy["Film Negative"]["Enabled"] == "false"
+        assert copy["Exposure"]["Compensation"] == "0" and copy["Print Projection"]["Enabled"] == "false"
     assert {row["side"] for row in out["base"]} == {"top", "bottom", "left", "right"}
     for row in out["base"]:
         x, y, size = (int(v) for v in row["spot"].split(","))
@@ -207,6 +215,18 @@ def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_pat
     assert [wp.image for wp in state.all()] == [roll[2].resolve()]
     assert sidecar.read_text() == stored
     assert sorted(p.name for p in folder.iterdir()) == listing
+
+
+def test_an_art_without_print_projection_is_read_all_the_same(axi, roll, backend):
+    profile = keyfile.loads(DEFAULT_PROFILE)
+    del profile["Print Projection"]
+    backend.default_profile = keyfile.dumps(profile)
+    backend.print_projection_protocol = None
+
+    code, out = axi("frames", *roll, "--thumb", "100")
+
+    assert code == 0 and out["failed"] == []
+    assert len(backend.preview_profiles) == 3
 
 
 def test_frames_without_edges_come_back_without_candidates(axi, roll):

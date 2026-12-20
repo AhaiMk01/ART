@@ -19,12 +19,13 @@ and what it wrote, fingerprinted when it was recorded:
 What makes two things the same depends on what they are. A file nobody rewrites
 (a raw, a flat, picks, a report) is its bytes. An exported image is its decoded
 pixels: exporting again changes the bytes (a timestamp). A sidecar is neither.
-ART writes the whole file whenever it saves, spelling numbers its own way and
-filling in values it read from the image, so the file changes when no setting
-did. A step therefore names the settings it read or set, `file.arp#Group` or
-`#Group.Key`, several joined by `+`, and only their values are compared (a
-number by its value). A sidecar cannot be named without them, and nothing here
-knows what a setting does: which ones a step used is for the step to say.
+ART writes the whole file whenever it saves, spelling numbers and file names
+its own way and filling in values it read from the image, so the file changes
+when no setting did. A step therefore names the settings it read or set,
+`file.arp#Group` or `#Group.Key`, several joined by `+`, and only their values
+are compared (a number by its value, a file name by the file it names). A
+sidecar cannot be named without them, and nothing here knows what a setting
+does: which ones a step used is for the step to say.
 
 `check` reads everything again. A step is stale when something it read is
 missing or differs from its fingerprint, or when a stale step wrote it; the
@@ -48,6 +49,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 SCHEMA = "art.roll-project.v1"
 SIDECAR = ".arp"
@@ -79,9 +81,36 @@ def file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def canonical(value: str) -> str:
-    """A sidecar value without its spelling: a number by its value, a list without a trailing separator.
-    `0.1`, `0.10000000000000001` and `0.1;` are one value."""
+def file_named(value: str, folder: Path) -> Path | None:
+    """The file a sidecar value names, when it is a file name: an absolute path, or the URI ART saves one
+    as, which places it in the sidecar's folder (`file://B/`), the home folder (`file://H/`) or nowhere
+    (`file:///`). A name ART placed in its own folders (`S`, `U`) or left relative (`R`) is no path here:
+    only ART knows where those are."""
+    if not value.startswith("file://"):
+        return Path(value) if os.path.isabs(value) else None
+    parts = urlsplit(value)
+    rest = unquote(parts.path).lstrip("/")
+    if parts.netloc == "B":
+        return folder / rest
+    if parts.netloc == "H":
+        return Path.home() / rest
+    if parts.netloc:
+        return None
+    return Path(rest) if os.path.isabs(rest) else Path("/" + rest)
+
+
+def canonical(value: str, folder: Path) -> str:
+    """A sidecar value without its spelling: a number by its value, a list without a trailing separator, a
+    file name by the file it names (from the sidecar's `folder` when it is inside it, so a roll can move).
+    `0.1`, `0.10000000000000001` and `0.1;` are one value, and so are `E:/roll/flat.ARW` and
+    `file:///E:/roll/flat.ARW`."""
+    named = file_named(value.strip(), folder)
+    if named is not None:
+        place = Path(os.path.normcase(os.path.abspath(named)))
+        try:
+            return "./" + place.relative_to(os.path.normcase(os.path.abspath(folder))).as_posix()
+        except ValueError:
+            return place.as_posix()
     items = [item.strip() for item in value.split(";")]
     while len(items) > 1 and not items[-1]:
         items.pop()
@@ -103,7 +132,7 @@ def sidecar_values(path: Path) -> Values:
             values.setdefault(group, {})
         elif group is not None and line and not line.startswith("#") and "=" in line:
             key, _, value = line.partition("=")
-            values[group][key.strip()] = canonical(value)
+            values[group][key.strip()] = canonical(value, path.parent)
     return values
 
 

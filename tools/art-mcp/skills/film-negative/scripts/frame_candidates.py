@@ -4,8 +4,11 @@ Candidates only: nothing is written to a profile, a crop or `--base`. Look at
 the overlay sheet and check every box and square before using one.
 
 Each frame is rendered whole and un-inverted from an in-memory copy of its
-profile (crop and film conversion off in the copy), and read in the log of its
-luminance:
+profile, and read in the log of its luminance. The copy has the crop, the film
+conversion and what finishes the positive after it (exposure compensation,
+Print Projection) off, so a finished roll reads as it did before the fit; its
+orientation stays, so boxes and squares come out in the frame as it is turned
+and mirrored now:
 
 - A picture edge is a line across which more than half of the frame steps the
   same way (the median, along the line, of the difference across it). Content
@@ -61,8 +64,15 @@ from art_mcp.schema import EditItem
 
 PROG = "frame_candidates.py"
 TITLE = "CANDIDATES, unverified: green picture box, magenta the frame's own strongest edges, cyan film-base squares"
-WHOLE_NEGATIVE = {"film_negative": {"enabled": False}, "crop": {"enabled": False}}
-"""What the copies are rendered with: the whole frame, as the scan is."""
+AS_SCANNED = {
+    "film_negative": {"enabled": False},
+    "crop": {"enabled": False},
+    "exposure": {"compensation": 0},
+    "print_projection": {"enabled": False},
+}
+"""What the copies are rendered with: the whole frame as the scan is, without the conversion or the
+brightness and print that finish the positive after it."""
+PRINT_PROJECTION = "Print Projection"
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 FLOOR = 1 / 255 / 12.92
 """The linear value of the smallest non-zero 8-bit code: where the log stops."""
@@ -363,6 +373,13 @@ def scratch_copy(session: RenderSession, paths: list[str]) -> tuple[RenderSessio
     return scratch, failed
 
 
+def as_scanned(scratch: RenderSession, path: str) -> dict[str, Any]:
+    """`AS_SCANNED` for one frame: an ART without Print Projection has none to turn off."""
+    with scratch.image(path) as wp:
+        has_print = PRINT_PROJECTION in wp.changes.profile
+    return {tool: values for tool, values in AS_SCANNED.items() if has_print or tool != "print_projection"}
+
+
 def load_preview(path: str) -> Image.Image:
     with Image.open(path) as image:
         return image.convert("RGB")
@@ -440,7 +457,8 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         session = ctx.session()
         scratch, failed = scratch_copy(session, paths)
         opened = [p for p in paths if p not in failed]
-        edits = profile_ops.edit_profile(scratch, items=[EditItem(path=p, adjustments=WHOLE_NEGATIVE) for p in opened])
+        items = [EditItem(path=p, adjustments=as_scanned(scratch, p)) for p in opened]
+        edits = profile_ops.edit_profile(scratch, items=items)
         failed |= {item.path: item.error for item in edits.items if item.error}
         usable = [p for p in paths if p not in failed]
         if not usable:
