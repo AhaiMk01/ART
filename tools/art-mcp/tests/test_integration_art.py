@@ -117,6 +117,37 @@ async def test_working_profile_from_sidecar_is_what_renders(tmp_path):
     assert brightness[bright] > brightness[plain] + 20
 
 
+async def test_a_saved_sidecar_is_the_one_art_writes_for_it_again(tmp_path):
+    """ART spells values its own way when it writes a profile (a number, a
+    file name as a URI). The first save already holds that spelling, so
+    opening the sidecar and saving it again leaves the file as it is."""
+    raw = tmp_path / "roll" / Path(RAW).name
+    flat = tmp_path / "flat" / Path(RAW).name
+    for copy in (raw, flat):
+        copy.parent.mkdir()
+        shutil.copyfile(RAW, copy)
+    config = artdir.user_config_dir(os.environ)
+    server = build_server(
+        LibArtBackend.from_art_dir(ART_DIR), config, PreviewFolder(tmp_path / "previews"), open_editor_files=lambda: []
+    )
+    typed = [
+        {"group": "Exposure", "key": "Compensation", "value": "1.50"},
+        {"group": "RAW", "key": "FlatFieldFile", "value": flat.as_posix()},
+    ]
+
+    async with Client(server) as client:
+        await client.call_tool("open_image", {"path": str(raw)})
+        edited = await client.call_tool("edit_profile", {"path": str(raw), "raw_edits": typed})
+        saved = await client.call_tool("save_sidecar", {"path": str(raw)})
+        first = artdir.sidecar_path(raw, config).read_bytes()
+        await client.call_tool("open_image", {"path": str(raw)})
+        again = await client.call_tool("save_sidecar", {"path": str(raw)})
+
+    assert not edited.is_error and not saved.is_error and not again.is_error, (edited, saved, again)
+    assert b"Compensation=1.5\n" in first and flat.as_uri().encode() in first
+    assert artdir.sidecar_path(raw, config).read_bytes() == first
+
+
 async def test_raw_edit_and_reset_change_the_real_render(tmp_path):
     raw = tmp_path / Path(RAW).name
     shutil.copyfile(RAW, raw)

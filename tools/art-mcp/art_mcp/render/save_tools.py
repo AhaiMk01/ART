@@ -53,6 +53,13 @@ def register(server: MCPServer, session: RenderSession) -> None:
         """Write the working profile to the image's sidecar (the only tool
         that writes it); the previous sidecar is kept as `<sidecar>.bak`.
 
+        The file holds each value as ART itself writes it (a number without
+        trailing zeros, a file name as a URI, a setting under the name ART
+        knows it by), which is what opening it gives and what ART writes when
+        it saves it again; the working profile holds the same afterwards. So a
+        value typed another way is not a change of the file later, and a value
+        ART read as something else shows in `get_profile` after the save.
+
         If the sidecar changed on disk since it was loaded, the user is asked
         (when the client supports it) whether to `merge` the agent's changes
         onto the current sidecar, `overwrite` it, or `cancel`; otherwise a

@@ -6,6 +6,10 @@ without the image's lock held: ``check_not_in_editor``, ``prepare_save``,
 ``conflict_error`` / ``commit_save``. A front end that can't ask (the CLI)
 calls ``save_sidecar``, which does all of it and fails with ``conflict``
 unless ``on_conflict`` is given.
+
+What is written is the profile as ART reads it and writes it back
+(``RenderSession.saved_profile``), not the working profile's own text: an edit
+keeps the spelling it was given, and ART respells every value when it saves.
 """
 
 from dataclasses import dataclass
@@ -16,6 +20,7 @@ from pydantic import BaseModel
 
 from art_mcp import artdir, keyfile, sidecar
 from art_mcp.concurrency import image_key
+from art_mcp.layering import resolve_layer_uris
 from art_mcp.printprojection import rebase_profile_stock_uris
 from art_mcp.profile import UnknownKey, WorkingChanges, check_exclusions, drop_excluded, partial_vs_default
 from art_mcp.render.errors import RenderError, render_error
@@ -170,17 +175,19 @@ def commit_save(
         # Read the working profile only now, so edits made while the user
         # was answering are saved too.
         profile = wp.changes.profile
-        how: SaveHow = "written"
+        how: SaveHow = "overwritten" if plan.changed_on_disk else "written"
         if plan.changed_on_disk and on_conflict == "merge" and plan.current is not None:
-            merged = sidecar.merge(sidecar.parse(plan.current), wp.changes.partial_profile())
-            # The working profile follows the file, so later saves and
-            # renders include what the user changed there.
-            profile = sidecar.merge(profile, merged)
+            # The agent's changes onto the sidecar as it is now, whose other
+            # values the working profile takes too.
+            theirs = resolve_layer_uris(sidecar.parse(plan.current), target.parent)
+            profile = sidecar.merge(profile, sidecar.merge(theirs, wp.changes.partial_profile()))
             how = "merged"
-            text = keyfile.dumps(rebase_profile_stock_uris(merged, target.parent))
-        else:
-            how = "overwritten" if plan.changed_on_disk else "written"
-            text = keyfile.dumps(rebase_profile_stock_uris(profile, target.parent))
+        # The file holds the profile as ART reads and writes it, so it is what
+        # opening it gives and what any later save of it writes: an edit's own
+        # spelling of a value (`1.50`, a plain path) is not a change of the file.
+        # The working profile follows the file.
+        profile = session.saved_profile(wp.image, profile)
+        text = keyfile.dumps(rebase_profile_stock_uris(profile, target.parent))
         data = text.encode("utf-8")
         sidecar.write_with_backup(target, text)
         wp.changes = WorkingChanges(profile)

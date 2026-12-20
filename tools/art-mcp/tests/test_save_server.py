@@ -8,6 +8,7 @@ from mcp_types import ElicitResult
 
 from art_mcp import keyfile
 from art_mcp import sidecar as sidecar_files
+from art_mcp.backend import BackendCommandError
 from art_mcp.preview import PreviewFolder
 from art_mcp.render.server import build_server
 
@@ -182,6 +183,65 @@ async def test_after_a_save_the_sidecar_is_the_new_baseline(server, image, sidec
 
     assert again.structured_content["saved"] is True  # no conflict with our own write
     assert partial.structured_content["written"] is False  # nothing changed since the save
+
+
+def respelling(backend, group, key, typed, as_art):
+    """Make the backend write ``[group] key`` back as ``as_art`` where it read
+    ``typed``: ART keeps a value and spells it its own way."""
+
+    def on_call(verb, args, handle):
+        if verb == "get-params" and handle.params.get(group, {}).get(key) == typed:
+            handle.params[group][key] = as_art
+
+    backend.on_call = on_call
+
+
+async def test_the_sidecar_holds_each_value_as_art_writes_it(server, image, backend):
+    respelling(backend, "Exposure", "Compensation", "2.50", "2.5")
+    target = image.with_name(image.name + ".arp")
+    async with Client(server) as client:
+        await open_and_edit(client, image, edit("Exposure", "Compensation", "2.50"))
+        await client.call_tool("save_sidecar", {"path": str(image)})
+        first = target.read_bytes()
+        await client.call_tool("open_image", {"path": str(image)})  # from the sidecar now
+        again = await client.call_tool("save_sidecar", {"path": str(image)})
+
+    assert keyfile.loads(first.decode())["Exposure"]["Compensation"] == "2.5"
+    assert again.structured_content["how"] == "written"
+    assert target.read_bytes() == first  # saving what was opened changes nothing
+
+
+async def test_after_a_save_the_working_profile_is_what_art_read(server, image, backend):
+    respelling(backend, "White Balance", "Setting", "Custom", "CustomTemp")
+    async with Client(server) as client:
+        await open_and_edit(client, image, edit("White Balance", "Setting", "Custom"))
+        await client.call_tool("save_sidecar", {"path": str(image)})
+        profile = await client.call_tool("get_profile", {"path": str(image), "groups": ["White Balance"]})
+
+    assert profile.structured_content["adjustments"]["white_balance"]["setting"] == "CustomTemp"
+
+
+async def test_a_profile_art_cannot_read_is_not_saved(server, image, sidecar, backend):
+    async with Client(server) as client:
+        await open_and_edit(client, image, edit("Exposure", "Compensation", "2"))
+        backend.fail_verbs["apply"] = BackendCommandError("apply", "cannot load the profile")
+        result = await client.call_tool("save_sidecar", {"path": str(image)})
+
+    assert result.is_error and "render_failed" in text_of(result)
+    assert sidecar.read_text() == SIDECAR
+    assert not sidecar.with_name(sidecar.name + ".bak").exists()
+
+
+async def test_merge_hands_art_the_files_the_sidecar_names_beside_itself(server, image, sidecar, backend):
+    async with Client(server) as client:
+        await open_and_edit(client, image, edit("Exposure", "Compensation", "2"))
+        sidecar.write_text(SIDECAR + "[RAW]\nDarkFrame=file://B/dark.ARW\n")
+        result = await client.call_tool("save_sidecar", {"path": str(image), "on_conflict": "merge"})
+
+    assert not result.is_error, result.content
+    beside = (image.parent / "dark.ARW").resolve().as_uri()
+    assert backend.applied[-1][1]["RAW"]["DarkFrame"] == beside  # ART loads a copy kept elsewhere
+    assert keyfile.loads(sidecar.read_text())["RAW"]["DarkFrame"] == beside
 
 
 async def test_merge_brings_the_current_sidecar_values_into_the_working_profile(

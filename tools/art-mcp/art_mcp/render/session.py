@@ -354,6 +354,15 @@ class RenderSession:
             self.run_on(eng, "open", str(image))
             return self._apply_and_read(eng, profile)
 
+    def saved_profile(self, image: Path, profile: KeyFile) -> KeyFile:
+        """``profile`` as ART reads it from ``image``'s sidecar and writes it
+        back: what loading a sidecar that holds it gives (``_load``), in ART's
+        own spelling of every value."""
+        with self.backend.session(image) as eng:
+            self.run_on(eng, "open", str(image))
+            self.run_on(eng, "apply", ":neutral")
+            return self._apply_and_read(eng, profile)
+
     def resolve_default(self, image: Path) -> KeyFile:
         """ART's default processing profile for ``image`` (dynamic rules applied)."""
         with self.backend.session(image) as eng:
