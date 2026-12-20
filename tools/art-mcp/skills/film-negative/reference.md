@@ -89,7 +89,8 @@ RAW decode & preprocessing (or non-RAW decode)
 -> linear scene colorimetric matrix M_RGB (`ColorMatrix`): E_scene = ColorMatrix * E_film
 -> scene exposure & upstream colour grading in working RGB
 -> Stage 3 DRT: either `[Print Projection]` (suppresses `[LogEncoding]`, `[Film Simulation]`, `[ToneCurve]`)
-   or legacy `[LogEncoding]` / `[Film Simulation]` / `[ToneCurve]`
+   (ART's own `[LogEncoding]` / `[Film Simulation]` / `[ToneCurve]` run only when it is off; this skill
+   does not finish with them)
 -> optional display trims (`[RGB Curves]`, `[Luminance Curve]`, `[SoftLight]`, `[Local Contrast]`, `[Black & White]`)
 -> destination gamut compression (when Print Projection active) & output ICC / display export
 ```
@@ -111,7 +112,8 @@ when reporting:
     `NamiColorFitBase=false`.
 - **Aesthetic grading & Stage 3 display rendering**: scene `Exposure.Compensation`
   sets scene brightness; Stage 3 `[Print Projection]` (neutral `agx_neutral_v1`
-  or spectral print stock) or `[ToneCurve]` handles display rendering. Brightness
+  or spectral print stock) handles display rendering, or the positive is exported
+  scene-linear and graded in other software. Brightness
   and display contrast belong here, never in NamiColor master/black sliders.
 
 ### Input linearization, `embedded_icc`, and `resolved_input_trc`
@@ -215,8 +217,8 @@ ART supports three `BlackMode` options:
    Strictly positive everywhere (`E_film > 0`), open-domain linear, zero
    negative-channel clipping or shadow hue explosion. Every 300 Cineon codes
    (`Delta h = 1.0`) is an **exact factor of 10 in `E_film`** directly, and
-   `h = 0` (code 685) gives `E_film = W`. Final black point is set cleanly via
-   exposure and the tone curve.
+   `h = 0` (code 685) gives `E_film = W`. The final black point belongs to the
+   display stage (Print Projection or the external grade).
 
 2. **`BlackMode=luminance_black`** (default in `pooled_fit.py` when `--base` is given):
    ```
@@ -245,39 +247,31 @@ ART supports three `BlackMode` options:
      **deprecated** and retained only as a legacy workaround for explicit
      `cineon_channel` profiles.
 
-### ToneCurve `Neutral` mode hue-shift disclosure, highlight headroom, and Stage 3 Print Projection
+### Stage 3 Print Projection
 
-- **`ToneCurve` `Neutral` mode hue shifts**: ART's `ToneCurve` `Neutral` mode
-  (and `FilmLike`) operates in JzCzhz and intentionally applies perceptual hue
-  shifts of approximately **`+15°` in reds** and **`-5°` in blues** in addition
-  to contrast shaping. Never evaluate conversion neutrality or colour accuracy
-  through `ToneCurve` `Neutral` mode: check neutrality at `stage: "converted"`
-  or with `ToneCurve` disabled / in `Luminance` mode first, and disclose the
-  hue shifts whenever `Neutral` mode is used for display presentation.
-- **Open-domain highlight headroom before `ToneCurve`**: ART's `ToneCurve`
-  assumes `[ToneCurve] WhitePoint = 1.0` by default and clips channels above
-  `1.0` (`65535`) before applying its shoulder! Before trusting highlight roll-off
-  in `ToneCurve`, inspect `image_stats` / `stage-stats` (`stage: "converted"`)
-  for **`pre_tone_any_above_one_frac`** and **`pre_tone_all_above_one_frac`**
-  (evaluated at the active `Exposure.Compensation`). If real highlight detail
-  has `pre_tone_any_above_one_frac > 0`, lower `Exposure.Compensation` (or raise
-  `[ToneCurve] WhitePoint`) so highlights enter `ToneCurve` below `1.0`.
+The positive is finished with Print Projection or exported scene-linear; this
+skill has no tone-curve finish. ART's default `[ToneCurve] HistogramMatching`
+stays off so that it never shapes a preview taken with Print Projection off.
+
 - **Stage 3 Print Projection (`[Print Projection]`)**:
   Consumes edited open-domain positive linear working-space RGB (accepting `> 1.0`
   highlights smoothly without clipping at `1.0`) and outputs media-relative
   display-linear RGB in the same working space, followed by destination gamut
   compression (C¹ radial knee `a = 0.90` preserving luminance `Y` for matrix/TRC
   outputs such as sRGB, Display P3, Rec.2020) and standard ICC encoding.
-  - **Built-in targets** (all 5 returned by `list_print_stocks`):
+  - **Built-in targets** (all returned by `list_print_stocks`):
     - `agx_neutral_v1`: reproducible neutral open-domain AgX Rec.2020 DRT (`view: "stock"`
       or `"fixed"` only; `0.18 -> 0.18`, equal RGB stays neutral, finite rails at `-10..+6.5`
-      stops around `0.18`). Recommended over `ToneCurve Luminance` when neutral highlight
-      desaturation and roll-off are wanted without film coloration or `ToneCurve Neutral`
-      hue shifts.
+      stops around `0.18`). Its per-channel curve lowers chroma above mid grey, in ordinary
+      light tones as well as clipped highlights: distance from white in u'v' is about
+      0.55x at scene `Y = 0.5` and 0.4x at `Y = 1.0`, within 0.85-1.05x at and below `0.18`
+      (evaluated from the transform for colours with one or two channels raised 20-50%).
     - `kodak_2383_v1` / `kodak_2393_v1`: derived approximations of cinema transmission
       print stocks (`default_view: "xenon"`, allowed `stock`, `xenon` ONLY — `d50`/`d65`
       are rejected).
-    - `kodak_endura_premier_v1` / `fuji_crystal_archive_typeii_v1`: derived approximations
+    - `kodak_endura_premier_v1` / `fuji_crystal_archive_typeii_v1` /
+      `kodak_portra_endura_v1` / `kodak_supra_endura_v1` / `kodak_ultra_endura_v1` /
+      `kodak_ektacolor_edge_v1`: derived approximations
       of RA-4 reflection photo papers (`default_view: "d50"`, allowed `stock`, `d50`, `d65`
       — `xenon` is rejected).
     - `custom`: data-only `art.print-stock` v1 JSON (`stock_uri` + exact 64-char lowercase
@@ -294,8 +288,8 @@ ART supports three `BlackMode` options:
     additive exposure fraction before development), `print_gamma` (`[0.25, 4.0]`, scene
     contrast around `0.18`), `viewing_flare` (`[0, 0.2]`, neutral veiling light lifting black).
   - **Discovery, validation, and scene-linear export**:
-    - `list_print_stocks` / `art-axi stocks` / `art_list_print_stocks` lists all 5 built-in
-      targets (4 derived spectral stocks + `agx_neutral_v1`) with `model_type`, `default_view`,
+    - `list_print_stocks` / `art-axi stocks` / `art_list_print_stocks` lists the built-in
+      targets (derived spectral stocks + `agx_neutral_v1`) with `model_type`, `default_view`,
       `allowed_views`, `method`, `approximation`, `file`, `sha256`, `available`,
       `unavailable_reason`, `license`, and `attribution`.
     - `validate_print_stock` / `art-axi validate-stock <path>` / `art_validate_print_stock`
