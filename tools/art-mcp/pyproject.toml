@@ -11,9 +11,11 @@ art-axi = "art_mcp.axi.main:main"
 
 [dependency-groups]
 dev = [
+    "imagecodecs>=2023.7.10",
     "numpy>=1.24",
     "pytest>=8",
     "ruff>=0.16",
+    "tifffile>=2023.7.10",
 ]
 
 [build-system]
