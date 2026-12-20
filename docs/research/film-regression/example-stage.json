@@ -1,0 +1,23 @@
+[
+  {
+    "stage": "pre_inversion",
+    "metric": "spatial_span",
+    "region": "synthetic rebate strip",
+    "channel": "G",
+    "unit": "D",
+    "method": "example input for separately measured density range",
+    "direction": "lower",
+    "value": 0.025
+  },
+  {
+    "stage": "post_inversion",
+    "metric": "floor_hit_frac",
+    "frame": "f2",
+    "region": "synthetic image area",
+    "channel": "RGB",
+    "unit": "fraction",
+    "method": "ART post-inversion measurement",
+    "value": null,
+    "reason": "The example has source picks only."
+  }
+]

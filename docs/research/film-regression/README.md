@@ -1,0 +1,39 @@
+# Real-roll regression replay
+
+The harness starts at archived source-stage square measurements. It runs the existing pooled fitter on a full roll and, when configured, on a separate training split. It records density span, fit residuals, existing bootstrap and offset uncertainty, slope checks, and failures. It can carry measured results from other stages alongside the fit. Stage 1 uses this evidence to freeze a baseline for later diagnostic, flat-field, and rendering work. See [the roadmap](../cineon26-pipeline-gaps.md) and [the captured baseline](baseline.md).
+
+The [engine-stage supplement](engine-stage.md) shows how to map preflight JSON into external records and reports the measured converted-stage results for one fitted real frame.
+
+## Run and compare
+
+From the repository root in PowerShell, use the `art-mcp` environment and fresh output directories. The example uses synthetic data and exercises both kinds of holdout and the external measurement format.
+
+```powershell
+$python = 'tools/art-mcp/.venv/Scripts/python.exe'
+$harness = 'tools/art-mcp/skills/film-negative/scripts/roll_regression.py'
+& $python $harness run docs/research/film-regression/example-config.json "$env:TEMP/film-replay-a"
+& $python $harness run docs/research/film-regression/example-config.json "$env:TEMP/film-replay-b"
+& $python $harness compare "$env:TEMP/film-replay-a/report.json" "$env:TEMP/film-replay-b/report.json" "$env:TEMP/film-replay-diff"
+```
+
+The default is two repeats. A run writes `report.json`, a config snapshot, and one folder per roll with the source snapshot, optional split files, and the fitter’s original JSON and log for each invocation. These run directories contain private samples, frame IDs, and paths. The harness reads inputs and writes its artifacts within the newly created output directory. Exit 1 means at least one roll had an input error, a fit failure, an unset slope, or an incomplete configured holdout. It still writes the report and attempts the other rolls. Exit 2 indicates a command or overall configuration error, including an existing output directory. A comparison writes `comparison.json` and exits 0 when it can produce that report. Use its recorded outcomes and metric states to judge the candidate.
+
+## Freeze a roll
+
+Give each roll a stable ID and a path to its `picks.json`. Paths are relative to the configuration file unless absolute. Enter the sampling stage, capture chain, archived engine build when known, and any normalization or coordinate decisions under `provenance`. Use `artifacts` to map descriptive labels to input files such as sampling profiles, calibration matrices, measurement recipes, or originals. The report records SHA-256 fingerprints of those files, the picks, the fitter, and the harness. It also records Python and NumPy versions. `fit_options` uses the fitter’s option names without the leading hyphens, and its values use the usual CLI syntax. See the [example configuration](example-config.json).
+
+Choose the holdout list before comparing recipes. A `{"frame": "F", "object_id": "O"}` entry excludes every square for that object in that frame, including samples carrying another basis label. It scores the grouped material measurements at the fitted frame offset when one is available. A `{"frame": "F"}` entry excludes all square evidence from that frame and retains its capture multiplier and light label so a training light-group mean can supply the offset. The split makes a single training fit per repeat. Use consistent object IDs and a common coordinate space across squares. When center coordinates and sizes are present, the harness rejects intersecting held-out and retained boxes in the same frame. Check the original archive when geometry is absent and keep held-out materials, source regions, and calibration inputs disjoint. A preset or prior requires a declared independent `provenance.slope_reference` when holdouts are enabled. The file itself cannot establish independence.
+
+The score is the held-out material object’s R and B density minus the prediction from its measured G density, final fitted slopes, and split-fit offset, in millidensity (mD). This measures the density fit, upstream of the engine’s color matrix, black decode, toe, and rendering. Scene light retained by `--keep-light` changes the target for affected frames, so their neutral scores are marked unavailable. No offset, unset slopes, and invalid transmission are also reported explicitly. Full-fit residuals, full-fit bootstrap intervals, and base-anchor predictions remain fit diagnostics. Independent color targets, whole-roll prior-transfer validation, and rendered comparisons require their own measurements.
+
+## Compare measurements
+
+The comparator shows signed deltas and observed ranges in each roll. It requires identical archived picks for fit and holdout comparisons. For split-fit metrics, it also checks the holdout selector list. For holdout residuals, it checks scoring coverage at the roll and frame levels. A changed cohort suppresses that aggregate delta and preserves the underlying failures and per-frame results for review.
+
+The baseline repeat range, maximum minus minimum, is the comparison tolerance for repeated scalar measurements. An identical repeat gives a zero observed range for that metric under the recorded conditions. That range covers fitter replay only. It gives no estimate of annotation drift, acquisition noise, or measurement variability on a fresh capture. Residual improvement or regression is directional for the same held-out cohort. The comparator reports fit diagnostics, such as slope and offset changes, without assigning a quality direction. With one observation on a side, the report retains its value and repeat count.
+
+Use `stage_measurements` to reference optional JSON records from capture, pre-inversion, post-inversion, rendering, or workflow measurements. A record specifies `stage`, `metric`, `region`, `channel`, `unit`, `method`, and `value`. Add a `frame` for per-frame measurements and a `direction` of `lower`, `higher`, or `observe` when relevant. A `null` value needs a `reason`. Use the same scope and method for comparisons. The harness replays the supplied records once per roll, so it cannot estimate external measurement repeat tolerance. An external directional change is reported without a repeat-based verdict. External records can carry independent black-level measurements, floor hits, non-finite fractions, ΔE2000, or manually recorded timing and corrections when those measurements exist. Keep source artifact hashes and note the test recipe. See the [example stage file](example-stage.json).
+
+## Verification
+
+From `tools/art-mcp`, run `.\.venv\Scripts\python.exe -m pytest tests/test_roll_regression.py tests/test_pooled_fit.py`. The harness tests cover repeatable replay, independent object and frame splits, data and configuration failures, an unset slope, a missing light-group offset, a changed scoring cohort, a changed external measurement protocol, and comparison against observed repeat ranges.
