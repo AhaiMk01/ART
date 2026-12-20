@@ -162,6 +162,7 @@ async def test_render_frame_true_probes_only_frames_that_have_metadata(tmp_path,
     async with Client(render_server(tmp_path, backend=backend)) as client:
         await open_all(client, roll)
         backend.reset_calls()
+        backend.applied.clear()  # opening loads each frame's profile; only the probes count
         result = await client.call_tool("inspect_images", {"paths": paths(roll), "frame": True})
 
     items = result.structured_content["items"]

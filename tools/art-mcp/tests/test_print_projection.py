@@ -1058,13 +1058,13 @@ async def test_stub_backend_that_discards_print_projection_on_apply_fails_loudly
     """P1 #9: A backend that accepts `apply` while silently discarding `[Print Projection]`
     must trigger an explicit `unsupported` error instead of returning a silent legacy render."""
     backend = FakeArtBackend(default_profile=PROFILE_WITH_DRTS)
-    backend.drop_print_projection_on_apply = True
     config = tmp_path / "config"
     config.mkdir()
     server = build_render(backend, config, PreviewFolder(tmp_path / "previews"))
 
     async with Client(server) as client:
         await client.call_tool("open_image", {"path": str(image)})
+        backend.drop_print_projection_on_apply = True
         await client.call_tool(
             "edit_profile",
             {"path": str(image), "adjustments": {"print_projection": {"enabled": True, "target": "kodak_2383_v1"}}},
@@ -1079,6 +1079,25 @@ async def test_stub_backend_that_discards_print_projection_on_apply_fails_loudly
         )
         assert exp.is_error and "unsupported" in exp.content[0].text
         assert not (tmp_path / "out.jpg").exists()
+
+
+@pytest.mark.anyio
+async def test_a_backend_that_discards_print_projection_from_the_start_refuses_the_edit(image, tmp_path):
+    """Opening loads the default profile back through ART, so the profile of such a backend has no
+    `[Print Projection]` group: asking for one is refused there, before anything is rendered."""
+    backend = FakeArtBackend(default_profile=PROFILE_WITH_DRTS)
+    backend.drop_print_projection_on_apply = True
+    config = tmp_path / "config"
+    config.mkdir()
+    server = build_render(backend, config, PreviewFolder(tmp_path / "previews"))
+
+    async with Client(server) as client:
+        await client.call_tool("open_image", {"path": str(image)})
+        edited = await client.call_tool(
+            "edit_profile",
+            {"path": str(image), "adjustments": {"print_projection": {"enabled": True, "target": "kodak_2383_v1"}}},
+        )
+        assert edited.is_error and "unsupported" in edited.content[0].text
 
 
 def test_official_mcp_rejects_backend_that_discards_print_projection(monkeypatch):

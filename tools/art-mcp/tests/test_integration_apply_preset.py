@@ -62,7 +62,9 @@ async def test_a_frames_crop_and_the_presets_keys_both_end_up_in_its_working_pro
 
     assert not applied.is_error, applied.content
     item = applied.structured_content["items"][0]
-    assert item["error"] is None and item["keys_changed"] >= 3
+    # The gain and the compensation: the frame's black mode is the preset's already, and nothing the
+    # preset doesn't name counts as changed (not what ART fills in when it loads a profile).
+    assert item["error"] is None and item["keys_changed"] == 2
     assert {"Exposure", "Film Negative"} <= set(item["groups"])
     assert after["crop"] == before["crop"]  # the frame's own crop is still there
     assert after["crop"]["enabled"] is True and (after["crop"]["x"], after["crop"]["w"]) == (300, 2400)

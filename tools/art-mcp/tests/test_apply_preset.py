@@ -137,6 +137,43 @@ async def test_the_presets_keys_land_and_the_frames_own_crop_stays(server, image
     assert item["groups"] == ["Exposure", "Film Negative"]
 
 
+def fills_in_on_load(backend):
+    """Make the backend fill a value into every profile it loads from a file,
+    as ART does with what it read from the image (the camera's white balance):
+    `apply :default` alone leaves it out."""
+    loaded = set()
+
+    def on_call(verb, args, handle):
+        if verb == "open" or (verb == "apply" and args[-1].startswith(":")):
+            loaded.discard(handle)
+        elif verb == "apply":
+            loaded.add(handle)
+        elif verb == "get-params" and handle in loaded:
+            handle.params["White Balance"]["Temperature"] = "3200"
+
+    backend.on_call = on_call
+
+
+async def test_what_art_fills_in_when_it_loads_a_profile_is_not_the_presets_change(
+    server, images, preset, backend, tmp_path
+):
+    fills_in_on_load(backend)
+    async with Client(server) as client:
+        await open_all(client, images[:1])
+        opened = await client.call_tool("get_profile", {"path": str(images[0]), "groups": ["White Balance"]})
+        result = await apply(client, images[:1], preset)
+        partial = await client.call_tool(
+            "save_partial_profile", {"path": str(images[0]), "dest": str(tmp_path / "p.arp"), "vs": "default"}
+        )
+
+    # The frame's default profile is held as ART loads it back, so it has the value from the start.
+    assert opened.structured_content["adjustments"]["white_balance"]["temperature"] == 3200
+    item = result.structured_content["items"][0]
+    assert item["keys_changed"] == 3 and item["groups"] == ["Exposure", "Film Negative"]
+    keys = partial.structured_content["keys"]  # with the profile version Film Negative values go with
+    assert {"Exposure", "Film Negative"} <= set(keys) and "White Balance" not in keys
+
+
 async def test_a_complete_profile_works_too_and_sets_every_key_it_has(server, images, tmp_path):
     full = tmp_path / "full.arp"
     full.write_text(FULL)

@@ -46,7 +46,7 @@ Address the roll, not the frame, in every call that allows it. `image_stats`, `r
 
 Confirm that previews arrive as viewable images before using them as evidence ("Viewing previews" in [reference.md](reference.md)). Inspect each frame's orientation and picture boundaries before estimation. `[Crop]`, spots and marks address the frame as it is rotated and mirrored when they are read, so settle orientation first, from the provisional sheet (upright, and unmirrored: film scanned from the wrong side mirrors every frame, which readable text shows), and take candidates and picks after it. Coordinates read before an orientation change no longer name the same pixels: read them again. Derive geometry per frame and verify all four edges in an enlarged crop of the final render ("Per-frame geometry" in [reference.md](reference.md)).
 
-Turn off ART's default tone-curve histogram matching (`tone_curve.histogram_matching=false`) before judging any positive. Keep the diagnostic viewing response consistent during fitting.
+A default profile with histogram matching leaves a tone curve matched to the camera's own JPEG, here a picture of the negative, in `[ToneCurve] Curve`. The flag reads `false` on an opened frame and turning it off removes nothing: the curve still shapes every preview taken with Print Projection off. Before judging such a positive, set the curve itself linear (`tone_curve: {"curve1": {"type": "linear"}}`). Keep the diagnostic viewing response consistent during fitting.
 
 ## Capture source
 

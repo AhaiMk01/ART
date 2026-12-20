@@ -154,6 +154,20 @@ class RenderSession:
         finally:
             temp.unlink(missing_ok=True)
 
+    def _default_on(self, eng: ArtBackend) -> KeyFile:
+        """ART's default profile for the image open on ``eng``, as ART reads
+        it back from a file. What ``apply :default`` leaves is not that: when
+        ART loads a profile it turns histogram matching off once the matched
+        curve is in the profile, and fills in what it read from the image (a
+        ``Camera`` white balance's temperature and green). Every other working
+        profile has been loaded from a file (a sidecar, a save, a preset laid
+        over it), so the default is held as one too: comparing with it, or
+        loading it again, then shows only what was changed."""
+        self.run_on(eng, "apply", ":default")
+        written = self.parse_params(self.run_on(eng, "get-params"))
+        self.run_on(eng, "apply", ":neutral")
+        return self._apply_and_read(eng, written)
+
     def version_info(self, eng: ArtBackend | None = None) -> dict[str, Any]:
         """Return cached ``get-version`` capabilities.
 
@@ -285,8 +299,7 @@ class RenderSession:
         with self.backend.session(image) as eng:
             self.run_on(eng, "open", str(image))
             if preset_keys is not None:
-                self.run_on(eng, "apply", ":default")
-                default = self.parse_params(self.run_on(eng, "get-params"))
+                default = self._default_on(eng)
                 profile = self._apply_and_read(eng, overlay(default, preset_keys))
             elif origin == "sidecar" and sidecar_bytes is not None:
                 # Apply the exact bytes hashed above so a concurrent sidecar
@@ -314,8 +327,7 @@ class RenderSession:
                 finally:
                     sidecar_copy.unlink(missing_ok=True)
             else:
-                self.run_on(eng, "apply", ":default")
-                profile = self.parse_params(self.run_on(eng, "get-params"))
+                profile = self._default_on(eng)
                 default = {group: dict(entries) for group, entries in profile.items()}
             if read_meta:
                 try:
@@ -367,8 +379,7 @@ class RenderSession:
         """ART's default processing profile for ``image`` (dynamic rules applied)."""
         with self.backend.session(image) as eng:
             self.run_on(eng, "open", str(image))
-            self.run_on(eng, "apply", ":default")
-            return self.parse_params(self.run_on(eng, "get-params"))
+            return self._default_on(eng)
 
     def commit(self, wp: WorkingProfile) -> None:
         """Hand a working profile back to the store after changing it (call

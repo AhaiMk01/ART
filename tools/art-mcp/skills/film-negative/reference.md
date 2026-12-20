@@ -263,8 +263,10 @@ ART supports three `BlackMode` options:
 ### Stage 3 Print Projection
 
 The positive is finished with Print Projection or exported scene-linear; this
-skill has no tone-curve finish. ART's default `[ToneCurve] HistogramMatching`
-stays off so that it never shapes a preview taken with Print Projection off.
+skill has no tone-curve finish. The curve ART's default profile matches to the
+camera's JPEG stays in `[ToneCurve] Curve` whatever `HistogramMatching` reads
+afterwards; set `tone_curve.curve1` linear so that it never shapes a preview
+taken with Print Projection off.
 
 - **Stage 3 Print Projection (`[Print Projection]`)**:
   Consumes edited open-domain positive linear working-space RGB (accepting `> 1.0`
@@ -631,10 +633,9 @@ fitting, using the squares inside one frame (`d_vs_frame_mD` of
   balance stores a different one in each frame. Set one `[White Balance]` for
   the roll (`Setting=CustomTemp` with one `Temperature` and `Green`, near what
   the camera read, such as the median of the frames' readings), name it in the
-  fit's basis, and read the base and the candidates again. ART fills a `Camera`
-  white balance's `Temperature` and `Green` into a profile it loads from a
-  sidecar, so on working copies `art-axi profile <frame> --groups "White Balance" --all`
-  shows each frame's reading after `art-axi save`.
+  fit's basis, and read the base and the candidates again. An opened frame
+  still on `Setting=Camera` shows its own reading:
+  `art-axi profile <frame> --groups "White Balance" --all`.
 - **Base level**, after dividing by the model's `s`, must then be the same in
   every frame too. If it still moves, and the bare light in the perforations
   moves with it, the light or the exposure varied in a way the metadata does not
