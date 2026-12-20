@@ -1843,9 +1843,22 @@ def _compose_divere_curve(
     return x_arr, y_arr
 
 
+def _divere_points(raw_pts: Any) -> np.ndarray:
+    """Curve points in ascending abscissa order (DiVERE ships some lists descending)."""
+    pts = np.asarray(raw_pts, dtype=np.float64)
+    return pts[np.argsort(pts[:, 0], kind="stable")]
+
+
 def _divere_h_from_xd(x_d: np.ndarray, beta_val: float) -> np.ndarray:
-    u = np.power(10.0, DIVERE_L * (x_d - 1.0))
-    return -beta_val * np.log10((u / SCENE_GRAY + SCENE_REG_R) / (1.0 + SCENE_REG_R))
+    """Paper log exposure of a DiVERE curve abscissa.
+
+    DiVERE feeds its curves `10^(negative density - dmax)` (density gamma 1), so
+    `L * x_D` is paper log exposure and one unit of it is one unit of `h`. The
+    abscissa is not scene log exposure: scaling it by beta would steepen every
+    curve by `1/beta`. beta only places the anchor: `x_D = 1` stands for scene
+    1.0, whose `h` under ART's coupling is `beta * log10(0.18)`.
+    """
+    return DIVERE_L * (1.0 - np.asarray(x_d, dtype=np.float64)) + beta_val * math.log10(SCENE_GRAY)
 
 
 def import_from_divere(
@@ -1878,7 +1891,7 @@ def import_from_divere(
         medium = "film" if ("2383" in lower or "2393" in lower or "film" in lower) else "paper"
 
     curves_map = c_json["curves"]
-    master_pts = np.asarray(curves_map.get("RGB", [[0.0, 0.0], [1.0, 1.0]]), dtype=np.float64)
+    master_pts = _divere_points(curves_map.get("RGB", [[0.0, 0.0], [1.0, 1.0]]))
 
     xd_eval = np.linspace(0.0, 1.0, 4097, dtype=np.float64)
     h_eval = _divere_h_from_xd(xd_eval, beta_val)
@@ -1887,10 +1900,10 @@ def import_from_divere(
     violations_report: list[dict[str, Any]] = []
 
     for ch in ("R", "G", "B"):
-        ch_pts = np.asarray(curves_map[ch], dtype=np.float64)
+        ch_pts = _divere_points(curves_map[ch])
         x_d, y_d = _compose_divere_curve(master_pts, ch_pts)
-        # Convert DiVERE polarity (Section 3.2):
-        # u = 10^(L*(x_D - 1)), h = -beta * log10((u/0.18 + r)/(1 + r)), D = L*(1 - y_D)
+        # Convert DiVERE polarity:
+        # h = L*(1 - x_D) + beta*log10(0.18), D = L*(1 - y_D)
         h = _divere_h_from_xd(x_d, beta_val)
         d = DIVERE_L * (1.0 - y_d)
         # Reverse into strictly increasing h (decreasing x_d)
@@ -2111,7 +2124,8 @@ def import_from_divere(
             "geometry": "primaries additive density surrogate (non-spectral)",
             "method": "creative",
             "notes": (
-                f"Creative primaries profile converted from DiVERE polarity (L=log10(65536), beta={beta_val}). "
+                f"Creative primaries profile converted from DiVERE polarity (L=log10(65536), "
+                f"abscissa read as paper log exposure, anchor beta={beta_val}). "
                 f"Not a physical spectral measurement. PAV monotonicity repair: "
                 f"{'enabled' if repair_monotonicity else 'not needed'} "
                 f"(violations={total_viol}, max PAV/clip |dD|={max_corr:.6f}, max clip |dD|={max_clip_all:.6f}). "
