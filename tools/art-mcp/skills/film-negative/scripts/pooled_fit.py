@@ -38,7 +38,8 @@ checks: offsets, residuals and comparisons all depend on it. --keep-light: the
 "light as recorded" rule for the whole roll: every frame of another light group
 takes GROUP's mean offset, so its scene light keeps its colour (frames of a
 group with no neutrals have no offset otherwise). --green: green's den_G (default 1) and shift s_G, to fold the result
-into NamiColor gains and shifts (master and black terms 0, FitBase off); --base
+into NamiColor gains and shifts (the master shift is green's, the channel shifts
+what red and blue differ from it by; master gain and black 0, FitBase off); --base
 sets s_G instead, anchoring green of the film base (or thinnest on-film area) at
 code 95 and checking all 3 channels under luminance_black. --black-mode defaults
 to luminance_black when --base is given, open_linear otherwise.
@@ -68,6 +69,8 @@ BLACK_MODES = ("open_linear", "luminance_black", "cineon_channel")
 # Cineon: 0.002 D per code, decoded at 300 codes per decade (negative gamma
 # 0.6), so input gain / den_G = 500 / 1023 gives a scene-linear positive
 G_CINEON = round(500 / 1023, 4)
+# The span of ART's NamiColor shift sliders, master and channel alike; art-mcp's range repeats it.
+SHIFT_SPAN = 1.0
 
 # Exact Rec.2020 luminance Y-row (matching ART's Rec2020 working space)
 LUM_W_REC2020 = np.array([0.2627002120112671, 0.6779980715188708, 0.05930171646986196], dtype=np.float64)
@@ -1632,7 +1635,7 @@ def main(argv=None):
             P(f"WARNING: {msg}")
             result["weak"].append(msg)
 
-        P(f"NamiColor (BlackMode={black_mode}, input gain {g:.4f}, W {w_ref:.4f}, master/black 0, "
+        P(f"NamiColor (BlackMode={black_mode}, input gain {g:.4f}, W {w_ref:.4f}, master gain and black 0, "
           f"FitBase off; Flare " + ";".join(f"{v:.6g}" for v in flare_norm) + "):")
         no_offset = [fr for fr in sorted(meta) if "R" not in sh[fr]]
         result["no_offset"] = no_offset
@@ -1661,6 +1664,20 @@ def main(argv=None):
                 d_base_fr = None
                 emitted_gain = gain
                 emitted_shift = shift
+            # Green is the fit's reference (slope 1, offset 0): its shift is where the film sits in the
+            # capture's range, the same for every channel, and goes to the master shift, which the engine
+            # adds to each channel's. Red and blue keep what they differ from it by: the colour.
+            master_shift = emitted_shift[1]
+            emitted_shift = [v - master_shift for v in emitted_shift]
+            if max(abs(v) for v in [master_shift, *emitted_shift]) > SHIFT_SPAN:
+                msg = (
+                    f"{fr}: NamiColor master shift {master_shift:.3f}, channel shifts "
+                    + ";".join(f"{v:.3f}" for v in emitted_shift)
+                    + f": outside what the sliders hold (+-{SHIFT_SPAN:g}). The film base is far down the "
+                    "capture's range; expose the scan more"
+                )
+                P(f"  WARNING: {msg}")
+                result["weak"].append(msg)
 
             film_neg_payload = dict(
                 enabled=True,
@@ -1670,7 +1687,7 @@ def main(argv=None):
                 namicolor_gain=emitted_gain,
                 namicolor_shift=emitted_shift,
                 namicolor_master_gain=0.0,
-                namicolor_master_shift=0.0,
+                namicolor_master_shift=float(master_shift),
                 namicolor_black=[0.0, 0.0, 0.0],
                 namicolor_fit_base=False,
                 black_mode=black_mode,
@@ -1770,7 +1787,8 @@ def main(argv=None):
             else:
                 P(f"  {fr}: BlackMode={black_mode}  NamiColorGain="
                   + ";".join(f"{v:.5f}" for v in gain)
-                  + "  NamiColorShift=" + ";".join(f"{v:.5f}" for v in shift))
+                  + f"  NamiColorMasterShift={master_shift:.5f}"
+                  + "  NamiColorShift=" + ";".join(f"{v:.5f}" for v in emitted_shift))
         if no_offset:
             P(f"  no NamiColor for {len(no_offset)} frame(s) whose light group has no neutrals: "
               + ", ".join(no_offset) + ". Find a neutral under that light, or apply the \"light as "

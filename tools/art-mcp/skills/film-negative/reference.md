@@ -116,9 +116,9 @@ when reporting:
   and `BlackMode` (`open_linear`, `luminance_black`, `cineon_channel`).
 - **Channel / physical conversion**:
   - Uncalibrated roll workflow (primary): `NamiColorInputGain`, `NamiColorGain`,
-    `NamiColorShift` from `scripts/pooled_fit.py` (master and black terms `0`,
-    `NamiColorFitBase=false`, empty `HDCurveR/G/B`, identity `Matrix` and
-    `ColorMatrix` unless justified).
+    `NamiColorMasterShift` and `NamiColorShift` from `scripts/pooled_fit.py`
+    (master gain and black terms `0`, `NamiColorFitBase=false`, empty
+    `HDCurveR/G/B`, identity `Matrix` and `ColorMatrix` unless justified).
   - Calibrated workflow (optional): `Matrix` ($M_D$), `HDCurveR/G/B`, and
     `ColorMatrix` ($M_{\text{RGB}}$) from `scripts/calibrate_film.py` (`.filmcal.json`),
     with `NamiColorGain=0;0;0`, `NamiColorShift=0;0;0`, master/black `0`,
@@ -171,7 +171,7 @@ h_c = (1023 * q_c - 685) / 300
 code (`q = code / 1023`). `NamiColorFitBase` stays `false` (`FitBaseAnchor::LEGACY`
 maps `q = 0` to code `85.25`, `CODE95` maps `q = 0` to code `95`).
 
-With master and black terms `0`, relative slopes are proportional to
+With master gain and black terms `0`, relative slopes are proportional to
 `NamiColorInputGain / den_c`. Never set slopes or shifts by hand; use
 `scripts/pooled_fit.py` (step 7).
 
@@ -607,7 +607,7 @@ not sum to 1!):
     NamiColorShift_frame,c = NamiColorShift_ref,c + NamiColorInputGain * (M @ [1, 1, 1])_c * log10(s)
     ```
     `scripts/pooled_fit.py` applies this exact vector compensation consistently to
-    picks, `--base` (via `--base-frame`), and folded per-frame `NamiColorShift`.
+    picks, `--base` (via `--base-frame`), and the folded per-frame shifts.
   - **Active `HDCurveR/G/B` (calibrated `.filmcal.json` or `--soft-toe`)**:
     translate the **density knot abscissae `d`** (NOT `NamiColorShift`, which
     acts post-curve on `h`!):
@@ -735,6 +735,13 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
    `a = 1 - g * log10(16)`:
    - `den_c = k_c * den_G`, `gain_c = 1 - den_c`
    - `shift_c = k_c * (a + s_G) - a - g * o_final,cf + g * (M @ [1, 1, 1])_c * log10(s)`
+   - The engine adds the master shift to every channel's, and each slider spans
+     `-1..1`. Green is the reference (`k_G = 1`, `o_G = 0`), so its shift is
+     where the film sits in the capture's range:
+     `NamiColorMasterShift = shift_G`, `NamiColorShift_c = shift_c - shift_G`
+     (green `0`; red and blue hold the colour). A part outside the span means
+     the film base is far down the capture's range: the script warns, and the
+     scan needs more exposure.
    - Keep `g / den_G = 500/1023 = 0.4888` (scene-linear exponent `e = 1.67`,
      Cineon spacing).
    - Default `BlackMode`: **`luminance_black`** when `--base` is given (anchoring
@@ -754,10 +761,11 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
      shadows roll off smoothly to neutral zero exposure per channel.
    - Each frame's JSON output separates a clean, strictly valid typed
      `edit_profile` (`adjustments.film_negative`: `enabled`, `film_type`,
-     `input_gamma`, `namicolor_input_gain`, `namicolor_gain`, `namicolor_shift`,
-     `black_mode`, `cineon_reference_white`, `transmission_floor`, `flare`,
-     `color_matrix`, `matrix_preset`, explicit `hd_curve_r/g/b` resets or
-     soft-toe knots, master/black `0`, `namicolor_fit_base=false`) from
+     `input_gamma`, `namicolor_input_gain`, `namicolor_gain`,
+     `namicolor_master_shift`, `namicolor_shift`, `black_mode`,
+     `cineon_reference_white`, `transmission_floor`, `flare`, `color_matrix`,
+     `matrix_preset`, explicit `hd_curve_r/g/b` resets or soft-toe knots, master
+     gain and black `0`, `namicolor_fit_base=false`) from
      `diagnostics` (`gain`, `shift`, `s_G`, `den_G`, `exponent`,
      `base_anchor_check`, and `soft_toe_p` / `d_base_frame` when enabled).
 

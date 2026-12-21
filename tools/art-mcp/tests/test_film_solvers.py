@@ -788,7 +788,7 @@ class TestPooledFitMatrixExposureCompensation:
             g = nc["namicolor_input_gain"]
             q0 = 1.0 + g * (D_mask - math.log10(16.0))
             den = 1.0 - np.array(nc["namicolor_gain"])
-            return (q0 + np.array(nc["namicolor_shift"])) / den
+            return (q0 + np.array(nc["namicolor_shift"]) + nc["namicolor_master_shift"]) / den
 
         q_f1 = art_q(r1["frames"]["F1"]["namicolor"], _rgb_from_density(test_D, s=1.0, matrix=M))
         q_f2 = art_q(r1["frames"]["F2"]["namicolor"], _rgb_from_density(test_D, s=2.0, matrix=M))

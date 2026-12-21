@@ -49,6 +49,11 @@ def roll(tmp_path, offsets, light=None, extra=None, s=None, noise=0.0):
     return p
 
 
+def shift(nc, c):
+    """A channel's shift as the engine takes it: the master shift and the channel's own."""
+    return nc["namicolor_master_shift"] + nc["namicolor_shift"][c]
+
+
 def run(tmp_path, picks, *args):
     out = tmp_path / "out.json"
     pf.main([str(picks), "--json", str(out), *args])
@@ -101,7 +106,8 @@ def test_keep_light_renders_every_other_light_as_recorded(tmp_path, capsys):
         assert fr["as_recorded"] == "daylight" and r["no_offset"] == []
         for ch in "RB":
             assert fr[ch]["final"] == day[ch]["final"] and fr[ch]["lam"] == 0.0
-        assert fr["namicolor"]["namicolor_shift"] == day["namicolor"]["namicolor_shift"]
+        for key in ("namicolor_shift", "namicolor_master_shift"):
+            assert fr["namicolor"][key] == day["namicolor"][key]
     assert r["frames"]["09"]["B"]["fit"] == pytest.approx(0.5, abs=1e-6)  # still reported
     for f in ("01", "02", "03", "04"):
         assert r["frames"][f]["B"] == plain["frames"][f]["B"]
@@ -227,7 +233,7 @@ def test_fold_decodes_neutrals_to_equal_codes(tmp_path):
         for dg in (0.8, 1.5):  # a neutral at this scene density, as the scan records it
             D = np.array([K[0] * dg + final[0], dg, K[2] * dg + final[1]]) - math.log10(s.get(f, 1.0))
             q = [
-                (1 - GAIN * math.log10(16 * 10 ** (-D[c])) + nc["namicolor_shift"][c])
+                (1 - GAIN * math.log10(16 * 10 ** (-D[c])) + shift(nc, c))
                 / (1 - nc["namicolor_gain"][c])
                 for c in range(3)
             ]
@@ -244,13 +250,41 @@ def test_default_input_gain_decodes_at_cineon_spacing(tmp_path, capsys):
         nc = r["frames"]["00"]["namicolor"]
         g = pf.G_CINEON * den_g
         q = [
-            (1 - g * math.log10(16 * 10 ** (-D)) + nc["namicolor_shift"][1]) / (1 - nc["namicolor_gain"][1])
+            (1 - g * math.log10(16 * 10 ** (-D)) + shift(nc, 1)) / (1 - nc["namicolor_gain"][1])
             for D in (1.0, 2.0)
         ]
         assert 1023 * (q[1] - q[0]) == pytest.approx(500, abs=0.1)
     assert "WARNING" not in capsys.readouterr().out
     run(tmp_path, roll(tmp_path, offs), "--green", f"1,{S_G}", "--input-gain", "1")
     assert "steeper than scene-linear" in capsys.readouterr().out
+
+
+def test_master_shift_places_the_film_and_channel_shifts_hold_the_colour(tmp_path, capsys):
+    # green is the fit's reference, so its shift is where the film sits in the capture's range: the master
+    # shift, which the engine adds to every channel's. Red and blue keep what they differ from it by.
+    r = run(tmp_path, roll(tmp_path, {f"{i:02d}": (-0.1, 0.2) for i in range(4)}), "--green", f"{DEN_G},{S_G}")
+    for fr in r["frames"].values():
+        nc, total = fr["namicolor"], fr["diagnostics"]["shift"]
+        assert nc["namicolor_master_shift"] == total[1] == pytest.approx(S_G)
+        assert nc["namicolor_shift"][1] == 0.0
+        assert [shift(nc, c) for c in range(3)] == pytest.approx(total, abs=1e-12)
+    assert "NamiColorMasterShift=" in capsys.readouterr().out
+    # a channel far down the capture's range (blue under a white light) has a shift below -1 in all,
+    # which no one slider holds; placed and coloured apart, each part is within the span
+    offs = {f"{i:02d}": (-0.1, 1.2) for i in range(4)}
+    base_rgb = ",".join(str(float(v)) for v in lin(np.array([K[0] * 0.35 - 0.1, 0.35, K[2] * 0.35 + 1.2])))
+    r = run(tmp_path, roll(tmp_path, offs), "--base", base_rgb)
+    for f in offs:
+        nc, total = r["frames"][f]["namicolor"], r["frames"][f]["diagnostics"]["shift"]
+        assert min(total) < -pf.SHIFT_SPAN
+        parse_adjustments(r["frames"][f]["edit_profile"]["adjustments"])
+        assert [shift(nc, c) for c in range(3)] == pytest.approx(total, abs=1e-12)
+    assert "WARNING" not in capsys.readouterr().out
+    # a base so far down that the parts cannot hold it either is said, not hidden
+    deep = ",".join(str(float(v)) for v in lin(np.array([K[0] * 1.6 - 0.1, 1.6, K[2] * 1.6 + 1.2])))
+    r = run(tmp_path, roll(tmp_path, offs), "--base", deep)
+    assert "outside what the sliders hold" in capsys.readouterr().out
+    assert any("outside what the sliders hold" in note for note in r["weak"])
 
 
 def test_base_anchor_puts_the_film_base_at_cineon_black(tmp_path, capsys):
@@ -266,7 +300,7 @@ def test_base_anchor_puts_the_film_base_at_cineon_black(tmp_path, capsys):
     parse_adjustments(r["frames"]["00"]["edit_profile"]["adjustments"])
     g = nc["namicolor_input_gain"]
     assert g == pytest.approx(pf.G_CINEON) and nc["namicolor_fit_base"] is False
-    q_g = (1 - g * math.log10(16 * 10 ** -0.35) + nc["namicolor_shift"][1]) / (1 - nc["namicolor_gain"][1])
+    q_g = (1 - g * math.log10(16 * 10 ** -0.35) + shift(nc, 1)) / (1 - nc["namicolor_gain"][1])
     assert 1023 * q_g == pytest.approx(95, abs=1e-6)
     assert "WARNING" not in capsys.readouterr().out
     run(tmp_path, roll(tmp_path, offs), "--base", ",".join([str(65535 * 10 ** -1.0)] * 3))
@@ -570,7 +604,7 @@ def test_soft_toe_emits_valid_hd_curves_and_suppresses_shadow_cast(tmp_path):
     log16 = math.log10(16.0)
     for ch in range(3):
         d_mid = base_d[ch] + 0.75
-        q_lin = (1.0 + g * (d_mid - log16) + nc_lin["namicolor_shift"][ch]) / (1.0 - nc_lin["namicolor_gain"][ch])
+        q_lin = (1.0 + g * (d_mid - log16) + shift(nc_lin, ch)) / (1.0 - nc_lin["namicolor_gain"][ch])
         h_lin = (1023.0 * q_lin - 685.0) / 300.0
         h_toe = pf.pchip_eval(curves[ch][0], curves[ch][1], d_mid)
         assert abs(h_toe - h_lin) < 0.002
@@ -581,7 +615,7 @@ def test_soft_toe_emits_valid_hd_curves_and_suppresses_shadow_cast(tmp_path):
     h_lin_sh = []
     h_toe_sh = []
     for ch in range(3):
-        q_l = (1.0 + g * (d_sh[ch] - log16) + nc_lin["namicolor_shift"][ch]) / (1.0 - nc_lin["namicolor_gain"][ch])
+        q_l = (1.0 + g * (d_sh[ch] - log16) + shift(nc_lin, ch)) / (1.0 - nc_lin["namicolor_gain"][ch])
         h_lin_sh.append((1023.0 * q_l - 685.0) / 300.0)
         h_toe_sh.append(pf.pchip_eval(curves[ch][0], curves[ch][1], d_sh[ch]))
     bg_lin_ev = (h_lin_sh[2] - h_lin_sh[1]) / math.log10(2.0)

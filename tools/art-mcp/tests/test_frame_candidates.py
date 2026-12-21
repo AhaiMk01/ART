@@ -87,6 +87,61 @@ def test_scene_edge_stronger_than_a_frame_edge_does_not_move_the_box():
     assert "right" in frames[1]["own"]
 
 
+def far_framed(left, seed, top=70, width=180, height=100):
+    """A frame shot from further away: the picture, thin against its base, with its neighbours on the
+    strip, a row of holes in the rebate above and below it, and above that bare light at the film's
+    edge and the holder. Returns the scan and the picture's box."""
+    frame_width, frame_height = SIZE
+    rng = np.random.default_rng(seed)
+    a = np.full((frame_height, frame_width), BASE, np.uint8)
+    a[0:10] = MASK
+    a[10:14] = 250
+    a[14:18] = MASK
+    for rows in (slice(30, 44), slice(frame_height - 16, frame_height - 4)):
+        for x in range(4, frame_width - 10, 24):
+            a[rows, x : x + 10] = HOLE
+    box = (left, top, left + width - 1, top + height - 1)
+    for start, stop in ((0, left - 14), (left, left + width), (left + width + 14, frame_width)):
+        if stop > start:
+            a[top : top + height, start:stop] = rng.integers(110, 140, (height, stop - start))
+    return Image.fromarray(np.stack([a, a, a], axis=-1), "RGB"), box
+
+
+def test_holder_edge_stronger_than_the_picture_edge_is_not_the_picture():
+    scans = [far_framed(left, seed) for seed, left in enumerate([52, 58, 63, 55, 60])]
+    roll, frames = fc.analyse([image for image, _ in scans])
+    assert roll["rows"]["bounded_by"] == roll["columns"]["bounded_by"] == "base"
+    assert abs(roll["rows"]["base_spacing"]["median"] - 100) <= 1
+    for (_, box), frame in zip(scans, frames, strict=True):
+        assert close(frame["box"], box)
+        assert frame["from_roll"] == []
+
+
+def test_base_strip_ends_at_the_holes_and_at_the_neighbouring_picture():
+    scans = [far_framed(left, seed) for seed, left in enumerate([52, 58, 63, 55, 60])]
+    _, frames = fc.analyse([image for image, _ in scans])
+    for (image, _), frame in zip(scans, frames, strict=True):
+        assert {side for side, *_ in frame["squares"]} == {"top", "bottom", "left", "right"}
+        pixels = np.asarray(image)[:, :, 0]
+        for _, x, y, size in frame["squares"]:
+            assert (pixels[y : y + size, x : x + size] == BASE).all()
+
+
+def test_print_over_part_of_the_rebate_does_not_end_the_base_strip():
+    scans = [far_framed(left, seed) for seed, left in enumerate([52, 58, 63, 55, 60])]
+    images = []
+    for image, (left, top, _, _) in scans:
+        a = np.asarray(image).copy()
+        for i, row in enumerate(range(top - 1, top - 9, -1)):  # edge print just above the picture
+            a[row, left + 10 : left + 60 + 4 * i] = 100 - 5 * i
+        images.append(Image.fromarray(a, "RGB"))
+    _, frames = fc.analyse(images)
+    for image, frame in zip(images, frames, strict=True):
+        _, x, y, size = next(square for square in frame["squares"] if square[0] == "top")
+        assert size > 8  # the strip goes on past the print, to the holes
+        assert (np.asarray(image)[y : y + size, x : x + size, 0] == BASE).all()  # and the square lies beside it
+
+
 def test_mask_bounded_roll_gives_boxes_and_no_base():
     truth = boxes([20, 22, 21, 20, 23])
     roll, frames = fc.analyse([negative(box, bounded="mask", seed=i) for i, box in enumerate(truth)])

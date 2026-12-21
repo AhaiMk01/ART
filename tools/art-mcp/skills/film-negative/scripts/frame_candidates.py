@@ -13,19 +13,35 @@ and mirrored now:
 - A picture edge is a line across which more than half of the frame steps the
   same way (the median, along the line, of the difference across it). Content
   inside the picture does not do that; sprocket holes cover under half a line.
+- The same material lies outside both edges of a picture: film base, or an
+  opaque holder mask. So a pair of edges is measured from one level, the one
+  both its outsides reach (for base the darker of the two, for a mask the
+  brighter), down or up to what lies just inside each edge. The edge of the
+  holder, bare light beside the film and a row of holes are steps too, often
+  larger ones, but what lies inside them is rebate at the level of the base
+  outside the opposite edge: from the shared level they step nothing.
 - The roll decides what bounds the picture on each axis: film base (the picture
-  is darker than what is outside it) or an opaque holder mask (brighter). It is
-  the kind on whose edge spacing more frames agree; that spacing is the camera
-  gate's, so it is shared by the roll. Give one roll at a time.
-- A frame's box is the edge pair with the largest summed step among the roll's
-  spacings (their quartile range, frames weighted by their edge steps). An edge
-  the frame does not show (a picture as
-  thin as the base there) is placed from the other edge by that spacing and
-  listed under `from_roll`. A frame with no step on an axis gets no box.
-- Film-base squares come only from sides bounded by base: the strip between
-  the picture edge and the next step outside it (holes, a neighbouring frame),
-  and in it the square with the smallest range of values. They are then
-  sampled at the source stage. A holder that masks the rebate gives none.
+  is darker than what is outside it) or an opaque holder mask (brighter). Each
+  frame names its own pair, the one whose weaker side steps most; the roll's
+  kind is the one on whose spacing more frames agree. That spacing is the
+  camera gate's, so it is shared by the roll. Give one roll at a time.
+- A frame's box is the pair whose two sides together step most among the roll's
+  spacings (their quartile range, frames weighted by their own pair's step). An
+  edge the frame does not show (a picture as thin as the base there) is placed
+  from the other edge by that spacing and listed under `from_roll`. A frame
+  with no step on an axis gets no box.
+- Base is the thinnest film and a mask the darkest thing in the frame, so
+  between a picture's edges no line passes the level outside them. A pair with
+  such a line between its edges is passed over; a frame where every pair has
+  one (a picture with a line as thin as its base) is placed from all of them.
+- Film-base squares come only from sides bounded by base. Base being the
+  thinnest film, a line outside the picture reads by its brighter half, and
+  the strip of base is the lines that read as the first of them does: it ends
+  at holes or bare light (brighter) and at a neighbouring picture or the
+  holder (darker). In it the square with the smallest range of values is the
+  candidate, which keeps it off print lying over part of the strip. Squares
+  are then sampled at the source stage. A holder that masks the rebate gives
+  none.
 
 Coordinates are frame pixels, the ones `[Crop]` and `--spot` use.
 
@@ -63,7 +79,7 @@ from art_mcp.sampling import MAX_SIZE, MIN_SIZE, SPACES, Spot
 from art_mcp.schema import EditItem
 
 PROG = "frame_candidates.py"
-TITLE = "CANDIDATES, unverified: green picture box, magenta the frame's own strongest edges, cyan film-base squares"
+TITLE = "CANDIDATES, unverified: green picture box, magenta the frame's own edge pair, cyan film-base squares"
 AS_SCANNED = {
     "film_negative": {"enabled": False},
     "crop": {"enabled": False},
@@ -77,9 +93,13 @@ LUMA = np.array([0.2126, 0.7152, 0.0722])
 FLOOR = 1 / 255 / 12.92
 """The linear value of the smallest non-zero 8-bit code: where the log stops."""
 SIDES = (("top", "bottom"), ("left", "right"))
+KINDS = {"base": -1, "mask": 1}
+"""What can bound a picture, and which way it steps into it: base to a darker picture, a mask to a brighter."""
 SPACING_REACH = 2
 """How closely two frames' edge spacings can be told apart, in preview lines: an edge is read as the step
 between the lines before and after it, so each of a pair's two edges is placed to one line."""
+GREY_STEP = 1
+"""How far two readings of the same film lie apart in an 8-bit preview: the one code rounding moves a value."""
 emit = core.emit
 
 
@@ -123,25 +143,81 @@ def edge_profile(lum: np.ndarray, axis: int) -> np.ndarray:
     return np.concatenate([[0.0], np.median(step, axis=1 - axis), [0.0]])
 
 
-def strongest(g: np.ndarray, lo: int, hi: int, sign: int) -> int | None:
-    """The line in ``lo..hi-1`` with the largest step of ``sign``, if any."""
-    part = np.maximum(sign * g[lo:hi], 0)
-    return lo + int(np.argmax(part)) if part.size and part.max() > 0 else None
-
-
-def own_pair(g: np.ndarray, sign: int) -> tuple[int, int] | None:
-    """The frame's strongest edge on each side of its centre: ``sign`` first, then the opposite."""
-    centre = len(g) // 2
-    first, second = strongest(g, 0, centre, sign), strongest(g, centre, len(g), -sign)
-    return None if first is None or second is None else (first, second)
-
-
-def foot(g: np.ndarray, line: int, way: int) -> int:
-    """Where the step at ``line`` ends going ``way`` (-1 or 1): the first line that is no weaker than the one before."""
+def feet(g: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per line, the lines where its step has ended before it and after it: past the lines that step no
+    more than the one before, on the first that steps nothing or before one that steps more."""
     a = np.abs(g)
-    while 0 <= line + way < len(a) and a[line + way] < a[line]:
-        line += way
-    return line
+    ends = []
+    for way in (-1, 1):
+        end = np.arange(len(a))
+        order = range(len(a)) if way < 0 else range(len(a) - 1, -1, -1)
+        for line in order:
+            beyond = line + way
+            if 0 <= beyond < len(a) and 0 < a[line] and a[beyond] <= a[line]:
+                end[line] = end[beyond] if a[beyond] > 0 else beyond
+        ends.append(end)
+    return ends[0], ends[1]
+
+
+def highest_between(turned: np.ndarray) -> np.ndarray:
+    """``table[lo, hi]``: the highest value in lines ``lo..hi``; -inf where ``hi < lo``."""
+    table = np.full((len(turned), len(turned)), -np.inf)
+    for lo in range(len(turned)):
+        table[lo, lo:] = np.maximum.accumulate(turned[lo:])
+    return table
+
+
+class Sides:
+    """A frame's lines across one axis as the two sides of an edge pair of ``sign`` (-1: base, the
+    picture darker than its outside; 1: mask, brighter), levels turned so that the outside is the higher.
+
+    The same material lies outside both edges, so each side of a pair steps from the level both its
+    outsides reach to what lies just inside its edge. And base is the thinnest film, a mask the darkest
+    thing in the frame: no line between a picture's edges passes the level outside them. A pair with
+    such a line (rebate, holes or bare light between a holder's edge and the picture) is not clear, and
+    counts only in a frame where no pair is: a picture with a line as thin as its base."""
+
+    def __init__(self, g: np.ndarray, level: np.ndarray, sign: int) -> None:
+        turned = -sign * level
+        self.lines = len(g)
+        self.before_at, self.after_at = feet(g)
+        self.before, self.after = turned[self.before_at], turned[self.after_at]
+        self.between = highest_between(turned)
+
+    def best(self, first: np.ndarray, second: np.ndarray, valid: np.ndarray, both: bool) -> tuple[int, ...] | None:
+        """Where, in the pairs ``first``, ``second`` (broadcast against each other), the best ``valid``
+        one is: the pair whose weaker side steps most when ``both`` sides must show, else the pair whose
+        sides together step most. None when no pair steps at all."""
+        outside = np.minimum(self.before[first], self.after[second])
+        steps = outside - self.after[first], outside - self.before[second]
+        score = np.minimum(*steps) if both else steps[0] + steps[1]
+        clear = self.between[self.after_at[first], self.before_at[second]] < outside
+        for allowed in (clear & valid, valid):
+            if allowed.any():
+                at = np.unravel_index(int(np.argmax(np.where(allowed, score, -np.inf))), score.shape)
+                if score[at] > 0:
+                    return tuple(int(i) for i in at)
+        return None
+
+    def own_pair(self) -> tuple[int, int, float] | None:
+        """The frame's own pair, one edge on each side of its centre, and what its weaker side steps."""
+        centre = self.lines // 2
+        first, second = np.arange(centre)[:, None], np.arange(centre, self.lines)[None, :]
+        at = self.best(first, second, np.ones((centre, self.lines - centre), dtype=bool), both=True)
+        if at is None:
+            return None
+        lo, hi = at[0], centre + at[1]
+        outside = min(self.before[lo], self.after[hi])
+        return lo, hi, float(outside - max(self.after[lo], self.before[hi]))
+
+    def matched_pair(self, q1: float, q3: float) -> tuple[int, int] | None:
+        """The frame's pair among the roll's spacings ``q1..q3``. A side the frame does not show steps
+        nothing and is placed by the other."""
+        spacing = np.arange(max(1, math.floor(q1)), min(self.lines - 1, math.ceil(q3)) + 1)[:, None]
+        first = np.arange(self.lines)[None, :]
+        valid = first + spacing < self.lines
+        at = self.best(first, np.minimum(first + spacing, self.lines - 1), valid, both=False)
+        return None if at is None else (at[1], at[1] + int(spacing[at[0], 0]))
 
 
 # ---- the roll ----
@@ -154,68 +230,53 @@ def weighted_quantiles(values: list[float], weights: list[float], ranks: tuple[f
     return [float(v[min(int(np.searchsorted(at, rank)), len(v) - 1)]) for rank in ranks]
 
 
-def roll_axis(profiles: list[np.ndarray]) -> tuple[str | None, dict[str, dict[str, Any]]]:
-    """What bounds the picture on this axis over the roll ("base" or "mask"), and both kinds' edge spacing.
+def roll_axis(own: dict[str, list[tuple[int, int, float] | None]]) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """What bounds the picture on this axis over the roll ("base" or "mask"), and both kinds' edge
+    spacing, from every frame's own pair of each kind.
 
     The roll's kind is the one more frames agree on: their own pair's spacing
     within ``SPACING_REACH`` of the kind's median spacing. A tie goes to the
     smaller spacing (the pair inside the other)."""
     kinds = {}
-    for sign, kind in ((-1, "base"), (1, "mask")):
-        found = []
-        for g in profiles:
-            pair = own_pair(g, sign)
-            if pair is not None:
-                found.append((pair[1] - pair[0], min(abs(g[pair[0]]), abs(g[pair[1]]))))
+    for kind, pairs in own.items():
+        found = [(second - first, step) for first, second, step in filter(None, pairs)]
         if not found:
             continue
         spacings = [s for s, _ in found]
         agree = sum(abs(s - float(np.median(spacings))) <= SPACING_REACH for s in spacings)
         q1, median, q3 = weighted_quantiles(spacings, [w for _, w in found], (0.25, 0.5, 0.75))
-        kinds[kind] = {"sign": sign, "spacing": median, "q1": q1, "q3": q3, "frames": len(found), "agree": agree}
+        kinds[kind] = {"spacing": median, "q1": q1, "q3": q3, "frames": len(found), "agree": agree}
     if not kinds:
         return None, kinds
     return min(kinds, key=lambda k: (-kinds[k]["agree"], kinds[k]["spacing"])), kinds
 
 
-def matched_pair(g: np.ndarray, sign: int, q1: float, q3: float) -> tuple[int, int] | None:
-    """The edge pair with the largest summed step among the roll's spacings."""
-    first, second = np.maximum(sign * g, 0), np.maximum(-sign * g, 0)
-    best: tuple[float, int, int] | None = None
-    for spacing in range(math.floor(q1), math.ceil(q3) + 1):
-        if not 0 < spacing < len(g):
-            continue
-        score = first[: len(g) - spacing] + second[spacing:]
-        at = int(np.argmax(score))
-        if score[at] > 0 and (best is None or score[at] > best[0]):
-            best = (float(score[at]), at, at + spacing)
-    return None if best is None else (best[1], best[2])
-
-
 # ---- film base beside the picture ----
 
 
-def strip_lines(lum: np.ndarray, axis: int, g: np.ndarray, edge: int, way: int, along: tuple[int, int]) -> range | None:
-    """The lines of uniform film outside the picture edge ``edge``, going ``way``: from where the edge's
-    step ends to where the next step begins, in the median or the maximum along the line (the maximum
-    sees sprocket holes, which the median does not). None when no line is left."""
-    part = lum[:, along[0] : along[1] + 1] if axis == 0 else lum[along[0] : along[1] + 1, :]
-    count = part.shape[axis]
-    start = foot(g, edge, way) + way
-    lines = range(start, count - 1) if way > 0 else range(start, 0, -1)
-    if len(lines) < 2:
+def strip_lines(
+    grey: np.ndarray, axis: int, g: np.ndarray, edge: int, way: int, along: tuple[int, int]
+) -> range | None:
+    """The lines of film base outside the picture edge ``edge``, going ``way`` (-1 or 1): from where the
+    edge's step has ended, for as long as they read as the first of them does. None when no line is left.
+
+    Base is the thinnest film, so where something denser lies over part of a line (edge print, the
+    blur of the picture's edge) the base is the brighter part of it: a line reads by the median of its
+    brighter half. Where that leaves the first line's reading by more than ``GREY_STEP`` the line is no
+    longer that base: brighter at a row of holes or bare light, darker at a neighbouring picture or
+    the holder."""
+    crest = edge  # the roll's spacing can put the edge a line inside the crest of its step
+    while 0 <= crest + way < len(g) and abs(g[crest + way]) >= abs(g[crest]) > 0:
+        crest += way
+    start = int(feet(g)[way > 0][crest]) + way
+    outward = list(range(start, len(g) - 1 if way > 0 else 0, way))
+    if len(outward) < 2:
         return None
-    end = lines[-1]
-    for profile in (np.median(part, axis=1 - axis), part.max(axis=1 - axis)):
-        step = np.zeros(count)
-        step[1:-1] = profile[2:] - profile[:-2]
-        size = np.abs(step[list(lines)])
-        if size.max() == 0:
-            continue
-        limit = foot(step, lines[int(np.argmax(size))], -way) - way
-        end = min(end, limit) if way > 0 else max(end, limit)
-    kept = range(start, end + 1) if way > 0 else range(end, start + 1)
-    return kept if len(kept) >= 1 else None
+    codes = grey[:, along[0] : along[1] + 1] if axis == 0 else grey[along[0] : along[1] + 1, :]
+    reads = np.percentile(codes, 75, axis=1 - axis, method="nearest").astype(int)[outward]
+    left = np.abs(reads - reads[0]) > GREY_STEP
+    last = outward[(int(np.argmax(left)) if left.any() else len(outward)) - 1]
+    return range(start, last + 1) if way > 0 else range(last, start + 1)
 
 
 def base_square(lum: np.ndarray, axis: int, lines: range, along: tuple[int, int]) -> tuple[int, int, int] | None:
@@ -243,11 +304,16 @@ def analyse(images: list[Image.Image]) -> tuple[dict[str, Any], list[dict[str, A
     # roll's rows are the same film direction in every frame.
     turned = [lum.shape[0] > lum.shape[1] for lum in lums]
     lums = [lum.T if quarter else lum for lum, quarter in zip(lums, turned, strict=True)]
+    greys = [np.asarray(image.convert("L")) for image in images]
+    greys = [grey.T if quarter else grey for grey, quarter in zip(greys, turned, strict=True)]
     profiles = [[edge_profile(lum, axis) for lum in lums] for axis in (0, 1)]
+    levels = [[np.median(lum, axis=1 - axis) for lum in lums] for axis in (0, 1)]
     roll = {}
     chosen: list[dict[str, Any] | None] = []
     for axis, name in enumerate(("rows", "columns")):
-        kind, kinds = roll_axis(profiles[axis])
+        lines = list(zip(profiles[axis], levels[axis], strict=True))
+        own = {kind: [Sides(g, level, sign).own_pair() for g, level in lines] for kind, sign in KINDS.items()}
+        kind, kinds = roll_axis(own)
         roll[name] = {
             "bounded_by": kind,
             **{
@@ -261,26 +327,29 @@ def analyse(images: list[Image.Image]) -> tuple[dict[str, Any], list[dict[str, A
                 for k, v in kinds.items()
             },
         }
-        chosen.append(None if kind is None else {"kind": kind, **kinds[kind]})
+        chosen.append(None if kind is None else {"kind": kind, "own": own[kind], **kinds[kind]})
     frames = []
     for index, lum in enumerate(lums):
         frame: dict[str, Any] = {"box": None, "steps": {}, "from_roll": [], "own": {}, "inset": 0, "squares": []}
         pairs = []
         for axis, axis_roll in enumerate(chosen):
-            g = profiles[axis][index]
-            pair = None if axis_roll is None else matched_pair(g, axis_roll["sign"], axis_roll["q1"], axis_roll["q3"])
-            pairs.append(pair)
-            if pair is None or axis_roll is None:
+            if axis_roll is None:
+                pairs.append(None)
                 continue
-            own = own_pair(g, axis_roll["sign"])
-            for side, line, mine in zip(SIDES[axis], pair, own or (None, None), strict=True):
+            g, level = profiles[axis][index], levels[axis][index]
+            pair = Sides(g, level, KINDS[axis_roll["kind"]]).matched_pair(axis_roll["q1"], axis_roll["q3"])
+            pairs.append(pair)
+            if pair is None:
+                continue
+            own = axis_roll["own"][index]
+            for side, line, mine in zip(SIDES[axis], pair, (own or (None, None))[:2], strict=True):
                 frame["steps"][side] = float(abs(g[line]))
                 if g[line] == 0:
                     frame["from_roll"].append(side)
                 if mine is not None and mine != line:
                     frame["own"][side] = mine
-            inward = (foot(g, pair[0], 1) - pair[0], pair[1] - foot(g, pair[1], -1))
-            frame["inset"] = max(frame["inset"], *inward)
+            before_at, after_at = feet(g)
+            frame["inset"] = max(frame["inset"], int(after_at[pair[0]]) - pair[0], pair[1] - int(before_at[pair[1]]))
         if pairs[0] is None or pairs[1] is None:
             frames.append({**frame, "steps": {}, "from_roll": [], "own": {}, "inset": 0})
             continue
@@ -293,7 +362,7 @@ def analyse(images: list[Image.Image]) -> tuple[dict[str, Any], list[dict[str, A
             for side, edge, way in zip(SIDES[axis], pairs[axis], (-1, 1), strict=True):
                 if side in frame["from_roll"]:
                     continue
-                lines = strip_lines(lum, axis, profiles[axis][index], edge, way, along)
+                lines = strip_lines(greys[index], axis, profiles[axis][index], edge, way, along)
                 square = lines and base_square(lum, axis, lines, along)
                 if square:
                     frame["squares"].append((side, *square))
