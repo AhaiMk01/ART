@@ -34,6 +34,24 @@ The baseline repeat range, maximum minus minimum, is the comparison tolerance fo
 
 Use `stage_measurements` to reference optional JSON records from capture, pre-inversion, post-inversion, rendering, or workflow measurements. A record specifies `stage`, `metric`, `region`, `channel`, `unit`, `method`, and `value`. Add a `frame` for per-frame measurements and a `direction` of `lower`, `higher`, or `observe` when relevant. A `null` value needs a `reason`. Use the same scope and method for comparisons. The harness replays the supplied records once per roll, so it cannot estimate external measurement repeat tolerance. An external directional change is reported without a repeat-based verdict. External records can carry independent black-level measurements, floor hits, non-finite fractions, ΔE2000, or manually recorded timing and corrections when those measurements exist. Keep source artifact hashes and note the test recipe. See the [example stage file](example-stage.json).
 
+## Replay one recorded step
+
+The harness above starts at the picks and tests the fit. Any other step of a roll is tested the same way, on its own, when the roll has a `roll.json` ([`roll_project.py`](../../../tools/art-mcp/skills/film-negative/scripts/roll_project.py)): what the step was recorded to read is the frozen input, and what it was recorded to write is the accepted result. [`step_replay.py`](../../../tools/art-mcp/skills/film-negative/scripts/step_replay.py) builds the first and measures against the second. It knows nothing about what a step does.
+
+```powershell
+$python = 'tools/art-mcp/.venv/Scripts/python.exe'
+$scripts = 'tools/art-mcp/skills/film-negative/scripts'
+& $python $scripts/step_replay.py sandbox E:/roll/roll.json fit E:/work/fit-test
+& $python $scripts/pooled_fit.py E:/work/fit-test/picks.json --json E:/work/fit-test/fit.json   # with the step's own options
+& $python $scripts/step_replay.py compare E:/roll/roll.json fit E:/work/fit-test
+```
+
+`sandbox` makes a new folder that holds what the step read, at the same relative paths, and nothing the step wrote. It refuses when an input no longer matches its fingerprint. A plain file is copied; `--link` hard-links the files no recorded step wrote, such as raws, which is only safe where nothing writes into them. A sidecar is built, through ART, from the settings the step named over ART's default profile, so what later steps set in the same file is absent; a file such a setting names, such as the flat field, comes along and the setting names the copy. The frames with a sidecar are left open in an art-axi state folder of the sandbox, printed as `axi_home`: run the step with `ART_AXI_HOME` set to it.
+
+`compare` reads each recorded output in the sandbox with the roll index's own rules: bytes for a file, decoded pixels for an image, the named settings for a sidecar. A path into the sandbox counts as the path to the same place in the roll. For an output that differs it reports how much, against the accepted file: numbers in JSON by leaf, numbers in text by line, pixels by largest and mean difference and the fraction that differ, settings by value. It prints the largest difference per output and writes all of them to `.replay/comparison.json`. It sets no tolerance: exit 1 means something differs or is missing, and whether a difference is acceptable is the test's question.
+
+A step is only as isolated as its record. An input the step read without naming it is missing from the sandbox, and an option given on the command line is known only from the step's note. On the 38-frame acceptance roll, `fit` replayed from `picks.json` alone to an identical `fit.json` once the `--basis` label, absent from the note, was given; `candidates` gave the same text and the same sheet pixels; and `export`, from sidecars holding only the ten settings it named, gave 38 exports with the same pixels. Changing one frame's exposure in the export sandbox showed as that one output, with its pixel differences.
+
 ## Verification
 
-From `tools/art-mcp`, run `.\.venv\Scripts\python.exe -m pytest tests/test_roll_regression.py tests/test_pooled_fit.py`. The harness tests cover repeatable replay, independent object and frame splits, data and configuration failures, an unset slope, a missing light-group offset, a changed scoring cohort, a changed external measurement protocol, and comparison against observed repeat ranges.
+From `tools/art-mcp`, run `.\.venv\Scripts\python.exe -m pytest tests/test_roll_regression.py tests/test_pooled_fit.py tests/test_step_replay.py`. The harness tests cover repeatable replay, independent object and frame splits, data and configuration failures, an unset slope, a missing light-group offset, a changed scoring cohort, a changed external measurement protocol, and comparison against observed repeat ranges.
