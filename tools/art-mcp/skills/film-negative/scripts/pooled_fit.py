@@ -72,8 +72,9 @@ G_CINEON = round(500 / 1023, 4)
 # The span of ART's NamiColor shift sliders, master and channel alike; art-mcp's range repeats it.
 SHIFT_SPAN = 1.0
 
-# Exact Rec.2020 luminance Y-row (matching ART's Rec2020 working space)
-LUM_W_REC2020 = np.array([0.2627002120112671, 0.6779980715188708, 0.05930171646986196], dtype=np.float64)
+# The Y row of ART's Rec2020 working space, which is D50 (src/engine/iccmatrices.h): what
+# BlackMode=luminance_black weighs the channels with (doProcessNamiColor in filmnegativeproc.cc).
+LUM_W_REC2020 = np.array([0.2790177, 0.6753402, 0.0456377], dtype=np.float64)
 LUM_W_REC2020 = LUM_W_REC2020 / float(np.sum(LUM_W_REC2020))
 CINEON_SPAN = (685.0 - 95.0) / 300.0
 CINEON_B = 10.0 ** (-CINEON_SPAN)

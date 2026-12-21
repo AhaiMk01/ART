@@ -151,9 +151,10 @@ M_XYZ_D65_TO_REC2020 = np.linalg.inv(M_REC2020_TO_XYZ_D65)
 M_D50_TO_D65 = bradford_adapt_matrix(XYZ_D50, XYZ_D65)
 M_D65_TO_D50 = bradford_adapt_matrix(XYZ_D65, XYZ_D50)
 
-# Normalized Rec.2020 luminance Y-row (matching src/engine/filmnegativeproc.cc:510-522)
-_REC2020_Y_RAW = M_REC2020_TO_XYZ_D65[1, :]
-LUM_W_REC2020 = _REC2020_Y_RAW / float(np.sum(_REC2020_Y_RAW))
+# The Y row of ART's Rec2020 working space, which is D50 (src/engine/iccmatrices.h): what
+# BlackMode=luminance_black weighs the channels with (doProcessNamiColor in filmnegativeproc.cc).
+LUM_W_REC2020 = np.array([0.2790177, 0.6753402, 0.0456377], dtype=np.float64)
+LUM_W_REC2020 = LUM_W_REC2020 / float(np.sum(LUM_W_REC2020))
 
 
 def lab_to_xyz(lab: np.ndarray, white: np.ndarray = XYZ_D50) -> np.ndarray:

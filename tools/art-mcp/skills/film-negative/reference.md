@@ -236,7 +236,7 @@ ART supports three `BlackMode` options:
 2. **`BlackMode=luminance_black`** (default in `pooled_fit.py` when `--base` is given):
    ```
    E_lifted_c = (W / (1 - b)) * 10^(h_c) = c0 * 10^(h_c + 590/300)
-   Y = w_r * E_lifted_R + w_g * E_lifted_G + w_b * E_lifted_B   # working-space Y row
+   Y = w_r * E_lifted_R + w_g * E_lifted_G + w_b * E_lifted_B   # Y row of ART's D50 working space (Rec2020: 0.2790, 0.6753, 0.0456)
    scale = (Y > 0) ? max(Y - c0, 0) / Y : 0
    E_film_c = scale * E_lifted_c
    ```
