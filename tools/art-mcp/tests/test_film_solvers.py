@@ -855,11 +855,7 @@ class TestPooledFitValidationManifestCurvature:
         assert len(res["material"]) == 12
         assert "resid_fit" in res["material"][0] and "resid_final" in res["material"][0]
         assert "fit_rms_mD" in res["residual_summary"]["R"]
-        assert "final_rms_mD" in res["residual_summary"]["R"]
-        assert any(
-            abs(row["resid_final"][0] - row["resid_fit"][0]) > 0.1
-            for row in res["material"]
-        )
+        assert all(row["resid_final"] == row["resid_fit"] for row in res["material"])
 
         curv_r = res["curvature"]["R"]
         assert curv_r["tested"] is True

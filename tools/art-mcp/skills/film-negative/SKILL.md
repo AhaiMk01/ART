@@ -24,7 +24,7 @@ Open the roll with `art-axi open <folder>` (or `open_image`); edits then change 
 |---|---|---|
 | 1. Capture check | `preflight.py <folder>` ([preflight.md](preflight.md)) | what the capture can and cannot show |
 | 2. Input settings, flat-field | `edit`; [flat-field.md](flat-field.md) for linear TIFFs | the processing basis |
-| 3. First look, orientation | `provisional_sheet.py <folder>` *, then `edit` | scenes, light groups, upright and unmirrored frames |
+| 3. First look, orientation | `provisional_sheet.py <folder>` *, then `edit` | scenes, frames in direct sun, upright and unmirrored frames |
 | 4. Picture boxes, film base | `frame_candidates.py <folder> --json frames.json` * | boxes and base squares, corrected by you |
 | 5. Neutral picks | one file per frame, then `collect_picks.py <folder> <picks folder> --out picks.json` *, `roll_check.py picks` * | measured picks, looked at on marked sheets |
 | 6. Fit | `pooled_fit.py picks.json --base R,G,B --json fit.json` | slopes, offsets, settings per frame |
@@ -62,7 +62,7 @@ White balance under `color_space=working`, and any flat-field, are part of the b
 
 ### First look and orientation
 
-`provisional_sheet.py` renders a positive sheet from in-memory copies and stores nothing. Use it to recognise frames, group them by scene light and find where neutral materials may be. Its colour is not evidence: never read a neutral, a cast or a fit quality from it, and never copy its shifts into a profile.
+`provisional_sheet.py` renders a positive sheet from in-memory copies and stores nothing. Use it to recognise frames, to see what lights each one and to find where neutral materials may be. Frames whose subject stands in direct sun, which hard shadows show, get `"light": "sun"` in the picks: their neutrals give the film's offset for frames that have none. Its colour is not evidence: never read a neutral, a cast or a fit quality from it, and never copy its shifts into a profile.
 
 Settle rotation and mirroring now. Film scanned from the wrong side mirrors every frame, which readable text shows. `[Crop]`, spots and marks address the frame as it is oriented when they are read, so coordinates found before an orientation change have to be found again.
 
@@ -83,7 +83,7 @@ To see a positive while picking, put a temporary conversion in the working profi
 **Fit.** Give `--base` (the median of a uniform strip in the middle of the rebate, or the thinnest on-film area) to anchor base green at code 95 with `BlackMode=luminance_black`. Without a base give `--green 1,0` instead, which selects `open_linear`; with neither, the file holds slopes and offsets but no settings to apply. "Pooled roll fit" explains what the script does and reports. Judge it by these:
 
 - A roll sets its own slope only when enough frames carry it. When it does not, search the frames without `material` rows a second time, set `"searches": 2` and refit; only then use a same-basis preset (`--slopes`) or a prior (`--prior`) from the slope record. A single frame always needs one of the two.
-- Read the raw and the post-shrinkage residuals, the bootstrap interval, and any nonlinearity warning. That warning has several causes (H&D toe or shoulder, unverified TRC, mixed materials, flare); never answer it by refitting with `--flare`.
+- Read each frame's offset with its error, the residuals, the bootstrap interval, and any nonlinearity warning. That warning has several causes (H&D toe or shoulder, unverified TRC, mixed materials, flare); never answer it by refitting with `--flare`.
 - `luminance_black` puts the base at black only when the base lies on the neutral line: check `diagnostics.base_anchor_check.predicted_Y_over_c0` and the converted base patch.
 - `--soft-toe`, with `--base`, is for underexposed or warm indoor frames whose shadows keep a colour cast close to the base.
 - A density `Matrix` only when saturated colours show dye cross-talk that slopes cannot fix: refit with `--matrix` and verify on reserved materials.
@@ -98,7 +98,9 @@ The fit is done when every frame has a picks entry, an unset slope has passed th
 
 ## Scene light, exposure and finish
 
-Separate the shared conversion from each scene's exposure and light. Without instructions on coloured scene light (tungsten, sodium, dusk), apply one stated rule to the whole roll: neutralize each frame's own neutrals (the fitted offset), or keep the daylight group's mean so the light shows as recorded (`pooled_fit.py --keep-light daylight`). A light group with no neutrals has no offset of its own: only the second rule renders it.
+Separate the shared conversion from each scene's exposure and light. Without instructions on coloured scene light (tungsten, sodium, dusk), apply one stated rule to the whole roll: neutralize each frame's own neutrals (the fitted offset), or give every frame the film's offset in direct sun so the light shows as recorded (`pooled_fit.py --keep-light`).
+
+Frames of a roll share the film and the capture, not the light: never lend one frame's light to another. A frame without neutrals takes the sun offset as a default under either rule; report it as such, and where the picture shows warm lamps or mixed light, say that its colour may be off. When the roll has no sun frame with a `material` neutral either, its offset is unknown: search again and report it, do not fill it in.
 
 Set brightness with `Exposure.Compensation`, and keep low-key scenes low-key. Then finish in one of two ways, the same for the roll:
 
@@ -109,7 +111,7 @@ There is no tone-curve finish. ART's default profile leaves a curve matched to t
 
 ## Reason from the result
 
-Work from an observed problem: say what is wrong and where, separate geometry, scanner TRC, capture limits, shared conversion, scene light and display as causes, change the one at the root (picks, basis, TRC, light groups; never slopes or offsets by eye), and verify on full renders across tones and on frames the change was not made from. A frame poor in references inherits the shared conversion with lower confidence.
+Work from an observed problem: say what is wrong and where, separate geometry, scanner TRC, capture limits, shared conversion, scene light and display as causes, change the one at the root (picks, basis, TRC, sun frames; never slopes or offsets by eye), and verify on full renders across tones and on frames the change was not made from. A frame poor in references inherits the shared conversion with lower confidence.
 
 Label every quoted number with its stage (`source`, `converted`, `projection_input`, `projected`, `display`), space, transfer and unit ("Observing each stage"). At `converted` check `negative_frac`, `above_one_frac` and `floor_hit_frac`, and with Print Projection on also `projection_input` and `projected`; in the final render check for highlights clipped beyond light sources and reflections, and for crushed shadows, and recover them with exposure or the print controls. Display endpoints say nothing about sensor clipping.
 

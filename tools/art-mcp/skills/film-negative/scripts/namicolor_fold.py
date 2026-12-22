@@ -416,10 +416,9 @@ def fold(
             )
     if out.no_offset:
         say(
-            f"  no NamiColor for {len(out.no_offset)} frame(s) whose light group has no neutrals: "
+            f"  no NamiColor for {len(out.no_offset)} frame(s) without an offset: "
             + ", ".join(out.no_offset)
-            + ". Find a neutral under that light, or apply the \"light as "
-            "recorded\" rule to the whole roll with --keep-light GROUP"
+            + ". Find a neutral in each, or one in a frame lit by direct sun"
         )
     return out
 

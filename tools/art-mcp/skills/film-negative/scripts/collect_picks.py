@@ -14,12 +14,13 @@ mirroring, pick again.
 
 A picks file holds one frame, or several as `{"frames": {"<name>": {...}}}`:
 
-    {"frame": "01.ARW", "light": "daylight", "searches": 1,
+    {"frame": "01.ARW", "light": "sun", "searches": 1,
      "squares": [{"label": "M1", "basis": "material", "material": "white paint",
                   "object_id": "van", "x": 3900, "y": 3100, "size": 64}, ...]}
 
 `basis` is material, uniform_surface, uncertain or C; x, y is the square's centre
-in frame pixels. What else a file says (reason, content, `level`) is kept.
+in frame pixels. `light` says what lights the subject, in your words; the fit
+reads one of them, "sun", for direct sun. What else a file says (reason, content, `level`) is kept.
 
 A frame's capture multiplier `s` is the one its picks file gives, or 1. With
 `--base-from` (the `--json` of frame_candidates.py, after you dropped the squares

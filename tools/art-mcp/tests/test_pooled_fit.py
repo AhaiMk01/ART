@@ -71,47 +71,69 @@ def test_capture_exposure_is_normalized(tmp_path):
         assert r["frames"][f]["R"]["fit"] == pytest.approx(-0.1, abs=1e-6)
 
 
-def test_frame_without_neutrals_takes_its_light_group_mean(tmp_path):
-    offs = {"01": (-0.1, 0.2), "02": (-0.12, 0.22), "03": (-0.11, 0.21), "09": (-0.3, 0.5)}
-    extra = {"04": dict(light="daylight", squares=[]), "10": dict(light="lamp", squares=[])}
-    r = run(tmp_path, roll(tmp_path, offs, light={"09": "lamp"}, extra=extra))
-    day = [r["frames"][f]["B"]["final"] for f in ("01", "02", "03")]
-    assert min(day) - 1e-9 <= r["frames"]["04"]["B"]["final"] <= max(day) + 1e-9
-    assert r["frames"]["04"]["B"]["lam"] == 0.0
-    # a light no other frame shares keeps its own fitted offset
-    assert r["frames"]["09"]["B"]["final"] == pytest.approx(0.5, abs=1e-6)
-    assert r["frames"]["10"]["B"]["final"] == pytest.approx(0.5, abs=1e-6)
+SUN_ROLL = {"01": (-0.1, 0.2), "02": (-0.12, 0.22), "03": (-0.11, 0.21), "09": (-0.3, 0.5)}
+SUN_LIGHT = {"01": "sun", "02": "sun", "03": "sun", "09": "lamp"}
 
 
-def test_keep_light_renders_every_other_light_as_recorded(tmp_path, capsys):
-    # one rule for the roll: the lamp frame (with neutrals) and the night frame
-    # (without) both take the daylight mean; daylight frames are fitted as before
-    offs = {"01": (-0.1, 0.2), "02": (-0.12, 0.22), "03": (-0.11, 0.21), "09": (-0.3, 0.5)}
-    extra = {"04": dict(light="daylight", squares=[]), "10": dict(light="night", squares=[])}
-    picks = roll(tmp_path, offs, light={"09": "lamp"}, extra=extra)
-    fold = ("--green", f"{DEN_G},{S_G}")
-    plain = run(tmp_path, picks, *fold)
-    assert "R" not in plain["frames"]["10"] and "edit_profile" not in plain["frames"]["10"]
-    assert plain["no_offset"] == ["10"]
-    assert "--keep-light" in capsys.readouterr().out
-    r = run(tmp_path, picks, *fold, "--keep-light", "daylight")
-    day = r["frames"]["04"]
-    for f in ("09", "10"):
-        fr = r["frames"][f]
-        assert fr["as_recorded"] == "daylight" and r["no_offset"] == []
+def test_a_frame_keeps_its_own_offset_and_one_without_neutrals_takes_the_suns(tmp_path, capsys):
+    extra = {"04": dict(light="sun", squares=[]), "10": dict(light="lamp", squares=[])}
+    r = run(tmp_path, roll(tmp_path, SUN_ROLL, light=SUN_LIGHT, extra=extra))
+    for f, offs in SUN_ROLL.items():
+        for ch, off in zip("RB", offs, strict=True):
+            assert r["frames"][f][ch]["fit"] == r["frames"][f][ch]["final"] == pytest.approx(off, abs=1e-6)
+    sun = r["sun_offset"]
+    assert sun["frames"] == ["01", "02", "03"]
+    assert (sun["R"]["offset"], sun["B"]["offset"]) == pytest.approx((-0.11, 0.21), abs=1e-4)
+    assert sun["B"]["spread"] == pytest.approx(0.01, abs=1e-6)
+    # the lamp frame gets the same as the sun frame: nothing in the roll says what its light was
+    for f in ("04", "10"):
+        assert r["frames"][f]["B"] == {"final": sun["B"]["offset"]}
+        assert any("no evidence of this frame's light" in note for note in r["frames"][f]["notes"])
+    assert r["frames"]["09"]["from_sun"] == pytest.approx([-0.19, 0.29], abs=1e-4)
+    assert "sun offset (mD): R -110" in capsys.readouterr().out
+
+
+def test_no_other_frame_moves_a_frames_offset(tmp_path):
+    offs = {"01": (-0.1, 0.2), "02": (-0.12, 0.22)}
+    slopes = ("--slopes", f"{K[0]},{K[2]}")
+    alone = run(tmp_path, roll(tmp_path, offs, light=SUN_LIGHT, noise=0.01), *slopes)["frames"]["01"]
+    offs["09"] = (-0.3, 0.5)
+    among = run(tmp_path, roll(tmp_path, offs, light=dict.fromkeys(offs, "sun"), noise=0.01), *slopes)["frames"]["01"]
+    for ch in "RB":
+        assert among[ch]["final"] == pytest.approx(alone[ch]["final"], abs=2e-3)  # the robust weights are the roll's
+
+
+def test_only_material_in_direct_sun_gives_the_sun_offset(tmp_path, capsys):
+    # neutrals under another light and an uncertain rock in the sun do not
+    D = np.array([K[0] * 1.2 - 0.3, 1.2, K[2] * 1.2 + 0.5])
+    rock = [dict(material="granite", object_id="rock", basis="uncertain", avg=list(lin(D)), sd=[50.0] * 3, size=32)]
+    extra = {"04": dict(light="sun", squares=rock), "10": dict(light="sun", squares=[])}
+    picks = roll(tmp_path, SUN_ROLL, extra=extra)
+    r = run(tmp_path, picks, "--green", f"{DEN_G},{S_G}")
+    assert r["sun_offset"] is None and r["no_offset"] == ["10"]
+    assert "R" not in r["frames"]["10"] and "edit_profile" not in r["frames"]["10"]
+    assert "no neutrals: offset unknown" in r["frames"]["10"]["notes"]
+    assert "edit_profile" in r["frames"]["04"]
+    assert "sun offset: none" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="--keep-light"):
+        pf.main([str(picks), "--keep-light"])
+
+
+def test_keep_light_gives_every_frame_the_sun_offset(tmp_path):
+    extra = {"10": dict(light="night", squares=[])}
+    picks = roll(tmp_path, SUN_ROLL, light=SUN_LIGHT, extra=extra)
+    r = run(tmp_path, picks, "--green", f"{DEN_G},{S_G}", "--keep-light")
+    assert r["manifest"]["keep_light"] is True and r["no_offset"] == []
+    for fr in r["frames"].values():
+        assert fr["as_recorded"] is True
         for ch in "RB":
-            assert fr[ch]["final"] == day[ch]["final"] and fr[ch]["lam"] == 0.0
+            assert fr[ch]["final"] == r["sun_offset"][ch]["offset"]
         for key in ("namicolor_shift", "namicolor_master_shift"):
-            assert fr["namicolor"][key] == day["namicolor"][key]
+            assert fr["namicolor"][key] == r["frames"]["10"]["namicolor"][key]
     assert r["frames"]["09"]["B"]["fit"] == pytest.approx(0.5, abs=1e-6)  # still reported
-    for f in ("01", "02", "03", "04"):
-        assert r["frames"][f]["B"] == plain["frames"][f]["B"]
-    # the lamp's colour is not a misfit: its rows stay out of the final residuals
-    assert r["residual_summary"]["B"]["final_max_abs_mD"] < 20
-    assert "left out of the final" in capsys.readouterr().out
-    for group in ("sun", "night"):  # no such group; a group with no neutrals
-        with pytest.raises(SystemExit):
-            pf.main([str(picks), "--keep-light", group])
+    # what its neutrals show then is the light they stood in
+    lamp = [row["resid_final"][1] for row in r["material"] if row["frame"] == "09"]
+    assert lamp == pytest.approx([290.0] * 3, abs=1.0)
 
 
 def test_an_unset_slope_stands_in_for_nothing(tmp_path, capsys):
@@ -138,14 +160,6 @@ def test_an_unset_slope_stands_in_for_nothing(tmp_path, capsys):
     r = run(tmp_path, picks, "--green", f"{DEN_G},{S_G}", "--prior", "0.8,1.05,0.05")
     assert r["slopes"]["R"]["k"] is not None and r["uncertain"]
     assert "edit_profile" in r["frames"]["01"]
-
-
-def test_deviation_from_the_rest_of_the_light(tmp_path):
-    offs = {f"{i:02d}": (-0.1, 0.2) for i in range(5)}
-    offs["05"] = (-0.1, 0.12)  # an off-white "white"
-    r = run(tmp_path, roll(tmp_path, offs))
-    assert r["frames"]["05"]["dev"][1] == pytest.approx(-0.08, abs=1e-6)
-    assert r["frames"]["00"]["dev"][1] == pytest.approx(0.0, abs=1e-6)
 
 
 def test_preset_slopes_fit_offsets_only(tmp_path):
@@ -204,7 +218,7 @@ def test_one_frame_never_outweighs_the_prior(tmp_path):
 
 def test_frame_of_uncertain_rows_keeps_its_own_weak_offset(tmp_path):
     # a roll with material frames and one frame of a grey boulder only: the
-    # boulder sets that frame's offset, shrunk toward the light, flagged weak
+    # boulder alone sets that frame's offset, flagged weak
     offs = {f"{i:02d}": (-0.10 + 0.02 * (i % 2), 0.20) for i in range(4)}
     D = np.array([K[0] * 1.2 - 0.3, 1.2, K[2] * 1.2 + 0.5])
     sq = [dict(material="granite", object_id="rock", basis="uncertain",
@@ -212,7 +226,7 @@ def test_frame_of_uncertain_rows_keeps_its_own_weak_offset(tmp_path):
     r = run(tmp_path, roll(tmp_path, offs, extra={"09": dict(light="daylight", squares=sq)}))
     f = r["frames"]["09"]
     assert f["R"]["fit"] == pytest.approx(-0.3, abs=1e-6)
-    assert -0.3 < f["R"]["final"] < -0.09 and 0 < f["R"]["lam"] < 1
+    assert f["R"]["final"] == f["R"]["fit"] and f["R"]["se"] >= pf.TOL / 1000.0
     assert "weak: uncertain rows only" in f["notes"]
     assert r["slopes"]["R"]["k"] == pytest.approx(K[0], abs=1e-6)  # never moves the slope
 
@@ -409,9 +423,9 @@ def test_uniform_surface_only_sets_slope_with_uncertain_offsets(tmp_path):
         assert r["frames"][f"F{i}"]["B"]["se"] >= pf.TOL / 1000.0
 
 
-def test_uniform_surface_scale_does_not_leak_into_neutral_shrinkage(tmp_path):
+def test_uniform_surface_scale_does_not_leak_into_neutral_errors(tmp_path):
     # Codex P1-1 regression: adding clean synthetic uniform_surface rows must NOT
-    # deflate neutral MAD scale, neutral SE, or shrinkage lambda at fixed slope.
+    # deflate the neutral MAD scale or the error of a neutral offset at fixed slope.
     offs = {"00": (-0.10, 0.20), "01": (-0.08, 0.22), "02": (-0.06, 0.24)}
     frames_mat = {}
     for f, (oR, oB) in offs.items():
@@ -444,7 +458,6 @@ def test_uniform_surface_scale_does_not_leak_into_neutral_shrinkage(tmp_path):
     for f in offs:
         for ch in ("R", "B"):
             assert r_both["frames"][f][ch]["se"] == pytest.approx(r_mat["frames"][f][ch]["se"], rel=1e-9)
-            assert r_both["frames"][f][ch]["lam"] == pytest.approx(r_mat["frames"][f][ch]["lam"], rel=1e-9)
             assert r_both["frames"][f][ch]["se"] >= pf.SIG_MODEL - 1e-9
 
 
@@ -724,3 +737,13 @@ def test_light_error_is_one_far_from_the_base_and_grows_towards_it():
     assert pf.light_error(2.0, 1.667) == pytest.approx(1, abs=1e-3)
     assert pf.light_error(0.01, 1.667) == pytest.approx(26.6, abs=0.1)
     assert math.isfinite(pf.light_error(-0.1, 1.667))
+
+
+def test_neutrals_at_the_base_are_named_as_showing_no_light(tmp_path):
+    base = np.array([K[0] * 0.3, 0.3, K[2] * 0.3])
+    sq = [dict(material="black cloth", object_id="cloth", basis="material", avg=list(lin(base)), sd=[5.0] * 3, size=32)]
+    picks = roll(tmp_path, SUN_ROLL, light=SUN_LIGHT, extra={"10": dict(light="stage", squares=sq)})
+    r = run(tmp_path, picks, "--base", ",".join(str(v) for v in lin(base)))
+    note = "weak: neutrals at the film base only, which shows no light"
+    assert [f for f, fr in r["frames"].items() if note in fr["notes"]] == ["10"]
+    assert r["frames"]["10"]["B"]["se"] > 1

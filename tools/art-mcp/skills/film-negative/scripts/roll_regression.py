@@ -79,8 +79,11 @@ def fit_argv(options):
     for name, value in options.items():
         if name not in FIT_OPTIONS:
             raise ValueError(f"unsupported fit option: {name}")
+        if value is True:
+            args.append(f"--{name}")
+            continue
         if type(value) not in (str, int, float) or not str(value):
-            raise ValueError(f"{name}: expected a number or non-empty string")
+            raise ValueError(f"{name}: expected a number, a non-empty string or true")
         args.append(f"--{name}={value}")
     return args
 
@@ -226,7 +229,7 @@ def score_holdouts(result, target_path, targets):
             row.update(status="no_offset")
         else:
             row.update(status="scored", D_G=float(density[1]),
-                       offset_source="frame" if "fit" in fitted["R"] else "light_group",
+                       offset_source="frame" if "fit" in fitted["R"] else "sun",
                        residual_mD=[1000 * float(density[i] - slopes[ch] * density[1]
                                                   - fitted[ch]["final"])
                                     for i, ch in ((0, "R"), (2, "B"))])
@@ -251,10 +254,10 @@ def fit_diagnostics(result, picks):
         frame_stats[frame] = {
             "status": ("scene_light_as_recorded" if data.get("as_recorded") else
                        "no_offset" if "R" not in data else
-                       "frame_offset" if "fit" in data["R"] else "light_group_offset"),
+                       "frame_offset" if "fit" in data["R"] else "sun_offset"),
             "notes": data.get("notes", []),
             "offset": {ch: data[ch] for ch in "RB" if ch in data},
-            "offset_deviation_D": data.get("dev"),
+            "offset_from_sun_D": data.get("from_sun"),
             "fit_residual": residual_metrics([row for row in rs if "resid_fit" in row], "resid_fit"),
             "predicted_base": data.get("diagnostics", {}).get("base_anchor_check"),
         }
@@ -266,6 +269,7 @@ def fit_diagnostics(result, picks):
         "frame_D_G_span": span, "frames": frame_stats,
         "input_square_count": sum(len(f.get("squares", [])) for f in picks["frames"].values()),
         "material_objects": len(material), "surface_observations": len(surfaces),
+        "sun_offset": result.get("sun_offset"),
         "fit_residual": result["residual_summary"],
         "surface_fit_residual": result.get("uniform_surface_residual_summary", {}),
         "checks": result["checks"], "curvature": result["curvature"],

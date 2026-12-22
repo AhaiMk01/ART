@@ -74,7 +74,7 @@ def test_fold_gives_nothing_for_a_frame_without_an_offset():
     folded = fold(K, {**OFFSETS, "F3": None}, dict.fromkeys(("F1", "F2", "F3"), 1.0), Processing(), target,
                   say=heard.append)
     assert folded.no_offset == ["F3"] and sorted(folded.frames) == ["F1", "F2"]
-    assert any("F3" in text and "--keep-light" in text for text in heard)
+    assert any("without an offset: F3" in text for text in heard)
 
 
 # ---- fit_roll: slopes and offsets from given evidence ----

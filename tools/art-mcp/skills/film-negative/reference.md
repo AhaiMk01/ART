@@ -747,8 +747,8 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
    says about light. Near the base the film's curve is flat, so a small density
    error is a large error in light, and at the base itself every material shows
    the base's colour. `error in light, times` in the report is that factor. The
-   slopes are not weighted this way. A frame whose neutrals all lie there leans
-   on its light group; look for a denser neutral in it.
+   slopes are not weighted this way. A frame whose neutrals all lie there has an
+   offset with a large error; look for a denser neutral in it.
 4. **Nonlinearity warning (multi-cause, NOT an automatic flare diagnosis)**:
    strictly on true slope rows (`material` + `uniform_surface`) with span >= `0.5 D_G`, sufficient
    multi-observation groups, full numerical rank (`matrix_rank(X) == ncol`), and
@@ -789,16 +789,32 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
    - When the slope remains unset after the second search, use a same-basis
      `--slopes` preset or a `--prior kR,kB,sd` from `film-slopes.json` (or
      `1,1,0.15` when no record exists).
-6. **Light-group shrinkage & post-shrinkage residuals**: shrink each frame's
-   offset toward its scene light group (`o_final = mean + lam * (o_fit - mean)`,
-   `lam = tau^2 / (tau^2 + SE^2)`, `tau^2` pooled across R and B). Never group
-   by capture settings (shutter, session, frame order). Inspect **both** raw fit
-   residuals and **post-shrinkage final residuals** printed by `pooled_fit.py`.
-   A frame with no neutrals takes its group's mean; a group with no neutrals
-   has no offset. `--keep-light GROUP` applies the "light as recorded" rule to
-   the whole roll: every frame of another group, with or without neutrals,
-   takes `GROUP`'s mean (its own fit is still listed, and its rows stay out of
-   the final residual RMS because they show the scene light).
+6. **Each frame's offset**: frames of a roll share the film and the capture, not
+   the light, so no frame says anything about the light of another.
+   - A frame with neutrals keeps the offset they give (`final` equals `fit`),
+     with its error `se`. From `uncertain` rows only, the error includes the
+     doubt about the material and the offset is marked weak.
+   - A frame without neutrals takes the **sun offset**: the offset of a neutral
+     in direct sun, the light daylight film is made for. It belongs to the film,
+     the capture and the slopes, and is measured on this roll from the
+     `material` rows of the frames marked `"light": "sun"`. The report gives its
+     error and how much those frames differ. For the frame that takes it, it is
+     a default and no evidence: under warm lamps or mixed light it can be far
+     off, so say so for such a frame.
+   - Without a sun frame that has `material` rows there is no sun offset, and a
+     frame without neutrals has none: search it, or the sun frames, again.
+     Never fill in a value.
+   - `from the sun offset` is what a frame's neutrals say about its light. A
+     large value is either coloured light or an object that is not neutral;
+     look at the picture to tell which.
+   - `--keep-light` gives every frame the sun offset, the "light as recorded"
+     rule. Each frame's own fit is still listed.
+
+   Mark a frame `sun` when the subject itself is lit by direct sun: hard
+   shadows, lit and shaded sides. Judge by the shadows, never by colour. Any other
+   wording of `light` is for the reader. A colour temperature guessed from the
+   picture is no substitute for a neutral: tested against measured offsets it
+   did worse than one constant for the roll.
 7. **Fold into physical NamiColor**: keeping green `den_G` and `s_G`,
    `a = 1 - g * log10(16)`:
    - `den_c = k_c * den_G`, `gain_c = 1 - den_c`

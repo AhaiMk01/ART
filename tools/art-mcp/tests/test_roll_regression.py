@@ -20,7 +20,7 @@ def square(obj, dg, offset=0, **metadata):
 
 def config_for(tmp_path):
     frames = {
-        frame: {"light": "day", "squares": [square("white", 0.9), square("grey", 1.3), square("dark", 1.7)]}
+        frame: {"light": "sun", "squares": [square("white", 0.9), square("grey", 1.3), square("dark", 1.7)]}
         for frame in "abcd"
     }
     frames["a"]["squares"].extend([
@@ -58,16 +58,17 @@ def test_replay_with_object_and_frame_holdouts(tmp_path):
     assert {s["object_id"] for s in train["frames"]["a"]["squares"]} == {"white", "grey", "dark"}
     assert not train["frames"]["d"]["squares"]
     observed = a["holdout"]["rows"]
-    assert [r["offset_source"] for r in observed] == ["frame", "light_group"]
+    assert [r["offset_source"] for r in observed] == ["frame", "sun"]
     assert [r["residual_mD"][0] for r in observed] == pytest.approx([110, 50])
     assert a["fit"]["diagnostics"]["fit_residual"]["R"]["fit_rms_mD"] < 50
     assert a["holdout"]["residual"]["R"]["rms_mD"] > 80
 
 
-def test_slope_unset_and_missing_group_remain_visible(tmp_path):
+def test_slope_unset_and_missing_sun_offset_remain_visible(tmp_path):
     cfg, picks = config_for(tmp_path)
     original = rr.read_json(picks)
-    original["frames"]["d"]["light"] = "unrepresented light"
+    for frame in original["frames"].values():
+        frame["light"] = "shade"
     rr.write_json(picks, original)
     scored = capture(tmp_path, cfg, "fixed")["rolls"]["example"]["runs"][0]
     assert scored["holdout"]["status"] == "partial"
@@ -174,3 +175,11 @@ def test_stage_missing_value_and_duplicates(tmp_path):
     rr.write_json(stage, [unknown, unknown])
     with pytest.raises(ValueError, match="duplicate stage measurement"):
         rr.load_stage_metrics(stage, {})
+
+
+def test_a_fit_option_without_a_value_is_true(tmp_path):
+    cfg, _ = config_for(tmp_path)
+    cfg["rolls"]["example"]["fit_options"]["keep-light"] = True
+    run = capture(tmp_path, cfg, "kept")["rolls"]["example"]["runs"][0]
+    assert {row["status"] for row in run["holdout"]["rows"]} == {"scene_light_as_recorded"}
+    assert run["fit"]["diagnostics"]["sun_offset"]["frames"] == list("abcd")

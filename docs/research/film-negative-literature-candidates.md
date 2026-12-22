@@ -19,7 +19,7 @@
 2. **第二代（整卷灰候选汇集 + 动态可靠度收缩）**：Fuji US 6665434 / US 6701007（去高饱和像素 + 区域生长找灰候选，整卷汇集后以 G 为基准拟合 $D_g = \alpha_{rg} D_r + \beta_{rg}$，并随帧数和样本数动态收紧斜率容差）、Noritsu US 7616808（整卷直方图拉伸 + 可靠度混合）、Heidelberger US 6888964（密度点云主轴灰线）。
 3. **当前 ART 路线（大模型视觉材质识别 + 物理双矩阵/H&D + 稳健整卷统计 + 解耦光谱印片）**：
    - 用多模态视觉识别真实中性材质替代统计灰像素启发式（避开 Subject Failure 与负片密度域循环依赖）；
-   - 通过 `pooled_fit.py` 实现整卷公共斜率、光组经验贝叶斯收缩、整帧 Bootstrap 与非线性告警；
+   - 通过 `pooled_fit.py` 实现整卷公共斜率、逐帧偏移、整帧 Bootstrap 与非线性告警；
    - 将负片反演到**无界场景线性 RGB**，与第三阶段 `[Print Projection]`（AgX 中性 DRT 或光谱印片 3D LUT）彻底解耦。
 
 ### 0.2 当前系统的核心未解痛点
@@ -63,7 +63,7 @@
   - `pooled_fit.py` 的 `fit_channel` 已经是固定效应（within-group demeaning）模型。
   - 在 `picks.json` 中增加 `basis: "uniform_surface"`（同一物体至少 2 个不同亮度方块，共享 `object_id`）：
     - 在拟合 $k_c$ 时，每个 `(frame, object_id)` 拥有独立的组内去均值截距 $o_{c,\text{obj}}$，贡献分子/分母 $\sum w \Delta x \Delta y$ 与 $\sum w \Delta x^2$；
-    - 在估计帧中性偏移 $o_{cf}$ 和光组收缩时，完全排除 `uniform_surface` 行（只用 `material` / 弱权重 `uncertain`）。
+    - 在估计帧中性偏移 $o_{cf}$ 时，完全排除 `uniform_surface` 行（只用 `material` / 弱权重 `uncertain`）。
 - **物理边界与风险**：
   - **高饱和度串扰**：高饱和材质因次级吸收会使有效局部斜率偏离中性轴（Ishii CIC11），因此仅允许低～中饱和均匀表面（混凝土、灰岩、米墙、浅木等——恰好是目前被排除出 `material` 的大量常见物体）。
   - **异光源阴影风险**：阳光直射面与蓝天照明阴影面不是同一光源，视觉选点规则须严格限定为同一漫射光/几何衰减（阴天、室内、曲面渐变、距光源远近变化）。
@@ -209,3 +209,45 @@
 3. **第三批（等待实拍 RGB LED 卷）**：
    - 候选 3（窄带 LED + 典型 C-41 染料光谱一阶 $M_D$ 先验）→ 配合首批真实 RGB LED 翻拍卷与单色 LED 参照帧联合验证；
    - 候选 4.4（后置 GI 混合光审计器）→ 在含混合光源的实测帧（如室内外混光）上检验双峰检测的误报/漏报率。
+
+---
+
+## 5. 已有拟合算法补充调研（2026-12-22）
+
+以下均读过原文或项目文档的相关段落，除非注明“仅摘要”。
+
+### 5.1 与 `pooled_fit.py` 最接近的
+
+| 来源 | 做法 | 与现行算法的差别 |
+|---|---|---|
+| Fuji [US 6665434](https://patents.google.com/patent/US6665434B1/en)、[US 6701007](https://patents.google.com/patent/US6701007B1/en) | 整卷汇集灰候选像素，按离“亮点–暗点轴”的距离降权，用加权最小二乘拟合灰轴。斜率限制在允许范围内，帧数或候选越少范围越窄 | 每帧只用落在**本帧密度范围内**的汇集点拟合，承认整卷灰轴是弯的；窄范围的作用等同于我们的斜率先验。没有逐帧截距，也没有误差估计 |
+| Fuji [EP 0773470](https://patents.google.com/patent/EP0773470B1/en)、[US 6160634](https://patents.google.com/patent/US6160634A/en) | 按一个通道的密度分级，取另一通道的均值，再求两者关系（前者可用回归直线，后者累计多幅图像得到灰平衡曲线） | 需要大量像素，不辨材质 |
+| Heidelberger [US 6888964](https://patents.google.com/patent/US6888964B2/en) | 单帧所有像素密度的主轴（PCA）当作灰线 | 等于总体最小二乘；假定画面平均为灰 |
+| Noritsu [US 7616808](https://patents.google.com/patent/US7616808B2/en) | 整卷直方图相对拉伸，再按重合面积、帧数、帧间相似度给可靠度并混合 | 不需要灰点，但受画面内容影响 |
+| [NegPy](https://github.com/marcinz606/NegPy/blob/main/docs/PIPELINE.md)（GPL-3.0） | 每帧测暗、中、亮三段灰轴，按置信度加权中位数合并成整卷轴；中间调向本帧移动，权重 `1 − σ²噪声/σ²偏移`；按偏移和扫描顺序自动分光线组 | 向整卷轴收缩，全卷一个权重，不按帧的误差区分；我们不让其他帧影响本帧偏移（见 5.3）。灰点靠低饱和像素统计，不辨材质 |
+
+### 5.2 可借用的其他领域模型
+
+- **照片集颜色一致**：[Park 等，CVPR 2016](https://openaccess.thecvf.com/content_cvpr_2016/html/Park_Efficient_and_Robust_CVPR_2016_paper.html) 用同一物体在多张照片中的对应点，`log I_ij = γ_i log c_i + γ_i log a_j`，稳健低秩分解（L1）。[Mo 等，CVPR 2017](https://openaccess.thecvf.com/content_cvpr_2017/papers/Mo_Radiometric_Calibration_for_CVPR_2017_paper.pdf) 用同图内反射率之比消去白平衡和曝光。[Owens 等，2011](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2011/EECS-2011-23.html) 用跨图对应点联合求反射率和各图光源。[HaCohen 等，SIGGRAPH 2013](https://pages.cs.huji.ac.il/danix-lab/cglab/projects/color-consistency)（仅摘要）在照片图上做二次优化。
+- **收缩**：[ComBat，Johnson 等 2007](https://www.bu.edu/jlab/wp-assets/ComBat/Abstract.html)（仅摘要）是同形式的批次偏移经验贝叶斯。[Chung 等 2013](https://link.springer.com/doi/10.1007/s11336-013-9328-2)（仅摘要）专治组间方差估成 0：加 gamma(2, →0) 惩罚，无须另设下限。
+- **自变量带误差**：York 2004，[Kelly 2007（LINMIX）](https://arxiv.org/abs/0705.2774)（仅摘要）。见候选 4。
+
+### 5.3 对本项目的推论（未实现）
+
+**候选 6：分段灰轴。** 仿 US 6665434，只用本帧密度范围内的整卷证据求斜率。需要每段都有足够的亮暗跨度，现有选点多半不够。
+
+**不采用：跨帧同一物体。** 物体 j 出现在 f1、f2 两帧时，
+
+$$o_{c,f_1}-o_{c,f_2}=\Delta D_c-k_c\,\Delta D_G$$
+
+物体不必中性，但只能得到两帧偏移之差。它不普遍适用：
+
+- 一卷里常常每帧场景都不同，没有可对应的物体。照片集论文的前提是多张照片拍同一场景。
+- 重复物体多出现在同一地点、同一光线下，新增信息少。
+- 光线不同的帧最需要联系，但物体的受光方向和环境反射也随之改变，差值不再只反映整帧光源。
+
+**不采用：帧间收缩（光线组均值、ComBat、相邻帧）。** 一卷中各帧共有的只有底片和翻拍条件，光线没有已知关系。按光线组收缩的旧做法已移除：有中性物的帧用自己的偏移和误差，没有的帧用直射阳光帧测得的阳光偏移，并注明没有本帧证据。候选 5 依赖组间方差，前提随之失效；其色温与绿–品红方向的分解仍可用于描述偏移。
+
+**不采用：由画面判断色温来估计偏移。** 盲测中，按判断的色温换算偏移，误差大于全卷用一个常数。视觉用于找中性物、认出直射阳光的帧，以及提醒暖光灯和混合光。
+
+**不采用：全图像素统计取灰（PCA、直方图、低饱和像素）。** 理由见第 3 节第 1 条。神经网络方向未找到同行评议的彩负反演方法；[BlueNeg](https://openaccess.thecvf.com/content/ICCV2025/html/Liu_BlueNeg_A_35mm_Negative_Film_Dataset_for_Restoring_Channel-Heterogeneous_Deterioration_ICCV_2025_paper.html) 针对褪色修复。

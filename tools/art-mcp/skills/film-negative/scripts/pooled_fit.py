@@ -5,7 +5,7 @@
 """Pooled roll fit (NamiColor) of reference.md, "Pooled roll fit", steps 2-7.
 
     uv run pooled_fit.py picks.json [--flare R,G,B] [--slopes kR,kB]
-                         [--prior kR,kB[,SD]] [--keep-light GROUP]
+                         [--prior kR,kB[,SD]] [--keep-light]
                          [--green DEN_G[,S_G]]
                          [--base R,G,B [--base-frame F] [--soft-toe [P]]]
                          [--matrix 9 values] [--color-matrix 9 values]
@@ -15,7 +15,7 @@
 
 picks.json:
     {"frames": {"<frame>": {
-        "light": "daylight",          # light group (scene light, never a capture setting)
+        "light": "sun",               # the scene light as the picture shows it; "sun" is read, see below
         "s": 1.0,                     # capture multiplier vs the reference scan exposure
         "searches": 1,                # times the frame was searched for neutrals (default 1)
         "squares": [{"material": "white paint", "object_id": "van",
@@ -34,16 +34,25 @@ basis; only offsets are fitted. --prior: when the slope is not set, weight the
 roll's own slope (its frame-bootstrap spread, only when >=3 informative frames
 and >=50% valid resamples) against this prior and refit the offsets with the
 result. Without --slopes or --prior an unset slope stops the run after the
-checks: offsets, residuals and comparisons all depend on it. --keep-light: the
-"light as recorded" rule for the whole roll: every frame of another light group
-takes GROUP's mean offset, so its scene light keeps its colour (frames of a
-group with no neutrals have no offset otherwise). --green: green's den_G (default 1) and shift s_G, to fold the result
-into NamiColor gains and shifts (the master shift is green's, the channel shifts
-what red and blue differ from it by; master gain and black 0, FitBase off); --base
-sets s_G instead, anchoring green of the film base (or thinnest on-film area) at
-code 95 and checking all 3 channels under luminance_black. It also says how much
-light a reading stands for: a neutral close to the base shows the base's colour
-whatever lit it, so it counts for less in its frame's offset (`light_error`).
+checks: offsets, residuals and comparisons all depend on it. --green: green's
+den_G (default 1) and shift s_G, to fold the result into NamiColor gains and
+shifts (the master shift is green's, the channel shifts what red and blue differ
+from it by; master gain and black 0, FitBase off); --base sets s_G instead,
+anchoring green of the film base (or thinnest on-film area) at code 95 and
+checking all 3 channels under luminance_black. It also says how much light a
+reading stands for: a neutral close to the base shows the base's colour whatever
+lit it, so it counts for less in its frame's offset (`light_error`).
+
+A frame's offset is its scene light, and the frames of a roll share film and
+capture, not light: a frame with neutrals keeps the offset they give, with its
+error, and no other frame moves it. `light` describes; only "sun" is read: the
+subject lit by direct sun, known by its shadows, not by its colour. The
+`material` neutrals of those frames give the film's offset in the light it is
+made for (`sun_offset`). A frame without neutrals takes that, which is no evidence
+about its own light; with no such frame in the roll its offset is unknown.
+--keep-light: every frame takes the sun offset, so all scene light keeps its
+colour.
+
 --black-mode defaults to luminance_black when --base is given, open_linear
 otherwise.
 The JSON carries strict RFC-8259 numbers (no NaN/Infinity), a reproducibility
@@ -102,6 +111,9 @@ FLARE_CAVEAT = (
     "dense-negative pixels (positive highlights) toward TransmissionFloor, "
     "brightening and distorting highlights."
 )
+
+SUN = "sun"
+"""The `light` of a frame whose subject is lit by direct sun."""
 
 
 class FitError(ValueError):
@@ -509,72 +521,54 @@ def bootstrap_basis_diff(mat_rows, surf_rows, c, inf_mat_count, inf_surf_count, 
     return dict(lo=float(lo), hi=float(hi), valid_frac=valid_frac, reason=None)
 
 
-def shrink(fits, meta, frames_fit, keep=None):
-    """Step 6: offsets toward the light-group mean, tau pooled over R and B.
+def sun_offset(fits, meta, mat):
+    """Step 6: the film's offset in direct sun, from the `material` neutrals of the frames lit by it, or None.
 
-    `keep` names the light group whose mean every frame of another group
-    takes: its scene light then shows as recorded, with or without neutrals."""
+    Each frame counts by its own error and by how much the frames differ, pooled over R and B."""
+    neutral = {r["frame"] for r in mat}
+    frames = sorted(f for f, m in meta.items() if m["light"] == SUN and f in neutral)
+    if not frames:
+        return None
+    offs = {c: np.array([fits[c]["offs"][f] for f in frames]) for c in RB}
+    between = 0.0
+    if len(frames) >= 2:
+        # how much the frames differ, less what reading them adds; not less the error in light, which
+        # is without limit near the base and would make any roll look like one light
+        between = max(0.0, float(np.mean([
+            np.var(offs[c], ddof=1) - np.mean([fits[c]["se_reading"][f] ** 2 for f in frames]) for c in RB
+        ])))
+    out: dict[str, Any] = dict(frames=frames)
+    for c in RB:
+        weights = np.array([1.0 / (between + fits[c]["se"][f] ** 2) for f in frames])
+        out[NAME[c]] = dict(
+            offset=float(np.average(offs[c], weights=weights)),
+            se=float(1.0 / math.sqrt(weights.sum())),
+            spread=float(np.std(offs[c], ddof=1)) if len(frames) >= 2 else None,
+        )
+    return out
+
+
+def settle(fits, meta, sun, keep_light=False):
+    """Step 6: each frame's final offset: its own neutrals', or without any the film's in direct sun.
+
+    With ``keep_light`` every frame takes the latter, and its scene light then shows as recorded."""
     out = {}
-    groups = {}
     for f, m in meta.items():
-        groups.setdefault(m["light"], []).append(f)
-    # How much the light of a group varies is a property of the group: one frame with nothing but
-    # near-base neutrals, whose own error is without limit, must not make it look like none.
-    read = {c: fits[c].get("se_reading", fits[c]["se"]) for c in (0, 2)}
-    stats = {}
-    for light, fs in groups.items():
-        fitted = [f for f in fs if f in frames_fit]
-        if not fitted:
-            continue
-        tau2 = 1e-6
-        if len(fitted) >= 2:
-            t = [float(np.var([fits[c]["offs"][f] for f in fitted], ddof=1))
-                 - float(np.mean([read[c][f] ** 2 for f in fitted])) for c in (0, 2)]
-            tau2 = max(float(np.mean(t)), 1e-6)
-        mean = {}
-        for c in (0, 2):
-            wts = [1.0 / (tau2 + fits[c]["se"][f] ** 2) for f in fitted]
-            mean[c] = float(np.average([fits[c]["offs"][f] for f in fitted], weights=wts))
-        stats[light] = (fitted, tau2, mean)
-    if keep is not None and keep not in stats:
-        raise ValueError(f"light group {keep!r} has no neutrals to take a mean from")
-    for light, fs in groups.items():
-        if keep is not None and light != keep:
-            fitted = stats[light][0] if light in stats else []
-            for f in fs:
-                o = dict(light=light, as_recorded=keep,
-                         note=f"scene light as recorded: the {keep} mean")
-                for c in (0, 2):
-                    o[NAME[c]] = dict(final=stats[keep][2][c], lam=0.0)
-                    if f in fitted:
-                        o[NAME[c]].update(fit=fits[c]["offs"][f], se=fits[c]["se"][f])
-                out[f] = o
-            continue
-        if light not in stats:
-            for f in fs:
-                out[f] = dict(light=light, note="no neutrals in this light group: offset unknown")
-            continue
-        fitted, tau2, mean = stats[light]
-        for f in fs:
-            o = dict(light=light, tau=math.sqrt(tau2))
-            if f not in fitted:
-                o.update(note="no neutrals: light-group mean over the roll",
-                         **{NAME[c]: dict(final=mean[c], lam=0.0) for c in (0, 2)})
-            elif len(fitted) == 1:
-                o.update(note="only frame under this light: keeps its fitted offset",
-                         **{NAME[c]: dict(fit=fits[c]["offs"][f], final=fits[c]["offs"][f], lam=1.0,
-                                          se=fits[c]["se"][f]) for c in (0, 2)})
-            else:
-                for c in (0, 2):
-                    se2 = fits[c]["se"][f] ** 2
-                    lam = tau2 / (tau2 + se2)
-                    fit = fits[c]["offs"][f]
-                    o[NAME[c]] = dict(fit=fit, final=mean[c] + lam * (fit - mean[c]), lam=lam,
-                                      se=math.sqrt(se2))
-            if f in fitted and len(fitted) >= 2:  # how far from the rest of its light, in D
-                o["dev"] = [fits[c]["offs"][f] - float(np.median(
-                    [fits[c]["offs"][g] for g in fitted if g != f])) for c in (0, 2)]
-            out[f] = o
+        o = out[f] = dict(light=m["light"])
+        fitted = f in fits[0]["offs"]
+        if fitted:
+            for c in RB:
+                o[NAME[c]] = dict(fit=fits[c]["offs"][f], se=fits[c]["se"][f], final=fits[c]["offs"][f])
+            if sun:
+                o["from_sun"] = [fits[c]["offs"][f] - sun[NAME[c]]["offset"] for c in RB]
+        if keep_light:
+            o.update(as_recorded=True, note="scene light as recorded: the sun offset")
+        elif not fitted:
+            o["note"] = ("no neutrals: the sun offset, no evidence of this frame's light" if sun
+                         else "no neutrals: offset unknown")
+        if sun and (keep_light or not fitted):
+            for c in RB:
+                o.setdefault(NAME[c], {})["final"] = sun[NAME[c]]["offset"]
     return out
 
 
@@ -586,7 +580,7 @@ class RollFit:
     k: tuple[float, float] | None
     """Red's and blue's slope against green; None when neither the roll nor a preset or prior sets one."""
     offsets: dict[str, tuple[float, float] | None]
-    """Per frame, red's and blue's final offset in D; None under a light with no neutrals."""
+    """Per frame, red's and blue's final offset in D; None when neither it nor the sun gives one."""
     search_again: list[str]
     """Frames to search for neutrals once more before the slope may come from a prior."""
     report: dict[str, Any]
@@ -598,7 +592,7 @@ def fit_roll(
     meta: dict[str, dict],
     slopes: dict[int, float] | None = None,
     prior: tuple[dict[int, float], float] | None = None,
-    keep_light: str | None = None,
+    keep_light: bool = False,
     base: tuple[float, float] | None = None,
     say: Callable[[str], Any] = lambda text: None,
 ) -> RollFit:
@@ -679,11 +673,12 @@ def fit_roll(
         return RollFit(k=None, offsets=dict.fromkeys(meta), search_again=again, report=report)
 
     lone = fit_uncertain_only(mat, unc, fits, report, say)
-    try:
-        final = shrink(fits, meta, set(fits[0]["offs"]), keep=keep_light)
-    except ValueError as exc:
-        raise FitError(f"--keep-light: {exc}") from exc
-    report_offsets(mat, unc, lone, checked, meta, fits, final, report, say)
+    sun = report["sun_offset"] = sun_offset(fits, meta, mat)
+    if keep_light and not sun:
+        raise FitError(f'--keep-light: no frame with "light": "{SUN}" has material rows to take the sun offset from')
+    say_sun(sun, say)
+    final = settle(fits, meta, sun, keep_light)
+    report_offsets(mat, unc, lone, checked, base, meta, fits, final, report, say)
     report_material(mat, fits, final, report, say)
     if surf:
         report_surfaces(surf, fits, report, say)
@@ -701,7 +696,7 @@ def fit_roll(
 def fit_channels(mat, surf, slopes=None):
     """Step 3 for red and blue: the slope from material rows and surfaces together (or as given in
     ``slopes``), then the offsets of each at that slope on their own, so that a surface's residuals
-    never reach the neutrals' weights, errors or shrinkage."""
+    never reach the neutrals' weights or errors."""
     fits = {}
     for c in RB:
         if slopes is None:
@@ -1018,9 +1013,18 @@ def report_unset(mat, surf, unc, meta, again, report, say):
         "not printed. Rerun with --slopes or --prior" + (" after the second search" if again else ""))
 
 
-def report_offsets(mat, unc, lone, checked, meta, fits, final, report, say):
-    say("\nframe | light | offset R, B fit -> final (mD) | vs median of the rest of its light R, B (mD)"
-        " | lam R, B | note")
+def say_sun(sun, say):
+    if not sun:
+        say(f'sun offset: none, no frame with "light": "{SUN}" has material rows')
+        return
+    text = ", ".join(f"{ch} {1000 * sun[ch]['offset']:+.0f} +- {1000 * sun[ch]['se']:.0f}" for ch in "RB")
+    if len(sun["frames"]) >= 2:
+        text += f"; the frames differ by sd {1000 * sun['R']['spread']:.0f}, {1000 * sun['B']['spread']:.0f}"
+    say(f"sun offset (mD): {text} ({len(sun['frames'])} frame(s): {', '.join(sun['frames'])})")
+
+
+def report_offsets(mat, unc, lone, checked, base, meta, fits, final, report, say):
+    say("\nframe | light | offset R, B (mD) | error R, B | from the sun offset R, B | final R, B | note")
     for fr in sorted(meta):
         o = final[fr]
         notes = [o.get("note", "")]
@@ -1032,14 +1036,20 @@ def report_offsets(mat, unc, lone, checked, meta, fits, final, report, say):
                 notes.append("weak: uncertain rows only")
             elif checked and objs and min(r["D"][1] for r in objs) > checked[1]:
                 notes.append("weak: neutrals only above the checked D_G range")
+            if base and all(r["D"][1] <= base[0] for r in objs):
+                notes.append("weak: neutrals at the film base only, which shows no light")
         notes = [n for n in notes if n]
         if "R" in o:
-            dev = " ".join(f"{1000 * v:+4.0f}" for v in o["dev"]) if "dev" in o else "   -    -"
-            fitted = " ".join(f"{1000 * o[ch]['fit']:+.0f}" if "fit" in o[ch] else "   -" for ch in "RB")
-            say(f"{fr} | {o['light']} | {fitted} -> {1000 * o['R']['final']:+.0f} {1000 * o['B']['final']:+.0f}"
-                f" | {dev} | {o['R']['lam']:.2f} {o['B']['lam']:.2f} | " + "; ".join(notes))
+            own = "fit" in o["R"]
+            columns = [
+                " ".join(f"{1000 * o[ch]['fit']:+.0f}" for ch in "RB") if own else "-",
+                " ".join(f"{1000 * o[ch]['se']:.3g}" for ch in "RB") if own else "-",
+                " ".join(f"{1000 * v:+.0f}" for v in o["from_sun"]) if "from_sun" in o else "-",
+                " ".join(f"{1000 * o[ch]['final']:+.0f}" for ch in "RB"),
+            ]
         else:
-            say(f"{fr} | {o['light']} | - | - | - | " + "; ".join(notes))
+            columns = ["-"] * 4
+        say(" | ".join([fr, o["light"], *columns, "; ".join(notes)]))
         report["frames"][fr] = dict(o, s=meta[fr]["s"], notes=notes)
 
 
@@ -1055,51 +1065,39 @@ def frame_residuals(row, fits, final):
             residuals(row, fits, lambda c: final[frame][NAME[c]]["final"]))
 
 
-def summary(rows_mD, prefix):
+def summary(rows_mD):
     """RMS and largest residual per channel."""
     per_channel = np.asarray(rows_mD, dtype=np.float64).T
     return {
         ch: {
-            f"{prefix}_rms_mD": float(math.sqrt(np.mean(np.square(values)))),
-            f"{prefix}_max_abs_mD": float(np.max(np.abs(values))),
+            "fit_rms_mD": float(math.sqrt(np.mean(np.square(values)))),
+            "fit_max_abs_mD": float(np.max(np.abs(values))),
         }
         for ch, values in zip("RB", per_channel, strict=True)
     }
 
 
 def report_material(mat, fits, final, report, say):
-    say("\nmaterial rows: frame | object | D_G | fit resid R, B (mD) | final resid R, B (mD) | robust weight R, B"
+    say("\nmaterial rows: frame | object | D_G | residual R, B (mD) | robust weight R, B"
         + (" | error in light, times" if any("light_error" in r for r in mat) else ""))
-    all_fit, all_final = [], []
+    all_fit = []
     for i, r in sorted(enumerate(mat), key=lambda t: (t[1]["frame"], t[1]["D"][1])):
         w = [float(fits[c]["rw"][i]) for c in RB]
         fitted, left = frame_residuals(r, fits, final)
-        recorded = "as_recorded" in final[r["frame"]]
         all_fit.append(fitted)
-        if not recorded:
-            all_final.append(left)
         report["material"].append(dict(
             frame=r["frame"], obj=r["obj"], material=r["material"],
             D_G=float(r["D"][1]), resid_fit=fitted, resid_final=left, rw=w,
             **{key: float(r[key]) for key in ("light_error",) if key in r},
         ))
         say(f"  {r['frame']} | {r['obj'][:36]:<36} | {r['D'][1]:.2f} | "
-            f"{fitted[0]:+5.0f} {fitted[1]:+5.0f} | {left[0]:+5.0f} {left[1]:+5.0f} | "
+            f"{fitted[0]:+5.0f} {fitted[1]:+5.0f} | "
             f"{w[0]:.2f} {w[1]:.2f}" + (f" | {r['light_error']:.1f}" if "light_error" in r else "")
-            + ("  <- low weight" if min(w) < 0.3 else "")
-            + ("  <- final shows the scene light" if recorded else ""))
+            + ("  <- low weight" if min(w) < 0.3 else ""))
     if not all_fit:
         return
-    told = report["residual_summary"] = summary(all_fit, "fit")
-    text = f"residual RMS (mD): fit R {told['R']['fit_rms_mD']:.1f}, B {told['B']['fit_rms_mD']:.1f}"
-    if all_final:
-        for ch, values in summary(all_final, "final").items():
-            told[ch].update(values)
-        text += f" | post-shrinkage final R {told['R']['final_rms_mD']:.1f}, B {told['B']['final_rms_mD']:.1f}"
-    left_out = len(all_fit) - len(all_final)
-    if left_out:
-        text += f" ({left_out} row(s) of frames rendered as recorded left out of the final)"
-    say(text)
+    told = report["residual_summary"] = summary(all_fit)
+    say(f"residual RMS (mD): R {told['R']['fit_rms_mD']:.1f}, B {told['B']['fit_rms_mD']:.1f}")
 
 
 def report_surfaces(surf, fits, report, say):
@@ -1118,7 +1116,7 @@ def report_surfaces(surf, fits, report, say):
         say(f"  {r['frame']} | {r['obj'][:28]:<28} | {str(r.get('level') or '')[:12]:<12} | {r['D'][1]:.2f} | "
             f"{fitted[0]:+5.0f} {fitted[1]:+5.0f} | {w[0]:.2f} {w[1]:.2f}"
             + ("  <- low weight" if min(w) < 0.3 else ""))
-    told = report["uniform_surface_residual_summary"] = summary(all_fit, "fit")
+    told = report["uniform_surface_residual_summary"] = summary(all_fit)
     say(f"uniform_surface residual RMS (mD): fit R {told['R']['fit_rms_mD']:.1f}, B {told['B']['fit_rms_mD']:.1f}")
 
 
@@ -1185,9 +1183,9 @@ def parse_args(argv):
     ap.add_argument("--slopes", help="kR,kB preset: fit offsets only")
     ap.add_argument("--prior", help="kR,kB[,sd]: when the slope is not set, combine the roll's "
                     "slope with this prior (sd default 0.05) and refit the offsets")
-    ap.add_argument("--keep-light", metavar="GROUP",
-                    help="one rule for the whole roll: every frame of another light group takes "
-                    "this group's mean offset, so its scene light shows as recorded")
+    ap.add_argument("--keep-light", action="store_true",
+                    help="one rule for the whole roll: every frame takes the film's offset in direct sun, "
+                    "so its scene light shows as recorded")
     ap.add_argument("--green", help="den_G[,s_G]: fold into NamiColor gains and shifts (den_G default 1)")
     ap.add_argument("--base", help="R,G,B source (0..65535) of the film base, or of the thinnest "
                     "on-film area: anchors base green at code 95 and checks all 3 channels")
@@ -1269,10 +1267,6 @@ def check_choices(a, meta):
                 f"--soft-toe requires BlackMode=open_linear (got --black-mode {a.black_mode!r}); "
                 "combining soft-toe HDCurve with luminance_black or cineon_channel double-subtracts shadows"
             )
-    lights = sorted({m["light"] for m in meta.values()})
-    if a.keep_light is not None and a.keep_light not in lights:
-        raise ValueError(f"--keep-light {a.keep_light!r} is not a light group of the picks "
-                         f"({', '.join(lights)})")
 
 
 def parse_target(a, proc: Processing, meta, black_mode) -> Target:
