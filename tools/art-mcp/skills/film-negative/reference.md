@@ -641,6 +641,7 @@ fitting, using the squares inside one frame (`d_vs_frame_mD` of
   moves with it, the light or the exposure varied in a way the metadata does not
   record. Take `s_frame = base_G,frame / base_G,reference` from each frame's own
   base instead, and give `--base` as the reference frame's (`s = 1`).
+  `collect_picks.py --base-from` does this against the roll's median base.
 
 Without visible base neither check exists: say so, and treat the shared setup
 as an assumption. On one camera-scanned roll of 38 frames the as-shot white
@@ -912,8 +913,10 @@ Steps:
    within-frame `D = -log10(avg/65535)`: sd <= ~2× peers, blacks not >0.08 D_G
    diluted, one material within ~15 mD, different materials at similar D_G
    within ~25 mD.
-5. Record per square: frame, material, `object_id`, x, y, size, avg, sd, D_G,
-   basis (`material`, `uncertain`, or `C`), and reason. Show marked previews
+5. Record per square: material, `object_id`, x, y, size, basis (`material`,
+   `uniform_surface`, `uncertain`, or `C`) and reason, and per frame its light
+   and `searches`, in one JSON file per frame (format in `collect_picks.py`,
+   which measures the squares again and merges the files). Show marked previews
    (`M1`, `U1`, `C1`).
 6. After `pooled_fit.py`, revise basis only with a visible scene/material reason
    and refit until stable. Promote `uncertain` only when its own doubt is

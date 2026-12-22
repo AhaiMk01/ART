@@ -49,12 +49,23 @@ It runs on art-mcp's own modules and needs numpy (in that project's dev
 group), so use that project's environment, from `tools/art-mcp`:
 
     uv run python skills/film-negative/scripts/frame_candidates.py roll/
-    uv run python skills/film-negative/scripts/frame_candidates.py roll/ --out work/frames.jpg
+    uv run python skills/film-negative/scripts/frame_candidates.py roll/ --out work/frames.jpg --json work/frames.json
+
+`--json` keeps the candidates in a file for the steps after this one, by frame
+name. Correct it after looking at the sheet: change a `crop`, set it to null, or
+delete a `base` row. `roll_items.py crop` turns its boxes into edits and
+`collect_picks.py --base-from` reads its base:
+
+    {"space": "working",
+     "frames": {"01.ARW": {"crop": [x, y, w, h], "inset": 24, "from_roll": [],
+                           "base": [{"side": "left", "x": 120, "y": 2000, "size": 64,
+                                     "avg": [r, g, b], "sd": [r, g, b]}, ...]}}}
 
 Output is TOON on stdout, as art-axi prints. Exit 0, 1 (failed) or 2 (bad usage).
 """
 
 import argparse
+import json
 import math
 import shutil
 import sys
@@ -120,6 +131,7 @@ def parser() -> Parser:
     p.add_argument("--thumb", type=int, default=sheet_ops.DEFAULT_THUMB_SIZE, metavar="PX", help="long edge per frame")
     p.add_argument("--columns", type=int, metavar="N", help="frames per row")
     p.add_argument("--out", type=Path, metavar="FILE", help="also copy the overlay sheet to this new .jpg")
+    p.add_argument("--json", type=Path, metavar="FILE", help="also write the candidates to this new .json")
     p.add_argument("--art-dir", metavar="FOLDER", help="ART's folder (default ART_DIR, PATH, newest install)")
     p.add_argument("--socket", metavar="PATH", help="ART-cli --server socket (default ART_SERVER_SOCKET)")
     p.add_argument("--timeout", type=float, metavar="SECONDS", help="per ART call")
@@ -511,12 +523,37 @@ def against_frame(rows: list[dict[str, Any]]) -> None:
             row["d_vs_frame_mD"] = [round(-1000 * math.log10(row["avg"][c] / median[c])) for c in range(3)]
 
 
+def by_frame(frames: list[dict[str, Any]], base: list[dict[str, Any]], space: str) -> dict[str, Any]:
+    """The candidates as `--json` keeps them."""
+    out = {}
+    for row in frames:
+        squares = []
+        for square in base:
+            if square["name"] == row["name"]:
+                x, y, size = (int(v) for v in square["spot"].split(","))
+                values = {key: square[key] for key in ("avg", "sd") if square.get(key)}
+                squares.append({"side": square["side"], "x": x, "y": y, "size": size, **values})
+        out[row["name"]] = {
+            "crop": [int(v) for v in row["crop"].split(",")] if row["crop"] else None,
+            "inset": row["inset"],
+            "from_roll": row["from_roll"].split(),
+            "base": squares,
+        }
+    return {"space": space, "frames": out}
+
+
+def new_file(path: Path | None, flag: str, *suffixes: str) -> None:
+    if path is None:
+        return
+    if path.suffix.lower() not in suffixes:
+        raise UsageError(f"{flag} must end in {suffixes[0]}")
+    if path.exists() or path.is_symlink():
+        raise Failure(f"{path} exists", f"choose a new {flag} path", "exists")
+
+
 def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
-    if a.out is not None:
-        if a.out.suffix.lower() not in (".jpg", ".jpeg"):
-            raise UsageError("--out must end in .jpg")
-        if a.out.exists() or a.out.is_symlink():
-            raise Failure(f"{a.out} exists", "choose a new --out path", "exists")
+    new_file(a.out, "--out", ".jpg", ".jpeg")
+    new_file(a.json, "--json", ".json")
     if not sheet_ops.MIN_THUMB_SIZE <= a.thumb <= sheet_ops.MAX_THUMB_SIZE:
         raise UsageError(f"--thumb must be {sheet_ops.MIN_THUMB_SIZE} to {sheet_ops.MAX_THUMB_SIZE}")
     if a.columns is not None and a.columns < 1:
@@ -585,8 +622,16 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         except OSError as e:
             raise Failure(f"cannot write {a.out}: {e}", code="render_failed") from e
         path = a.out.resolve()
+    if a.json is not None:
+        try:
+            a.json.parent.mkdir(parents=True, exist_ok=True)
+            with a.json.open("x", encoding="utf-8") as target:
+                json.dump(by_frame(frames, base, a.space), target, indent=1)
+        except OSError as e:
+            raise Failure(f"cannot write {a.json}: {e}", code="render_failed") from e
     return {
         "sheet": shown(path),
+        **({"json": shown(a.json.resolve())} if a.json is not None else {}),
         "candidates": "unverified: check each box and square on the sheet; nothing was written to a profile",
         "coordinates": "frame pixels, as [Crop] and --spot; crop is x,y,w,h; inset is the widest edge transition",
         "roll": roll,

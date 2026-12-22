@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
@@ -243,7 +244,8 @@ def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_pat
     listing = sorted(p.name for p in folder.iterdir())
 
     out_file = tmp_path / "work" / "frames.jpg"
-    code, out = axi("frames", folder, "--thumb", "200", "--out", out_file)
+    kept = tmp_path / "work" / "frames.json"
+    code, out = axi("frames", folder, "--thumb", "200", "--out", out_file, "--json", kept)
 
     assert code == 0 and out["failed"] == []
     assert [f["name"] for f in out["frames"]] == ["01.tif", "02.tif", "03.tif"]
@@ -264,6 +266,10 @@ def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_pat
         x, y, size = (int(v) for v in row["spot"].split(","))
         assert 0 <= x < 1200 and 0 <= y < 800 and size >= 2
         assert row["avg_g"] is not None and row["d_vs_frame_mD_g"] is not None
+    stored_frames = json.loads(kept.read_text(encoding="utf-8"))["frames"]
+    assert [",".join(map(str, f["crop"])) for f in stored_frames.values()] == [f["crop"] for f in out["frames"]]
+    assert sum(len(f["base"]) for f in stored_frames.values()) == len(out["base"])
+    assert axi("frames", folder, "--json", kept)[1]["code"] == "exists"
     with Image.open(out_file) as image:
         assert image.width > 200
     assert state.get(roll[2]).changes.profile == before
@@ -308,6 +314,7 @@ def test_a_frame_that_cannot_be_read_is_reported_and_left_out(axi, roll):
         ("x.tif", "--thumb", "8"),
         ("x.tif", "--columns", "0"),
         ("x.tif", "--out", "s.png"),
+        ("x.tif", "--json", "s.txt"),
     ],
 )
 def test_usage_errors(axi, args):
