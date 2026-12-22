@@ -45,4 +45,4 @@ The earlier `blank_02.ARW` and `blank_03.ARW` provided an independent exercise w
 | Bottom left | 0.03034 / 0.02615 / 0.02102 | −0.00162 / −0.00144 / −0.00126 |
 | Bottom right | 0.02310 / 0.01682 / 0.00782 | −0.00176 / −0.00139 / −0.00146 |
 
-Real near-base and roll transfer validation remain open. The RGB AIR negatives at 1/4 s lack a verified matching bare reference. `film_test_01` shares the 1/10 s shutter and ISO but was captured the next day, with unverified holder and pixel mapping, and its existing TIFF has half the chart raster dimensions. The documented `11152600043.ARW` blank-base capture is the only 1/160 s RAW in that directory. The `escanA` records contain estimates from sprocket holes. None of those materials was used to derive a corrective flat for real negatives.
+Real near-base and roll transfer validation remain open: it needs negatives with a bare reference taken at the same shutter, light and holder position.

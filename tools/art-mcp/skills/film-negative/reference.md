@@ -775,7 +775,7 @@ Presets and priors come from `film-slopes.json`, kept beside the rolls. It lists
 slopes that rolls actually set, never prior-weighted results:
 
 ```json
-[{"roll": "FILM011", "film": "Kodak UltraMax 400",
+[{"roll": "roll-01", "film": "Kodak UltraMax 400",
   "camera": "Sony A7III", "light": "white LED panel",
   "basis": {"input_profile": "(cameraICC)", "working": "Rec2020",
             "color_space": 1, "input_gamma": 1},
