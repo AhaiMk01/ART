@@ -11,7 +11,6 @@ Covers:
 from __future__ import annotations
 
 import builtins
-import importlib.util
 import json
 import math
 import pathlib
@@ -19,8 +18,14 @@ import struct
 import sys
 import zlib
 
+import black_curve
+import calibrate_film
+import namicolor
+import namicolor_fold
 import numpy as np
+import pooled_fit
 import pytest
+from namicolor_fold import Processing
 
 ART_MCP_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ART_MCP_ROOT) not in sys.path:
@@ -30,23 +35,6 @@ from art_mcp import filmnegative as art_fn  # noqa: E402
 from art_mcp import keyfile as art_kf  # noqa: E402
 from art_mcp import profile as art_profile  # noqa: E402
 from art_mcp.schema import Adjustments, FilmNegative  # noqa: E402
-
-SCRIPTS_DIR = ART_MCP_ROOT / "skills" / "film-negative" / "scripts"
-
-
-def _load_script(name: str):
-    path = SCRIPTS_DIR / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"film_script_{name}", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-pooled_fit = _load_script("pooled_fit")
-calibrate_film = _load_script("calibrate_film")
-black_curve = _load_script("black_curve")
 
 
 def _square(avg, basis="material", material="paint", obj="obj1", sd=(20.0, 20.0, 20.0), size=32):
@@ -302,7 +290,7 @@ class TestPooledFitBootstrap:
         out_path = tmp_path / "out.json"
         picks_path.write_text(json.dumps(picks), encoding="utf-8")
 
-        rows, _ = pooled_fit.load(str(picks_path), [0.0, 0.0, 0.0])
+        rows, _ = pooled_fit.load(str(picks_path))
         bR = pooled_fit.bootstrap(rows["material"], 0)
         bB = pooled_fit.bootstrap(rows["material"], 2)
         assert bR["n_informative"] == 1
@@ -416,7 +404,7 @@ class TestPooledFitSparseRankStrictTyped:
         out_path = tmp_path / "rank_def_out.json"
         picks_path.write_text(json.dumps(picks), encoding="utf-8")
 
-        rows, _ = pooled_fit.load(str(picks_path), [0.0, 0.0, 0.0])
+        rows, _ = pooled_fit.load(str(picks_path))
         assert pooled_fit.curvature(rows["material"], 0, [0.0, 0.0, 0.0]) is None
         assert pooled_fit.curvature(rows["material"], 2, [0.0, 0.0, 0.0]) is None
 
@@ -568,7 +556,7 @@ class TestPooledFitSparseRankStrictTyped:
         res_bad = json.loads(out_bad.read_text(encoding="utf-8"))
         bcheck = res_bad["frames"]["F1"]["diagnostics"]["base_anchor_check"]
         assert bcheck["cineon_code"][1] == pytest.approx(95.0, abs=1e-6)
-        expected_r_lifted = 10.0 ** (1023.0 / 300.0 * pooled_fit.G_CINEON * 0.1)
+        expected_r_lifted = 10.0 ** (1023.0 / 300.0 * namicolor_fold.G_CINEON * 0.1)
         assert bcheck["e_lifted_over_c0"][0] == pytest.approx(expected_r_lifted, rel=1e-3)
         assert bcheck["predicted_Y_over_c0"] > 1.10
         assert bcheck["decodes_black"] is False
@@ -605,7 +593,7 @@ class TestPooledFitSparseRankStrictTyped:
         }
         p = tmp_path / "cov.json"
         p.write_text(json.dumps(picks), encoding="utf-8")
-        rows, _ = pooled_fit.load(str(p), [0.0, 0.0, 0.0], matrix=M)
+        rows, _ = pooled_fit.load(str(p), Processing(matrix=M))
         r = rows["material"][0]
         # Off-diagonal covariance must be positive because M[0,1]=0.5 and M[1,0]=0.5
         assert r["cov"][0, 1] > 0.0
@@ -623,7 +611,7 @@ class TestPooledFitSparseRankStrictTyped:
         }
         p2 = tmp_path / "cov_clean.json"
         p2.write_text(json.dumps(rows_clean_only), encoding="utf-8")
-        r_clean = pooled_fit.load(str(p2), [0.0, 0.0, 0.0], matrix=M)[0]["material"][0]
+        r_clean = pooled_fit.load(str(p2), Processing(matrix=M))[0]["material"][0]
         assert r["sd"][0] > 5.0 * r_clean["sd"][0]
 
 
@@ -755,7 +743,7 @@ class TestPooledFitMatrixExposureCompensation:
         out2 = tmp_path / "out2.json"
         picks_path.write_text(json.dumps(picks), encoding="utf-8")
 
-        rows, _ = pooled_fit.load(str(picks_path), [0.0, 0.0, 0.0], matrix=M)
+        rows, _ = pooled_fit.load(str(picks_path), Processing(matrix=M))
         by_f = {f: [r["D"] for r in rows["material"] if r["frame"] == f] for f in ("F1", "F2", "F3")}
         for i in range(3):
             np.testing.assert_allclose(by_f["F1"][i], by_f["F2"][i], atol=1e-12)
@@ -784,7 +772,7 @@ class TestPooledFitMatrixExposureCompensation:
         test_D = np.array([0.85, 1.05, 1.28])
 
         def art_q(nc, avg_frame):
-            D_mask = pooled_fit.scan_density(avg_frame, [0.0, 0.0, 0.0], matrix=M)
+            D_mask = Processing(matrix=M).density(avg_frame)
             g = nc["namicolor_input_gain"]
             q0 = 1.0 + g * (D_mask - math.log10(16.0))
             den = 1.0 - np.array(nc["namicolor_gain"])
@@ -907,12 +895,12 @@ class TestCalibrateFilmPrimitives:
         xs = np.array([0.2, 0.5, 0.9, 1.3, 1.8])
         ys = np.array([-2.0, -1.3, -0.6, -0.1, 0.2])
         grid = np.linspace(-0.2, 2.3, 200)
-        vals = calibrate_film.pchip_eval(xs, ys, grid)
+        vals = namicolor.pchip_eval(xs, ys, grid)
         assert np.all(np.diff(vals) > 0.0)
-        np.testing.assert_allclose(calibrate_film.pchip_eval(xs, ys, xs), ys, atol=1e-12)
-        d = calibrate_film.pchip_slopes(xs, ys)
-        assert calibrate_film.pchip_eval(xs, ys, 0.0) == pytest.approx(ys[0] + d[0] * (0.0 - xs[0]), abs=1e-12)
-        assert calibrate_film.pchip_eval(xs, ys, 2.2) == pytest.approx(ys[-1] + d[-1] * (2.2 - xs[-1]), abs=1e-12)
+        np.testing.assert_allclose(namicolor.pchip_eval(xs, ys, xs), ys, atol=1e-12)
+        d = namicolor.pchip_slopes(xs, ys)
+        assert namicolor.pchip_eval(xs, ys, 0.0) == pytest.approx(ys[0] + d[0] * (0.0 - xs[0]), abs=1e-12)
+        assert namicolor.pchip_eval(xs, ys, 2.2) == pytest.approx(ys[-1] + d[-1] * (2.2 - xs[-1]), abs=1e-12)
 
     def test_verify_scanner_trc_linear_vs_srgb(self):
         ref_rgb, _ = calibrate_film.cc24_reference_rec2020("D65")
@@ -1026,7 +1014,7 @@ class TestCalibrateFilmBlackModesAndMatrixBasis:
         M_RGB_inv = np.linalg.inv(M_RGB_true)
 
         # Invert exact target black_mode forward equations to synthesize clean brackets
-        c0 = W * calibrate_film.CINEON_B / (1.0 - calibrate_film.CINEON_B)
+        c0 = W * namicolor.CINEON_B / (1.0 - namicolor.CINEON_B)
         evs = {"B-1": -1.0, "B0": 0.0, "B+1": 1.0}
         patches = {}
         for name, ev in evs.items():
@@ -1035,13 +1023,13 @@ class TestCalibrateFilmBlackModesAndMatrixBasis:
             if black_mode == "open_linear":
                 H = np.log10(E_film / W)
             elif black_mode == "cineon_channel":
-                H = np.log10(1.0 + E_film / c0) - calibrate_film.CINEON_SPAN
+                H = np.log10(1.0 + E_film / c0) - namicolor.CINEON_SPAN
             else:
                 # For luminance_black: Y_film = lumW @ E_film, Y_lifted = Y_film + c0,
                 # scale = Y_film / (Y_film + c0), so E_lifted = E_film * (Y_film + c0) / Y_film
-                Y_f = E_film @ calibrate_film.LUM_W_REC2020
+                Y_f = E_film @ namicolor.LUM_W_REC2020
                 E_lifted = E_film * ((Y_f + c0) / np.maximum(Y_f, 1e-9))[:, None]
-                H = np.log10(np.maximum(E_lifted / c0, 1e-9)) - calibrate_film.CINEON_SPAN
+                H = np.log10(np.maximum(E_lifted / c0, 1e-9)) - namicolor.CINEON_SPAN
             D_ana = 1.2 + 0.62 * H
             D_scan = 0.7 + (D_ana - 0.7) @ M_D_inv.T
             patches[name] = np.clip(10.0 ** (-D_scan), 1e-5, 1.0)
@@ -1074,7 +1062,7 @@ class TestCalibrateFilmBlackModesAndMatrixBasis:
             "hd_knots_d": [np.array([0.2, 1.5]) for _ in range(3)],
             "hd_knots_h": [np.array([-1.5, 0.2]) for _ in range(3)],
             "W": 0.9,
-            "floor": calibrate_film.DEFAULT_FLOOR,
+            "floor": namicolor.DEFAULT_FLOOR,
             "flare": [0.0, 0.0, 0.0],
         }
         arp = calibrate_film.build_arp_snippet(model)
@@ -1335,7 +1323,7 @@ class TestCalibrateFilmSyntheticRecovery:
             H = np.log10(E_film / W)
             D_ana = np.empty_like(H)
             for c in range(3):
-                D_ana[:, c] = calibrate_film.pchip_eval(h_true[c], d_true[c], H[:, c])
+                D_ana[:, c] = namicolor.pchip_eval(h_true[c], d_true[c], H[:, c])
             D_scan = 0.7 + (D_ana - 0.7) @ M_D_inv.T
             patches[name] = np.clip(10.0 ** (-D_scan), 1e-5, 1.0)
 
@@ -1397,7 +1385,7 @@ class TestCalibrateFilmSoftToe:
             "reference_bracket": "CC0",
             "reference_ev": 0.0,
             "W": 0.9,
-            "floor": calibrate_film.DEFAULT_FLOOR,
+            "floor": namicolor.DEFAULT_FLOOR,
             "flare": [0.0, 0.0, 0.0],
             "black_mode": black_mode,
         }
@@ -1420,10 +1408,10 @@ class TestCalibrateFilmSoftToe:
             np.testing.assert_allclose(ds[n_added:], model["hd_knots_d"][c], atol=1e-12)
             np.testing.assert_allclose(hs[n_added:], model["hd_knots_h"][c], atol=1e-12)
             # Base knot bends strictly below linear tangent extrapolation with bounded sub-base slope
-            s0 = float(calibrate_film.pchip_slopes(model["hd_knots_d"][c], model["hd_knots_h"][c])[0])
+            s0 = float(namicolor.pchip_slopes(model["hd_knots_d"][c], model["hd_knots_h"][c])[0])
             h_extrap = model["hd_knots_h"][c][0] + s0 * (ds[0] - model["hd_knots_d"][c][0])
             assert hs[0] < h_extrap - 0.15
-            sub_slope_ev = float(calibrate_film.pchip_slopes(ds, hs)[0]) * 0.01 / math.log10(2.0)
+            sub_slope_ev = float(namicolor.pchip_slopes(ds, hs)[0]) * 0.01 / math.log10(2.0)
             assert 0.0 < sub_slope_ev <= 0.45
 
         arp = calibrate_film.build_arp_snippet(st, black_mode="open_linear")
@@ -1443,7 +1431,7 @@ class TestCalibrateFilmSoftToe:
         model["hd_knots_h"] = [ys_lin.copy() for _ in range(3)]
         st = calibrate_film.apply_soft_toe_to_model(model, [0.38, 0.38, 0.38], p=2.5)
         grid = np.linspace(xs_lin[0], xs_lin[1], 101)
-        orig_eval = calibrate_film.pchip_eval(xs_lin, ys_lin, grid)
+        orig_eval = namicolor.pchip_eval(xs_lin, ys_lin, grid)
         for c in range(3):
             ds = st["hd_knots_d"][c]
             hs = st["hd_knots_h"][c]
@@ -1451,9 +1439,9 @@ class TestCalibrateFilmSoftToe:
             assert float(np.min(np.diff(ds))) >= calibrate_film.SOFT_TOE_MIN_STEP_D - 1e-12
             np.testing.assert_allclose(ds[n_added:], xs_lin, atol=1e-12)
             np.testing.assert_allclose(hs[n_added:], ys_lin, atol=1e-12)
-            drift_ev = float(np.max(np.abs(calibrate_film.pchip_eval(ds, hs, grid) - orig_eval))) / math.log10(2.0)
+            drift_ev = float(np.max(np.abs(namicolor.pchip_eval(ds, hs, grid) - orig_eval))) / math.log10(2.0)
             assert drift_ev < 0.05
-            assert float(calibrate_film.pchip_slopes(ds, hs)[0]) <= calibrate_film.SOFT_TOE_MAX_SLOPE_DEX_PER_D + 1e-9
+            assert float(namicolor.pchip_slopes(ds, hs)[0]) <= namicolor.SOFT_TOE_MAX_SLOPE_DEX_PER_D + 1e-9
 
         # 2) Continuity across gap 0.017142 -> 0.017143 (and 0.012..0.050): no base jump
         st_a = calibrate_film.apply_soft_toe_to_model(model, [0.4 - 0.017142] * 3, p=2.5)
@@ -1470,7 +1458,7 @@ class TestCalibrateFilmSoftToe:
         for c in range(3):
             ds = st_s["hd_knots_d"][c]
             hs = st_s["hd_knots_h"][c]
-            assert float(calibrate_film.pchip_slopes(ds, hs)[0]) <= calibrate_film.SOFT_TOE_MAX_SLOPE_DEX_PER_D + 1e-9
+            assert float(namicolor.pchip_slopes(ds, hs)[0]) <= namicolor.SOFT_TOE_MAX_SLOPE_DEX_PER_D + 1e-9
 
     def test_apply_soft_toe_rejects_non_open_linear_and_invalid_base(self):
         with pytest.raises(ValueError, match="open_linear"):

@@ -14,11 +14,13 @@ in proportion to the light, at the level the film base sets.
 Needs ART_DIR (a build with libART), like the other integration tests.
 """
 
-import importlib.util
 import json
 import os
-from pathlib import Path
 
+import calibrate_film
+import namicolor
+import numpy as np
+import pooled_fit
 import pytest
 from mcp.client.client import Client
 
@@ -27,7 +29,6 @@ from art_mcp.backend import LibArtBackend
 from art_mcp.preview import PreviewFolder
 from art_mcp.render.server import build_server
 
-np = pytest.importorskip("numpy")
 tifffile = pytest.importorskip("tifffile")
 
 ART_DIR = artdir.find_art_dir(None, os.environ, None) if os.environ.get("ART_DIR") else None
@@ -37,18 +38,6 @@ pytestmark = [
     pytest.mark.anyio,
     pytest.mark.skipif(LIBART is None, reason="ART_DIR does not name an ART build with libART"),
 ]
-
-
-def script(name):
-    path = Path(__file__).parents[1] / f"skills/film-negative/scripts/{name}.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-pooled_fit = script("pooled_fit")
-calibrate_film = script("calibrate_film")
 
 # The scene: light per patch, in units of the light that first darkens the film.
 BASE = "base"
@@ -145,7 +134,7 @@ def recovered(patch, light, black):
         return BASE_LEVEL * patch
     if black == "luminance_black":  # the base level taken off the luminance, the hue kept
         return BASE_LEVEL / (1 - BASE_LEVEL / WHITE) * patch * max(1 - 1 / (REC2020_Y @ patch), 0)
-    p = pooled_fit.SOFT_TOE_DEFAULT_P  # soft toe: each channel runs into its own base, seen without the scene's light
+    p = namicolor.SOFT_TOE_DEFAULT_P  # soft toe: each channel runs into its own base, seen without the scene's light
     return BASE_LEVEL * (patch**p - light**-p) ** (1 / p)
 
 
@@ -208,7 +197,7 @@ async def test_a_fitted_roll_gives_the_scene_light_back(server, tmp_path, case):
             assert got[BASE] == pytest.approx(told, rel=ROUNDING, abs=ROUNDING * BASE_LEVEL), frame
 
 
-@pytest.mark.parametrize("black_mode", calibrate_film.BLACK_MODES)
+@pytest.mark.parametrize("black_mode", namicolor.BLACK_MODES)
 async def test_the_calibration_model_is_the_engines(server, tmp_path, black_mode):
     """calibrate_film.py fits its curves and matrices through its own copy of the inversion."""
     path = tmp_path / "chart.tif"

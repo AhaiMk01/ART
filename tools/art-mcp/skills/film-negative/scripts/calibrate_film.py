@@ -42,7 +42,20 @@ import sys
 import zlib
 from typing import Any
 
+import namicolor
 import numpy as np
+from namicolor import (
+    BLACK_MODES,
+    CINEON_SPAN,
+    DEFAULT_FLOOR,
+    DEFAULT_W,
+    LN10,
+    SOFT_TOE_DEFAULT_P,
+    SOFT_TOE_MAX_SLOPE_DEX_PER_D,
+    pchip_eval,
+    pchip_slopes,
+    soft_toe_log10,
+)
 
 # ---------------------------------------------------------------------------
 # Colorimetry constants: CIE D50/D65, Rec.2020, Bradford CAT, BabelColor CC24
@@ -103,20 +116,9 @@ CC24_LAB_D50 = np.array([
     [20.461, -0.079, -0.973],   # 24 Black 2
 ], dtype=np.float64)
 
-DEFAULT_W = 0.9
-DEFAULT_FLOOR = 1.0 / 65535.0
-DENSITY_PIVOT = 0.7
-BLACK_MODES = ("open_linear", "luminance_black", "cineon_channel")
-SOFT_TOE_DEFAULT_P = 2.5
 SOFT_TOE_FRACS = (0.06, 0.15, 0.28, 0.46, 0.70)  # up to 5 interior knots + 1 base knot = <=6 added knots
 SOFT_TOE_MIN_STEP_D = 0.012
-SOFT_TOE_MAX_SLOPE_DEX_PER_D = 12.0  # <= ~0.40 EV per 0.01 D sub-base grain extrapolation cap
 SOFT_TOE_MAX_ADDED_KNOTS = len(SOFT_TOE_FRACS) + 1
-
-# Exact ART Cineon black-mode constants (matching src/engine/filmnegativeproc.cc)
-CINEON_SPAN = (685.0 - 95.0) / 300.0
-CINEON_B = 10.0 ** (-CINEON_SPAN)
-LN10 = math.log(10.0)
 
 # ART company simplification list (matching src/engine/imagedata.cc:146-154)
 _ART_CAMERA_CORPS = (
@@ -150,11 +152,6 @@ M_REC2020_TO_XYZ_D65 = _rgb_to_xyz_matrix(REC2020_PRIMARIES, REC2020_WHITE_XY)
 M_XYZ_D65_TO_REC2020 = np.linalg.inv(M_REC2020_TO_XYZ_D65)
 M_D50_TO_D65 = bradford_adapt_matrix(XYZ_D50, XYZ_D65)
 M_D65_TO_D50 = bradford_adapt_matrix(XYZ_D65, XYZ_D50)
-
-# The Y row of ART's Rec2020 working space, which is D50 (src/engine/iccmatrices.h): what
-# BlackMode=luminance_black weighs the channels with (doProcessNamiColor in filmnegativeproc.cc).
-LUM_W_REC2020 = np.array([0.2790177, 0.6753402, 0.0456377], dtype=np.float64)
-LUM_W_REC2020 = LUM_W_REC2020 / float(np.sum(LUM_W_REC2020))
 
 
 def lab_to_xyz(lab: np.ndarray, white: np.ndarray = XYZ_D50) -> np.ndarray:
@@ -281,85 +278,6 @@ def ciede2000(lab1: np.ndarray, lab2: np.ndarray, kL: float = 1.0, kC: float = 1
     termC = dCp / (kC * SC)
     termH = dHp / (kH * SH)
     return np.sqrt(np.maximum(termL ** 2 + termC ** 2 + termH ** 2 + RT * termC * termH, 0.0))
-
-
-# ---------------------------------------------------------------------------
-# Fritsch-Carlson PCHIP (exact match to ART's C++ HDCurve evaluator)
-# ---------------------------------------------------------------------------
-
-def pchip_slopes(xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
-    """Compute Fritsch-Carlson shape-preserving cubic Hermite knot derivatives."""
-    xs = np.asarray(xs, dtype=np.float64)
-    ys = np.asarray(ys, dtype=np.float64)
-    m = len(xs)
-    if m < 2:
-        raise ValueError("PCHIP requires at least 2 knots")
-    h = np.diff(xs)
-    if np.any(h <= 0.0):
-        raise ValueError("PCHIP knot abscissae must be strictly increasing")
-    delta = np.diff(ys) / h
-    if m == 2:
-        return np.array([delta[0], delta[0]], dtype=np.float64)
-
-    d = np.zeros(m, dtype=np.float64)
-    for k in range(1, m - 1):
-        if delta[k - 1] * delta[k] > 0.0:
-            w1 = 2.0 * h[k] + h[k - 1]
-            w2 = h[k] + 2.0 * h[k - 1]
-            d[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k])
-        else:
-            d[k] = 0.0
-
-    # Non-centered three-point shape-preserving endpoints
-    d0 = ((2.0 * h[0] + h[1]) * delta[0] - h[0] * delta[1]) / (h[0] + h[1])
-    if np.sign(d0) != np.sign(delta[0]):
-        d0 = 0.0
-    elif np.sign(delta[0]) != np.sign(delta[1]) and abs(d0) > 3.0 * abs(delta[0]):
-        d0 = 3.0 * delta[0]
-    d[0] = d0
-
-    dn = ((2.0 * h[-1] + h[-2]) * delta[-1] - h[-1] * delta[-2]) / (h[-1] + h[-2])
-    if np.sign(dn) != np.sign(delta[-1]):
-        dn = 0.0
-    elif np.sign(delta[-1]) != np.sign(delta[-2]) and abs(dn) > 3.0 * abs(delta[-1]):
-        dn = 3.0 * delta[-1]
-    d[-1] = dn
-    return d
-
-
-def pchip_eval(xs: np.ndarray, ys: np.ndarray, xq: np.ndarray) -> np.ndarray:
-    """Evaluate Fritsch-Carlson PCHIP with linear endpoint extrapolation."""
-    xs = np.asarray(xs, dtype=np.float64)
-    ys = np.asarray(ys, dtype=np.float64)
-    xq_arr = np.asarray(xq, dtype=np.float64)
-    scalar = xq_arr.ndim == 0
-    x_flat = xq_arr.reshape(-1)
-    d = pchip_slopes(xs, ys)
-    h = np.diff(xs)
-
-    out = np.empty_like(x_flat, dtype=np.float64)
-    lo_mask = x_flat <= xs[0]
-    hi_mask = x_flat >= xs[-1]
-    mid_mask = ~(lo_mask | hi_mask)
-
-    if np.any(lo_mask):
-        out[lo_mask] = ys[0] + d[0] * (x_flat[lo_mask] - xs[0])
-    if np.any(hi_mask):
-        out[hi_mask] = ys[-1] + d[-1] * (x_flat[hi_mask] - xs[-1])
-    if np.any(mid_mask):
-        xm = x_flat[mid_mask]
-        idx = np.clip(np.searchsorted(xs, xm, side="right") - 1, 0, len(xs) - 2)
-        hi_k = h[idx]
-        t = (xm - xs[idx]) / hi_k
-        t2 = t * t
-        t3 = t2 * t
-        out[mid_mask] = (
-            (2.0 * t3 - 3.0 * t2 + 1.0) * ys[idx]
-            + (t3 - 2.0 * t2 + t) * hi_k * d[idx]
-            + (-2.0 * t3 + 3.0 * t2) * ys[idx + 1]
-            + (t3 - t2) * hi_k * d[idx + 1]
-        )
-    return float(out[0]) if scalar else out.reshape(xq_arr.shape)
 
 
 # ---------------------------------------------------------------------------
@@ -1157,37 +1075,17 @@ def apply_film_model(
            - cineon_channel:  E_film_c = c0 * expm1((h_c + 590/300) * ln 10)
       5. E_scene = exposure_scale * (M_RGB @ E_film)
     """
-    if black_mode not in BLACK_MODES:
-        raise ValueError(f"Unsupported black_mode {black_mode!r}; expected one of {BLACK_MODES}")
     t = np.asarray(t_lin, dtype=np.float64)
     fl = np.asarray(flare, dtype=np.float64)
     D = -np.log10(np.maximum(t - fl, float(floor)))
-    D_ana = DENSITY_PIVOT + (D - DENSITY_PIVOT) @ np.asarray(density_matrix, dtype=np.float64).T
+    D_ana = namicolor.masked(D, density_matrix)
     H = np.empty_like(D_ana)
     for c in range(3):
         H[..., c] = pchip_eval(hd_knots_d[c], hd_knots_h[c], D_ana[..., c])
 
     # Guard float64 overflow cleanly (mirrors ART's non-finite check without silently clamping to +/-8)
     with np.errstate(over="ignore", invalid="ignore"):
-        w_val = float(W)
-        if black_mode == "open_linear":
-            E_film = w_val * np.power(10.0, H)
-        else:
-            c0 = w_val * CINEON_B / (1.0 - CINEON_B)
-            ex = np.expm1((H + CINEON_SPAN) * LN10)
-            if black_mode == "luminance_black":
-                e_lifted = c0 * (1.0 + ex)
-                y_minus_c0 = c0 * (
-                    LUM_W_REC2020[0] * ex[..., 0]
-                    + LUM_W_REC2020[1] * ex[..., 1]
-                    + LUM_W_REC2020[2] * ex[..., 2]
-                )
-                Y = c0 + y_minus_c0
-                safe_Y = np.where(Y > 0.0, Y, 1.0)
-                scale = np.where((y_minus_c0 > 0.0) & (Y > 0.0), y_minus_c0 / safe_Y, 0.0)
-                E_film = scale[..., None] * e_lifted
-            else:  # cineon_channel
-                E_film = c0 * ex
+        E_film = namicolor.film_light(H, black_mode, W)
 
     E_scene = E_film @ np.asarray(color_matrix, dtype=np.float64).T
     return float(exposure_scale) * E_scene
@@ -1268,7 +1166,7 @@ def _target_neutral_h(ref_y: np.ndarray, W: float, black_mode: str) -> np.ndarra
     y = np.maximum(np.asarray(ref_y, dtype=np.float64), 1e-6)
     if black_mode == "open_linear":
         return np.log10(np.maximum(y / float(W), 1e-6))
-    c0 = float(W) * CINEON_B / (1.0 - CINEON_B)
+    c0 = namicolor.black_level(W)
     # Neutral Y_lifted - c0 = y  =>  c0 * (10^(h + CINEON_SPAN) - 1) = y
     return np.log10(1.0 + y / c0) - CINEON_SPAN
 
@@ -1597,7 +1495,7 @@ def fit_calibration(
     h0_refit, u_refit = [], []
     for c in range(3):
         vals = np.concatenate([
-            (DENSITY_PIVOT + (D_all[n] - DENSITY_PIVOT) @ M_D_mid.T)[:, c]
+            namicolor.masked(D_all[n], M_D_mid)[:, c]
             for n in names
         ])
         d_lo = float(vals.min())
@@ -1658,23 +1556,6 @@ def fit_calibration(
     return model_out
 
 
-def soft_toe_log10(h_raw: np.ndarray, h_base: float, p: float) -> np.ndarray:
-    """Apply smooth 1-parameter H&D soft-toe anchored at `h_base`:
-
-        h_soft = h_raw + log(-expm1(-p * ln(10) * (h_raw - h_base))) / (p * ln(10))
-    """
-    p_val = float(p)
-    if not (math.isfinite(p_val) and 0.5 <= p_val <= 20.0):
-        raise ValueError(f"soft-toe sharpness p must be finite in [0.5, 20.0] (got {p!r})")
-    h_arr = np.asarray(h_raw, dtype=np.float64)
-    dh = h_arr - float(h_base)
-    if np.any(dh <= 0.0):
-        raise ValueError("soft_toe_log10 requires h_raw > h_base")
-    x = p_val * LN10 * dh
-    neg_expm1 = np.where(x >= 37.0, 1.0, -np.expm1(-x))
-    return h_arr + np.log(np.maximum(neg_expm1, 1e-300)) / (p_val * LN10)
-
-
 def apply_soft_toe_to_model(
     model: dict[str, Any],
     base_density: np.ndarray | list[float] | tuple[float, float, float],
@@ -1700,7 +1581,7 @@ def apply_soft_toe_to_model(
         raise ValueError(f"base_density must be 3 finite non-negative densities (got {base_density!r})")
 
     M_D = np.asarray(model["density_matrix"], dtype=np.float64).reshape(3, 3)
-    d_base_ana = 0.7 + M_D @ (d_base_scan - 0.7)
+    d_base_ana = namicolor.masked(d_base_scan, M_D)
 
     new_d: list[np.ndarray] = []
     new_h: list[np.ndarray] = []
@@ -1757,15 +1638,7 @@ def apply_soft_toe_to_model(
         all_xs = np.concatenate([d_tail, xs])
         all_ys = np.concatenate([h_tail, ys])
 
-        # Enforce actual Fritsch-Carlson endpoint derivative <= SOFT_TOE_MAX_SLOPE_DEX_PER_D
-        if len(all_xs) >= 3 and float(pchip_slopes(all_xs, all_ys)[0]) > SOFT_TOE_MAX_SLOPE_DEX_PER_D:
-            h0 = all_xs[1] - all_xs[0]
-            h1 = all_xs[2] - all_xs[1]
-            delta0 = (all_ys[1] - all_ys[0]) / h0
-            delta1 = (all_ys[2] - all_ys[1]) / h1
-            delta0_cap = (SOFT_TOE_MAX_SLOPE_DEX_PER_D * (h0 + h1) + h0 * delta1) / (2.0 * h0 + h1)
-            all_ys[0] = all_ys[1] - max(1e-3, min(delta0, delta0_cap)) * h0
-
+        namicolor.cap_first_slope(all_xs, all_ys)
         if not (np.all(np.isfinite(all_xs)) and np.all(np.isfinite(all_ys))):
             raise RuntimeError(f"non-finite values in soft-toe H&D curve {c}")
         if np.any(np.diff(all_xs) <= 0.0) or np.any(np.diff(all_ys) <= 0.0):

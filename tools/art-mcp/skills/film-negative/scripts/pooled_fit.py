@@ -48,12 +48,28 @@ manifest, clean typed `edit_profile` payloads (`adjustments.film_negative` with
 explicit curve and matrix resets), and separate `diagnostics`.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import math
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
+from namicolor import BLACK_MODES, DEFAULT_FLOOR, DEFAULT_W, SOFT_TOE_DEFAULT_P, SOFT_TOE_P_RANGE
+from namicolor_fold import (
+    G_CINEON,
+    NAME,
+    Processing,
+    Target,
+    anchor,
+    fold,
+    require_finite,
+    require_positive,
+)
 
 SIG_MODEL = 0.008  # model floor, D
 N_CAP = 64  # cap on independent pixels per square (texture is correlated)
@@ -61,30 +77,8 @@ C_HUBER = 1.345
 SPAN = 0.3  # "two levels well apart" in D_G
 SPAN_CURV = 0.5  # material span needed for the nonlinearity check
 TOL, TOL_SAME = 25.0, 15.0  # mD: different materials / one material, similar D_G
-NAME = {0: "R", 1: "G", 2: "B"}
-DEFAULT_FLOOR = 1.0 / 65535.0
-DEFAULT_W = 0.9
 MIN_BOOT_VALID_FRAC = 0.5
-BLACK_MODES = ("open_linear", "luminance_black", "cineon_channel")
-# Cineon: 0.002 D per code, decoded at 300 codes per decade (negative gamma
-# 0.6), so input gain / den_G = 500 / 1023 gives a scene-linear positive
-G_CINEON = round(500 / 1023, 4)
-# The span of ART's NamiColor shift sliders, master and channel alike; art-mcp's range repeats it.
-SHIFT_SPAN = 1.0
-
-# The Y row of ART's Rec2020 working space, which is D50 (src/engine/iccmatrices.h): what
-# BlackMode=luminance_black weighs the channels with (doProcessNamiColor in filmnegativeproc.cc).
-LUM_W_REC2020 = np.array([0.2790177, 0.6753402, 0.0456377], dtype=np.float64)
-LUM_W_REC2020 = LUM_W_REC2020 / float(np.sum(LUM_W_REC2020))
-CINEON_SPAN = (685.0 - 95.0) / 300.0
-CINEON_B = 10.0 ** (-CINEON_SPAN)
-LN10 = math.log(10.0)
-SOFT_TOE_DEFAULT_P = 2.5
-SOFT_TOE_MAX_SLOPE_DEX_PER_D = 12.0  # <= ~0.40 EV per 0.01 D sub-base grain extrapolation cap
-SOFT_TOE_OFFSETS_D = (
-    0.012, 0.025, 0.045, 0.075, 0.12, 0.18,
-    0.28, 0.45, 0.75, 1.15, 1.70, 2.40, 3.20,
-)
+RB = (0, 2)  # the channels a fit has: red and blue against green
 
 NONLINEARITY_CAUSES = [
     "H&D toe/shoulder nonlinearity",
@@ -99,110 +93,15 @@ FLARE_CAVEAT = (
 )
 
 
-def _require_pos_finite(val, name):
-    v = float(val)
-    if not (math.isfinite(v) and v > 0.0):
-        raise ValueError(f"{name} must be finite and > 0 (got {val!r})")
-    return v
+class FitError(ValueError):
+    """The picks do not carry a fit as asked for."""
 
 
-def _require_finite(val, name):
-    v = float(val)
-    if not math.isfinite(v):
-        raise ValueError(f"{name} must be finite (got {val!r})")
-    return v
+# ---- the evidence (step 2) ----
 
 
-def _is_valid_matrix_basis_json(text, expected_gamma=None):
-    if not text or not isinstance(text, str):
-        return False
-    try:
-        obj = json.loads(text)
-    except (ValueError, TypeError):
-        return False
-    if not (
-        isinstance(obj, dict)
-        and obj.get("v") == 1
-        and obj.get("color_space") in ("input", "working")
-        and isinstance(obj.get("profile"), str)
-        and isinstance(obj.get("source"), str)
-        and bool(obj["source"])
-    ):
-        return False
-    raw_g = obj.get("input_gamma")
-    if raw_g is None:
-        return False
-    try:
-        g_val = float(raw_g)
-    except (ValueError, TypeError):
-        return False
-    if not (math.isfinite(g_val) and g_val > 0.0):
-        return False
-    if expected_gamma is not None and abs(g_val - float(expected_gamma)) > 1e-4:
-        return False
-    return True
-
-
-def validate_flare(flare):
-    if len(flare) != 3:
-        raise ValueError(f"--flare requires 3 comma-separated values (got {len(flare)})")
-    out = []
-    for i, fl in enumerate(flare):
-        v = _require_finite(fl, f"flare[{NAME[i]}]")
-        if v < 0.0 or v > 0.5 * 65535.0:
-            raise ValueError(
-                f"flare[{NAME[i]}] must be in [0, {0.5 * 65535.0:.1f}] source units "
-                f"(0..0.5 transmission fraction; got {v!r})"
-            )
-        out.append(v)
-    return out
-
-
-def parse_matrix3x3(text, name="--matrix"):
-    vals = [float(v) for v in text.split(",")]
-    if len(vals) != 9:
-        raise ValueError(f"{name} requires 9 comma-separated values (got {len(vals)})")
-    for i, v in enumerate(vals):
-        _require_finite(v, f"{name}[{i}]")
-    return np.array(vals, dtype=np.float64).reshape(3, 3)
-
-
-def exposure_comp_density(s, matrix=None):
-    """Per-channel masked-density shift for capture exposure multiplier `s`.
-
-    If raw linear transmission scales by `s`, raw scan density shifts by
-    `-log10(s) * [1, 1, 1]`, so masked density `0.7 + M (D - 0.7)` shifts by
-    `-(M @ [1, 1, 1]) * log10(s)`. Adding `+(M @ [1, 1, 1]) * log10(s)`
-    normalizes masked density back to the `s = 1` reference exposure.
-    """
-    s = _require_pos_finite(s, "s")
-    row_sums = matrix @ np.ones(3, dtype=np.float64) if matrix is not None else np.ones(3, dtype=np.float64)
-    return row_sums * math.log10(s)
-
-
-def scan_density(avg, flare, matrix=None, floor=DEFAULT_FLOOR, input_gamma=1.0):
-    """The density NamiColor aligns: input_gamma, flare removed, floor, then
-    ART's digital mask `Dmask = 0.7 + M (D - 0.7)` when a matrix is present."""
-    floor = _require_pos_finite(floor, "floor")
-    if floor >= 1.0:
-        raise ValueError(f"floor must be < 1.0 (got {floor!r})")
-    input_gamma = _require_pos_finite(input_gamma, "input_gamma")
-    d_raw = []
-    for c, (v, fl) in enumerate(zip(avg, flare, strict=True)):
-        v_f = _require_finite(v, f"avg[{NAME[c]}]")
-        t = v_f / 65535.0
-        if input_gamma != 1.0:
-            t = math.copysign(abs(t) ** input_gamma, t)
-        t -= fl / 65535.0
-        if t <= 0.0:
-            raise ValueError(f"non-positive transmission after flare in {NAME[c]} (avg={v_f}, flare={fl})")
-        d_raw.append(-math.log10(max(t, floor)))
-    D = np.array(d_raw, dtype=np.float64)
-    return D if matrix is None else 0.7 + matrix @ (D - 0.7)
-
-
-def load(path, flare, matrix=None, floor=DEFAULT_FLOOR, input_gamma=1.0):
-    """Load observations with full 3x3 covariance (step 2).
+def load(path, proc: Processing | None = None):
+    """Load observations with full 3x3 covariance (step 2), as densities under ``proc``.
 
     - `material`, `uncertain`, `C`: squares sharing `(basis, frame, object_id)`
       collapse to one object observation.
@@ -211,51 +110,46 @@ def load(path, flare, matrix=None, floor=DEFAULT_FLOOR, input_gamma=1.0):
       `level` if provided, otherwise one observation per square) so each
       surface contributes within-surface slope evidence via its own intercept.
     """
-    flare = validate_flare(flare)
-    floor = _require_pos_finite(floor, "floor")
-    input_gamma = _require_pos_finite(input_gamma, "input_gamma")
+    proc = proc or Processing()
     with open(path, encoding="utf-8") as fh:
         frames = json.load(fh)["frames"]
     groups, meta = {}, {}
     for f, fr in frames.items():
-        s = _require_pos_finite(fr.get("s", 1.0), f"frames[{f}].s")
+        s = require_positive(fr.get("s", 1.0), f"frames[{f}].s")
         searches = int(fr.get("searches", 1))
         if searches < 0:
             raise ValueError(f"frames[{f}].searches must be >= 0 (got {searches!r})")
         meta[f] = dict(light=fr.get("light", "?"), s=s, searches=searches)
-        comp_d = exposure_comp_density(s, matrix)
+        comp_d = proc.capture_density(s)
         for sq_idx, q in enumerate(fr.get("squares", [])):
             raw_avg = [float(v) for v in q["avg"]]
             raw_sd = [float(v) for v in q["sd"]]
             t_lin = []
             dt_dv = []
-            valid_sq = True
-            for v, fl in zip(raw_avg, flare, strict=True):
+            for v, fl in zip(raw_avg, proc.flare, strict=True):
                 if not math.isfinite(v) or v <= 0.0:
-                    valid_sq = False
                     break
                 x = v / 65535.0
-                if input_gamma != 1.0:
-                    t = (x ** input_gamma) - fl / 65535.0
-                    deriv = input_gamma * (x ** (input_gamma - 1.0)) / 65535.0
+                if proc.input_gamma != 1.0:
+                    t = (x ** proc.input_gamma) - fl / 65535.0
+                    deriv = proc.input_gamma * (x ** (proc.input_gamma - 1.0)) / 65535.0
                 else:
                     t = x - fl / 65535.0
                     deriv = 1.0 / 65535.0
                 if t <= 0.0:
-                    valid_sq = False
                     break
-                t_lin.append(max(t, floor))
+                t_lin.append(max(t, proc.floor))
                 dt_dv.append(deriv)
-            if not valid_sq:
+            if len(t_lin) < 3:
                 continue
             n = min(max(int(q.get("size", 32)), 1) ** 2, N_CAP)
-            D = scan_density(raw_avg, flare, matrix, floor=floor, input_gamma=input_gamma) + comp_d
+            D = proc.density(raw_avg) + comp_d
             sd_raw = np.array([
                 abs(raw_sd[c]) * dt_dv[c] / (t_lin[c] * math.log(10.0)) / math.sqrt(n)
                 for c in range(3)
             ], dtype=np.float64)
             cov_raw = np.diag(sd_raw ** 2)
-            cov = (matrix @ cov_raw @ matrix.T) if matrix is not None else cov_raw
+            cov = (proc.matrix @ cov_raw @ proc.matrix.T) if proc.matrix is not None else cov_raw
             basis = q["basis"]
             obj = q.get("object_id") or q.get("material", "?")
             if basis == "uniform_surface":
@@ -335,6 +229,9 @@ def checked_dg_range(rows, span=SPAN):
     return [float(min(dg_all)), float(max(dg_all))] if dg_all else None
 
 
+# ---- one channel's statistics ----
+
+
 def fit_channel(rows, c, k_fixed=None):
     """D_c = k * D_G + o_group, Huber-weighted (step 3).
 
@@ -348,7 +245,7 @@ def fit_channel(rows, c, k_fixed=None):
     x = np.array([r["D"][1] for r in rows], dtype=np.float64)
     y = np.array([r["D"][c] for r in rows], dtype=np.float64)
     if k_fixed is not None:
-        k = _require_pos_finite(k_fixed, "k_fixed")
+        k = require_positive(k_fixed, "k_fixed")
     else:
         if not multi:
             raise ValueError("no frame or uniform_surface has two observations; give --slopes")
@@ -542,74 +439,6 @@ def straighten(rows, c):
     return (lo, r_end[0]) if r_end is not None else None
 
 
-def pchip_slopes(xs, ys):
-    """Fritsch-Carlson shape-preserving cubic Hermite knot derivatives
-    (exact match to ART's `filmnegativeproc.cc` PchipCurve)."""
-    xs = np.asarray(xs, dtype=np.float64)
-    ys = np.asarray(ys, dtype=np.float64)
-    m = len(xs)
-    if m < 2:
-        raise ValueError("PCHIP requires at least 2 knots")
-    h = np.diff(xs)
-    if np.any(h <= 0.0):
-        raise ValueError("PCHIP knot abscissae must be strictly increasing")
-    delta = np.diff(ys) / h
-    if m == 2:
-        return np.array([delta[0], delta[0]], dtype=np.float64)
-    d = np.zeros(m, dtype=np.float64)
-    for k in range(1, m - 1):
-        if delta[k - 1] * delta[k] > 0.0:
-            w1 = 2.0 * h[k] + h[k - 1]
-            w2 = h[k] + 2.0 * h[k - 1]
-            d[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k])
-    d0 = ((2.0 * h[0] + h[1]) * delta[0] - h[0] * delta[1]) / (h[0] + h[1])
-    if d0 * delta[0] <= 0.0:
-        d0 = 0.0
-    elif delta[0] * delta[1] < 0.0 and abs(d0) > 3.0 * abs(delta[0]):
-        d0 = 3.0 * delta[0]
-    d[0] = d0
-    dm = ((2.0 * h[-1] + h[-2]) * delta[-1] - h[-1] * delta[-2]) / (h[-1] + h[-2])
-    if dm * delta[-1] <= 0.0:
-        dm = 0.0
-    elif delta[-1] * delta[-2] < 0.0 and abs(dm) > 3.0 * abs(delta[-1]):
-        dm = 3.0 * delta[-1]
-    d[-1] = dm
-    return d
-
-
-def pchip_eval(xs, ys, xq):
-    """Evaluate Fritsch-Carlson PCHIP with exact linear endpoint extrapolation."""
-    xs = np.asarray(xs, dtype=np.float64)
-    ys = np.asarray(ys, dtype=np.float64)
-    xq_arr = np.asarray(xq, dtype=np.float64)
-    scalar = xq_arr.ndim == 0
-    x_flat = xq_arr.reshape(-1)
-    d = pchip_slopes(xs, ys)
-    h = np.diff(xs)
-    out = np.empty_like(x_flat, dtype=np.float64)
-    lo = x_flat <= xs[0]
-    hi = x_flat >= xs[-1]
-    mid = ~(lo | hi)
-    if np.any(lo):
-        out[lo] = ys[0] + d[0] * (x_flat[lo] - xs[0])
-    if np.any(hi):
-        out[hi] = ys[-1] + d[-1] * (x_flat[hi] - xs[-1])
-    if np.any(mid):
-        xm = x_flat[mid]
-        idx = np.clip(np.searchsorted(xs, xm, side="right") - 1, 0, len(xs) - 2)
-        hi_i = h[idx]
-        t = (xm - xs[idx]) / hi_i
-        t2 = t * t
-        t3 = t2 * t
-        out[mid] = (
-            (2.0 * t3 - 3.0 * t2 + 1.0) * ys[idx]
-            + (t3 - 2.0 * t2 + t) * hi_i * d[idx]
-            + (-2.0 * t3 + 3.0 * t2) * ys[idx + 1]
-            + (t3 - t2) * hi_i * d[idx + 1]
-        )
-    return float(out[0]) if scalar else out.reshape(xq_arr.shape)
-
-
 def bootstrap_basis_diff(mat_rows, surf_rows, c, inf_mat_count, inf_surf_count, n=200):
     """Paired whole-frame bootstrap for `k_surf - k_mat` to quantify cross-basis
     disagreement uncertainty while respecting within-frame correlation.
@@ -649,161 +478,6 @@ def bootstrap_basis_diff(mat_rows, surf_rows, c, inf_mat_count, inf_surf_count, 
         )
     lo, hi = np.percentile(diffs, [5, 95])
     return dict(lo=float(lo), hi=float(hi), valid_frac=valid_frac, reason=None)
-
-
-def evaluate_base_anchor(
-    d_base_ref,
-    g,
-    gain,
-    shift,
-    comp_vec,
-    color_matrix,
-    w_ref,
-    black_mode,
-    hd_curves=None,
-):
-    """Evaluate all 3 channels of `--base` after final offsets under exact ART NamiColor equations.
-
-    When `hd_curves` is provided (soft-toe mode), evaluates the emitted PCHIP
-    curves directly at `d_base_frame` (including bounded sub-base slope report)
-    instead of the un-emitted linear gain/shift model.
-    """
-    log16 = math.log10(16.0)
-    # In frame `fr`, raw masked base density is `d_base_ref - comp_d_fr`, and
-    # `shift` includes `+g * comp_d_fr`, so the two cancel identically.
-    d_base_frame = np.asarray(d_base_ref, dtype=np.float64) - np.asarray(comp_vec, dtype=np.float64) / float(g)
-    c0 = float(w_ref) * CINEON_B / (1.0 - CINEON_B)
-
-    if hd_curves is not None:
-        h_vals = []
-        end_slopes_ev = []
-        for c, key in ((0, "hd_curve_r"), (1, "hd_curve_g"), (2, "hd_curve_b")):
-            pts = hd_curves[key]
-            ds = np.array([pt[0] for pt in pts], dtype=np.float64)
-            hs = np.array([pt[1] for pt in pts], dtype=np.float64)
-            h_vals.append(float(pchip_eval(ds, hs, float(d_base_frame[c]))))
-            s0 = float(pchip_slopes(ds, hs)[0])
-            end_slopes_ev.append(float(s0 * 0.01 / math.log10(2.0)))
-        h = np.array(h_vals, dtype=np.float64)
-        q = (300.0 * h + 685.0) / 1023.0
-        ex = np.expm1((h + CINEON_SPAN) * LN10)
-        e_lifted = c0 * (1.0 + ex)
-        y_lifted = float(c0 * (1.0 + np.dot(LUM_W_REC2020, ex)))
-        y_over_c0 = y_lifted / c0
-        e_film = float(w_ref) * np.power(10.0, h)
-        e_scene = np.asarray(color_matrix, dtype=np.float64) @ e_film
-        return dict(
-            mode="soft_toe_pchip",
-            q=[float(v) for v in q],
-            cineon_code=[float(1023.0 * v) for v in q],
-            h=[float(v) for v in h],
-            e_lifted_over_c0=[float(v / c0) for v in e_lifted],
-            predicted_Y_lifted=float(y_lifted),
-            predicted_Y_over_c0=float(y_over_c0),
-            c0=float(c0),
-            predicted_e_film=[float(v) for v in e_film],
-            predicted_e_scene=[float(v) for v in e_scene],
-            sub_base_slope_ev_per_0p01d=end_slopes_ev,
-            decodes_black=False,
-        )
-
-    q0 = 1.0 + float(g) * (d_base_frame - log16)
-    den = 1.0 - np.asarray(gain, dtype=np.float64)
-    q = (q0 + np.asarray(shift, dtype=np.float64)) / den
-    h = (1023.0 * q - 685.0) / 300.0
-    ex = np.expm1((h + CINEON_SPAN) * LN10)
-    e_lifted = c0 * (1.0 + ex)
-    y_minus_c0 = float(c0 * np.dot(LUM_W_REC2020, ex))
-    y_lifted = c0 + y_minus_c0
-    y_over_c0 = y_lifted / c0
-
-    if black_mode == "open_linear":
-        e_film = float(w_ref) * np.power(10.0, h)
-        decodes_black = False
-    elif black_mode == "luminance_black":
-        scale = (y_minus_c0 / y_lifted) if (y_minus_c0 > 0.0 and y_lifted > 0.0) else 0.0
-        e_film = scale * e_lifted
-        decodes_black = bool(y_lifted <= c0 * (1.0 + 1e-6))
-    else:  # cineon_channel
-        e_film = c0 * ex
-        decodes_black = bool(np.all(e_film <= c0 * 1e-6))
-
-    e_scene = np.asarray(color_matrix, dtype=np.float64) @ e_film
-    return dict(
-        mode="linear",
-        q=[float(v) for v in q],
-        cineon_code=[float(1023.0 * v) for v in q],
-        h=[float(v) for v in h],
-        e_lifted_over_c0=[float(v / c0) for v in e_lifted],
-        predicted_Y_lifted=float(y_lifted),
-        predicted_Y_over_c0=float(y_over_c0),
-        c0=float(c0),
-        predicted_e_film=[float(v) for v in e_film],
-        predicted_e_scene=[float(v) for v in e_scene],
-        decodes_black=decodes_black,
-    )
-
-
-def soft_toe_log10(h_raw, h_base, p):
-    """Apply smooth 1-parameter H&D soft-toe anchored at `h_base`:
-
-        E_soft = (10^(p * h_raw) - 10^(p * h_base))^(1/p)
-        h_soft = h_raw + log(-expm1(-p * ln(10) * (h_raw - h_base))) / (p * ln(10))
-
-    Asymptotically exact linear passthrough for `h_raw >> h_base`, with smooth
-    per-channel roll-off to `E -> 0` as `h_raw -> h_base+` under `open_linear`.
-    """
-    p_val = _require_pos_finite(p, "soft_toe_p")
-    h_arr = np.asarray(h_raw, dtype=np.float64)
-    dh = h_arr - float(h_base)
-    if np.any(dh <= 0.0):
-        raise ValueError("soft_toe_log10 requires h_raw > h_base")
-    x = p_val * LN10 * dh
-    neg_expm1 = np.where(x >= 37.0, 1.0, -np.expm1(-x))
-    return h_arr + np.log(np.maximum(neg_expm1, 1e-300)) / (p_val * LN10)
-
-
-def build_soft_toe_curves(d_base_ref, g, gain, shift, comp_vec, p):
-    """Build per-channel `[d, h]` PCHIP knot lists (`HDCurveR/G/B`) combining
-    the frame's linear NamiColor line with a base-anchored soft toe (`p`) and a
-    bounded-slope noise-aware anchor knot at `d_base_frame`.
-
-    Gain and shift are baked into `HDCurve{R,G,B}`, so the emitted profile must
-    use `NamiColorGain=[0,0,0]`, `NamiColorShift=[0,0,0]`, `BlackMode=open_linear`.
-    """
-    p_val = _require_pos_finite(p, "--soft-toe")
-    if not (0.5 <= p_val <= 20.0):
-        raise ValueError(f"--soft-toe sharpness p must be in [0.5, 20.0] (got {p_val!r})")
-    log16 = math.log10(16.0)
-    d_base_frame = np.asarray(d_base_ref, dtype=np.float64) - np.asarray(comp_vec, dtype=np.float64) / float(g)
-    den = 1.0 - np.asarray(gain, dtype=np.float64)
-    shift_arr = np.asarray(shift, dtype=np.float64)
-    offsets = np.asarray(SOFT_TOE_OFFSETS_D, dtype=np.float64)
-    curves = {}
-    for c, key in ((0, "hd_curve_r"), (1, "hd_curve_g"), (2, "hd_curve_b")):
-        d0 = float(d_base_frame[c])
-        q0_b = 1.0 + float(g) * (d0 - log16)
-        h_b = (1023.0 * ((q0_b + float(shift_arr[c])) / float(den[c])) - 685.0) / 300.0
-        ds_pos = d0 + offsets
-        q0 = 1.0 + float(g) * (ds_pos - log16)
-        h_lin = (1023.0 * ((q0 + float(shift_arr[c])) / float(den[c])) - 685.0) / 300.0
-        h_soft_pos = soft_toe_log10(h_lin, h_b, p_val)
-        # Prepend bounded-slope anchor right at d0 so sub-base grain noise extrapolates
-        # smoothly without steep slope cliffs while [d0, d0+3.20] stays strictly in-span.
-        s_01 = float((h_soft_pos[1] - h_soft_pos[0]) / (offsets[1] - offsets[0]))
-        s_tail = min(max(s_01, 1e-3), SOFT_TOE_MAX_SLOPE_DEX_PER_D)
-        h_d0 = float(h_soft_pos[0] - s_tail * offsets[0])
-        ds = np.concatenate([[d0], ds_pos])
-        h_soft = np.concatenate([[h_d0], h_soft_pos])
-        # Guarantee actual Fritsch-Carlson endpoint derivative <= SOFT_TOE_MAX_SLOPE_DEX_PER_D
-        if len(ds) >= 3 and float(pchip_slopes(ds, h_soft)[0]) > SOFT_TOE_MAX_SLOPE_DEX_PER_D:
-            h0 = ds[1] - ds[0]
-            h1 = ds[2] - ds[1]
-            delta1 = (h_soft[2] - h_soft[1]) / h1
-            delta0_cap = (SOFT_TOE_MAX_SLOPE_DEX_PER_D * (h0 + h1) + h0 * delta1) / (2.0 * h0 + h1)
-            h_soft[0] = h_soft[1] - max(1e-3, min((h_soft[1] - h_soft[0]) / h0, delta0_cap)) * h0
-        curves[key] = [[float(d), float(h)] for d, h in zip(ds, h_soft, strict=True)]
-    return curves, [float(v) for v in d_base_frame]
 
 
 def shrink(fits, meta, frames_fit, keep=None):
@@ -872,7 +546,597 @@ def shrink(fits, meta, frames_fit, keep=None):
     return out
 
 
-def main(argv=None):
+# ---- the roll's fit, step by step ----
+
+
+@dataclass
+class RollFit:
+    k: tuple[float, float] | None
+    """Red's and blue's slope against green; None when neither the roll nor a preset or prior sets one."""
+    offsets: dict[str, tuple[float, float] | None]
+    """Per frame, red's and blue's final offset in D; None under a light with no neutrals."""
+    search_again: list[str]
+    """Frames to search for neutrals once more before the slope may come from a prior."""
+    report: dict[str, Any]
+    """Every number of the fit, for the JSON."""
+
+
+def fit_roll(
+    rows: dict[str, list[dict]],
+    meta: dict[str, dict],
+    slopes: dict[int, float] | None = None,
+    prior: tuple[dict[int, float], float] | None = None,
+    keep_light: str | None = None,
+    say: Callable[[str], Any] = lambda text: None,
+) -> RollFit:
+    """Fit a roll's evidence (`load`): steps 3-6 of reference.md, "Pooled roll fit".
+
+    ``slopes`` fixes the slopes (channel 0 and 2), ``prior`` is `(slopes, sd)`.
+    ``say`` gets the report line by line. Raises `FitError` when the evidence
+    does not carry what is asked for.
+    """
+    mat, surf, unc, cee = (rows[b] for b in ("material", "uniform_surface", "uncertain", "C"))
+    lines = mat + surf  # what a slope may come from; never uncertain rows
+    report: dict[str, Any] = dict(
+        slopes={}, checks=[], frames={}, material=[], uniform_surface=[], residual_summary={},
+        uncertain=[], C=[], weak=[],
+    )
+    weak = report["weak"]
+
+    if slopes and prior:
+        say("--prior ignored: --slopes fixes the slope")
+        prior = None
+    source, fits = first_fit(mat, surf, unc, slopes, prior, weak)
+    say_counts(mat, surf, unc, cee, say)
+    for text in weak:
+        say(f"WEAK: {text}")
+
+    carry = informative_frames(lines)
+    checked = report["checked_D_G"] = checked_dg_range(lines)
+    spread = {c: slope_spread(source, lines, c, fits[c]["k"], len(carry)) for c in RB}
+    half = {c: (spread[c]["hi"] - spread[c]["lo"]) / 2.0 for c in RB}  # nan when undefined
+    for c in RB:
+        report["slopes"][NAME[c]] = slope_entry(source, fits[c], spread[c])
+    if mat and surf:
+        for c in RB:
+            entry = compare_bases(mat, surf, c, weak, say)
+            if entry:
+                report["slopes"][NAME[c]]["by_basis"] = entry
+
+    reasons = report["checks"] = (
+        [] if source == "preset" else slope_doubts(source, mat, lines, unc, fits, spread, half, len(carry))
+    )
+    say_slopes(source, fits, spread, reasons, say)
+    # A slope the roll does not set is not a value to read or to fit with: it is
+    # shown as what the roll alone gives, and stands in for nothing below.
+    unset = bool(reasons) and prior is None
+    if unset:
+        for c in RB:
+            report["slopes"][NAME[c]].update(k=None, roll_k=float(fits[c]["k"]), slope_source="unset")
+
+    again = report["search_again"] = frames_to_search_again(mat, surf, meta) if reasons else []
+    if again:
+        say(f"STEP 1 NOT DONE: the slope is not set and {len(again)} frame(s) without material "
+            f"or uniform_surface slope evidence were searched once: {', '.join(again)}. Search each "
+            "again for a light and a dark neutral (or a shaded uniform low-saturation surface) under "
+            'one light, set its "searches" to 2 (with or without new squares), and refit before using --prior')
+
+    if prior:
+        combined = {}
+        for c in RB:
+            combined[c], sd = weigh_prior(
+                source, c, fits[c]["k"], spread[c]["data_se"], prior, bool(reasons), report["slopes"][NAME[c]], say
+            )
+            if reasons:
+                half[c] = 1.645 * sd
+        if reasons:
+            fits = fit_channels(mat, surf, combined)
+
+    if checked and not unset:
+        say(f"slope checked over D_G {checked[0]:.2f}-{checked[1]:.2f} "
+            f"(frames {', '.join(carry)}); outside it the line is extrapolated")
+    report["curvature"] = {NAME[c]: axis_check(lines, c, say) for c in RB}
+
+    if unset:
+        report_unset(mat, surf, unc, meta, bool(again), report, say)
+        return RollFit(k=None, offsets=dict.fromkeys(meta), search_again=again, report=report)
+
+    lone = fit_uncertain_only(mat, unc, fits, report, say)
+    try:
+        final = shrink(fits, meta, set(fits[0]["offs"]), keep=keep_light)
+    except ValueError as exc:
+        raise FitError(f"--keep-light: {exc}") from exc
+    report_offsets(mat, unc, lone, checked, meta, fits, final, report, say)
+    report_material(mat, fits, final, report, say)
+    if surf:
+        report_surfaces(surf, fits, report, say)
+    report_uncertain(mat, unc, fits, half, report, say)
+    if cee:
+        report_light_only(cee, fits, final, report, say)
+    return RollFit(
+        k=(fits[0]["k"], fits[2]["k"]),
+        offsets={f: (o["R"]["final"], o["B"]["final"]) if "R" in o else None for f, o in final.items()},
+        search_again=again,
+        report=report,
+    )
+
+
+def fit_channels(mat, surf, slopes=None):
+    """Step 3 for red and blue: the slope from material rows and surfaces together (or as given in
+    ``slopes``), then the offsets of each at that slope on their own, so that a surface's residuals
+    never reach the neutrals' weights, errors or shrinkage."""
+    fits = {}
+    for c in RB:
+        if slopes is None:
+            joint = fit_channel(mat + surf, c)
+            k, scale = float(joint["k"]), float(joint["scale"])
+        else:
+            k, scale = float(slopes[c]), None
+        fit = fits[c] = dict(k=k, offs={}, se={}, group_offs={}, rw=np.array([]), surf_rw=np.array([]))
+        if mat:
+            own = fit_channel(mat, c, k)
+            fit.update(offs=own["offs"], se=own["se"], group_offs=dict(own["group_offs"]), rw=own["rw"])
+            scale = float(own["scale"]) if scale is None else scale
+        fit["scale"] = 1.0 if scale is None else scale
+        if surf:
+            own = fit_channel(surf, c, k)
+            fit["group_offs"].update(own["group_offs"])
+            fit["surf_rw"] = own["rw"]
+    return fits
+
+
+def first_fit(mat, surf, unc, slopes, prior, weak):
+    """Where the slope comes from ("roll", "preset" or "prior"), and the fit with it."""
+    if not mat and not surf:
+        if not (slopes or prior) or not unc:
+            raise FitError("no material rows: give --slopes or --prior to fit offsets from the uncertain rows")
+    if not mat and unc:
+        weak.append("offsets from uncertain rows only")
+    if slopes:
+        return "preset", fit_channels(mat, surf, slopes)
+    if not mat and not surf:
+        weak.append("slope is the prior's: no material rows")
+        return "prior", fit_channels(mat, surf, prior[0])
+    try:
+        return "roll", fit_channels(mat, surf)
+    except (ValueError, ZeroDivisionError):
+        if not prior:
+            raise FitError("no frame or uniform_surface has two observations to carry a slope: "
+                           "give --slopes or --prior") from None
+    fits = fit_channels(mat, surf, prior[0])
+    weak.append("slope is the prior's: no evidence in the picks")
+    return "prior", fits
+
+
+def say_counts(mat, surf, unc, cee, say):
+    text = f"material objects {len(mat)} in {len({r['frame'] for r in mat})} frames; "
+    if surf:
+        text += (
+            f"uniform_surface spots {len(surf)} "
+            f"({len({intercept_group(r) for r in surf})} surface(s) in {len({r['frame'] for r in surf})} frames); "
+        )
+    say(text + f"uncertain {len(unc)}; C {len(cee)}")
+
+
+def slope_spread(source, lines, c, k, n_informative):
+    """How far the roll's evidence lets the slope move, as `bootstrap` gives it."""
+    if source == "roll":
+        return bootstrap(lines, c)
+    if source == "preset":
+        return dict(lo=float(k), hi=float(k), valid_frac=1.0, failed_frac=0.0, n_informative=n_informative,
+                    data_se=0.0, boot_reason=None, data_se_reason=None)
+    return dict(lo=float("nan"), hi=float("nan"), valid_frac=0.0, failed_frac=1.0, n_informative=n_informative,
+                data_se=float("inf"), boot_reason="prior fallback: no multi-observation slope groups",
+                data_se_reason="prior fallback: no slope evidence")
+
+
+def slope_entry(source, fit, spread):
+    known = math.isfinite(spread["lo"]) and math.isfinite(spread["hi"])
+    entry = dict(
+        k=float(fit["k"]),
+        slope_source=source,
+        boot90=[spread["lo"], spread["hi"]] if known else None,
+        boot_valid_frac=float(spread["valid_frac"]),
+        boot_failed_frac=float(spread["failed_frac"]),
+        informative_frames=int(spread["n_informative"]),
+        data_se=float(spread["data_se"]) if math.isfinite(spread["data_se"]) else None,
+        scale=float(fit["scale"]),
+        fixed=None if source == "roll" else source,
+    )
+    for key in ("boot_reason", "data_se_reason"):
+        if spread[key]:
+            entry[key] = spread[key]
+    return entry
+
+
+def compare_bases(mat, surf, c, weak, say):
+    """The slope of the material rows alone against the surfaces' alone, or None when one has none."""
+    n_mat, n_surf = len(informative_frames(mat)), len(informative_frames(surf))
+    try:
+        k_mat = float(fit_channel(mat, c)["k"])
+        k_surf = float(fit_channel(surf, c)["k"])
+    except (ValueError, ZeroDivisionError):
+        return None
+    boot = bootstrap_basis_diff(mat, surf, c, n_mat, n_surf)
+    known = math.isfinite(boot["lo"]) and math.isfinite(boot["hi"])
+    entry = dict(
+        material=k_mat,
+        uniform_surface=k_surf,
+        diff=float(k_surf - k_mat),
+        diff_boot90=[boot["lo"], boot["hi"]] if known else None,
+        diff_boot_valid_frac=float(boot["valid_frac"]),
+        material_informative_frames=n_mat,
+        uniform_surface_informative_frames=n_surf,
+    )
+    if boot["reason"]:
+        entry["diff_boot_reason"] = boot["reason"]
+    interval = f" (diff 90% {boot['lo']:+.3f}..{boot['hi']:+.3f})" if known else ""
+    say(f"  slope by basis {NAME[c]}: material {k_mat:.3f} ({n_mat} inf) "
+        f"vs uniform_surface {k_surf:.3f} ({n_surf} inf){interval}")
+    if n_mat >= 1 and n_surf >= 1 and abs(k_surf - k_mat) > 0.08:
+        text = (
+            f"k_{NAME[c]} disagrees between material ({k_mat:.3f}) and "
+            f"uniform_surface ({k_surf:.3f}){interval}: check for saturated-surface crosstalk "
+            "or mixed illuminant on shaded surfaces"
+        )
+        say(f"WARNING: {text}")
+        weak.append(text)
+    return entry
+
+
+def slope_doubts(source, mat, lines, unc, fits, spread, half, n_informative):
+    """Step 5: why the roll does not set its slope; empty when it does."""
+    reasons = []
+    if not lines:
+        reasons.append("no material rows")
+    elif n_informative < 3:
+        reasons.append(f"only {n_informative} frame(s) with slope evidence at two levels {SPAN} D_G apart")
+    if source != "roll":
+        return reasons
+    for c in RB:
+        if spread[c]["valid_frac"] < MIN_BOOT_VALID_FRAC:
+            reasons.append(f"k_{NAME[c]} bootstrap had only {100.0 * spread[c]['valid_frac']:.0f}% valid resamples")
+        k = fits[c]["k"]
+        movers = frames_moving_slope(lines, c, k, max(half[c], 0.02) if math.isfinite(half[c]) else 0.02)
+        if movers:
+            reasons.append(f"k_{NAME[c]} {k:.3f} moves without " + ", ".join(movers))
+        reasons += uncertain_against_slope(mat, unc, c, k)
+    return reasons
+
+
+def frames_moving_slope(lines, c, k, tol):
+    movers = []
+    for fr in sorted({r["frame"] for r in lines}):
+        try:
+            without = fit_channel([r for r in lines if r["frame"] != fr], c)["k"]
+        except (ValueError, ZeroDivisionError):
+            continue
+        if abs(without - k) > tol:
+            movers.append(f"{fr} ({without:.3f})")
+    return movers
+
+
+def uncertain_against_slope(mat, unc, c, k):
+    """Uncertain rows of three frames or more that all want the slope the same way."""
+    side = {"low": set(), "high": set()}
+    for u in unc:
+        far = [m for m in mat if m["frame"] == u["frame"] and abs(m["D"][1] - u["D"][1]) >= SPAN]
+        if not far:
+            continue
+        m = max(far, key=lambda m: abs(m["D"][1] - u["D"][1]))
+        gap = u["D"][1] - m["D"][1]
+        miss = 1000.0 * ((u["D"][c] - m["D"][c]) - k * gap)
+        if abs(miss) > TOL:
+            side["low" if miss / gap < 0 else "high"].add(u["frame"])
+    return [
+        f"uncertain rows in {len(side[way])} frames imply k_{NAME[c]} {way}er ({', '.join(sorted(side[way]))})"
+        for way, other in (("low", "high"), ("high", "low"))
+        if len(side[way]) >= 3 and not side[other]
+    ]
+
+
+def say_slopes(source, fits, spread, reasons, say):
+    for c in RB:
+        k, robust = fits[c]["k"], f"robust scale {fits[c]['scale']:.2f}"
+        if source == "preset":
+            say(f"k_{NAME[c]} {k:.3f}  (preset); {robust}")
+            continue
+        if source == "prior":
+            say(f"k_{NAME[c]} {k:.3f}  (prior fallback); {robust}")
+            continue
+        lo, hi = spread[c]["lo"], spread[c]["hi"]
+        text = f"frame-bootstrap 90% {lo:.3f}-{hi:.3f}" if math.isfinite(hi - lo) else "frame-bootstrap undefined"
+        text += f" (valid {100.0 * spread[c]['valid_frac']:.0f}%, informative {spread[c]['n_informative']})"
+        if reasons:
+            say(f"k_{NAME[c]} not set; the roll alone gives {k:.3f}  {text}")
+        else:
+            say(f"k_{NAME[c]} {k:.3f}  {text}; {robust}")
+    if reasons:
+        say("slope NOT SET: " + "; ".join(reasons) + ". Take it from a preset (--slopes) "
+            "and fit offsets only, or give --prior.")
+    elif source != "preset":
+        say("slope SET")
+
+
+def frames_to_search_again(mat, surf, meta):
+    """With the slope not set: the frames without slope evidence that were searched only once."""
+    if len(meta) <= 1:
+        return []
+    groups = [intercept_group(r) for r in surf]
+    seen = {r["frame"] for r in mat} | {g[1] for g in groups if groups.count(g) >= 2}
+    return sorted(f for f in meta if f not in seen and meta[f]["searches"] < 2)
+
+
+def weigh_prior(source, c, k_roll, se, prior, apply, entry, say):
+    """The roll's slope and the prior's, each by its own spread: the combined slope and its sd. Only a
+    slope the roll does not set (``apply``) is replaced by it; ``entry`` records either."""
+    k0, sd0 = prior[0][c], prior[1]
+    known = math.isfinite(se)
+    inv_data = 1.0 / (se ** 2) if known else 0.0
+    inv_prior = 1.0 / (sd0 ** 2)
+    k = (k_roll * inv_data + k0 * inv_prior) / (inv_data + inv_prior)
+    sd = 1.0 / math.sqrt(inv_data + inv_prior)
+    told = dict(prior=float(k0), prior_sd=float(sd0), data_se=float(se) if known else None)
+    if not apply:
+        entry.update(slope_source="roll", **told, posterior_comparison=float(k), posterior_sd=float(sd),
+                     posterior_applied=False)
+        say(f"k_{NAME[c]} kept from the roll; the prior {k0:.3f} is "
+            f"{abs(k_roll - k0) / math.hypot(se, sd0):.1f} sd away")
+        return k, sd
+    from_prior = source == "prior" or not known
+    entry.update(
+        k=float(k),
+        roll_k=None if source == "prior" else float(k_roll),
+        slope_source="prior" if from_prior else "prior_posterior",
+        **told,
+        posterior=float(k),
+        posterior_sd=float(sd),
+        posterior_applied=True,
+    )
+    if from_prior:
+        say(f"k_{NAME[c]} {k:.3f} from prior {k0:.3f} (sd {sd0:.3f}; data_se undefined); offsets refitted with it")
+    else:
+        say(f"k_{NAME[c]} {k:.3f} from the prior {k0:.3f} (sd {sd0:.3f}) and the roll's "
+            f"{k_roll:.3f} (sd {se:.3f}); offsets refitted with it")
+    return k, sd
+
+
+def axis_check(lines, c, say):
+    """Step 4: whether the axis bends, tested on true slope rows only."""
+    span = max(r["D"][1] for r in lines) - min(r["D"][1] for r in lines) if lines else 0.0
+    bend = curvature(lines, c, [0.0, 0.0, 0.0]) if span >= SPAN_CURV else None
+    if bend is None:
+        if not lines:
+            reason = "no true material or uniform_surface rows"
+        elif span < SPAN_CURV:
+            reason = f"span {span:.2f} D_G < {SPAN_CURV}"
+        else:
+            reason = "insufficient multi-object or full-rank quadratic support"
+        say(f"axis {NAME[c]}: not tested ({reason})")
+        return dict(tested=False, reason=reason)
+    _, q, se = bend
+    bent = bool((se > 0.0 and abs(q) > 2.5 * se) or (se == 0.0 and abs(q) > 1e-3))
+    entry = dict(tested=True, q=float(q), se=float(se), bent=bent)
+    if not bent:
+        say(f"axis {NAME[c]}: q {q:+.3f} +- {se:.3f}  linear within tolerance")
+        return entry
+    entry.update(warning="nonlinearity", possible_causes=list(NONLINEARITY_CAUSES), flare_caveat=FLARE_CAVEAT)
+    text = (
+        f"WARNING: axis {NAME[c]} nonlinearity detected (q {q:+.3f} +- {se:.3f}) — "
+        f"possible causes: {', '.join(NONLINEARITY_CAUSES)}. {FLARE_CAVEAT}"
+    )
+    straight = straighten(lines, c)
+    if straight:
+        entry.update(equiv_additive_offset=float(straight[0]), equiv_k=float(straight[1]))
+        text += f" (diagnostic equiv. additive offset ~{straight[0]:.1f}, k~{straight[1]:.3f})"
+    say(text)
+    return entry
+
+
+def fit_uncertain_only(mat, unc, fits, report, say):
+    """Give frames with uncertain rows only their own weak offset at the roll's slope; their names."""
+    lone = sorted({u["frame"] for u in unc} - set(fits[0]["offs"]))
+    if not lone:
+        return lone
+    miss = []
+    for u in unc:
+        m = closest(u, mat)
+        if m:
+            miss += [(u["D"][c] - m["D"][c]) - fits[c]["k"] * (u["D"][1] - m["D"][1]) for c in RB]
+    doubt = max(TOL / 1000.0, math.sqrt(float(np.mean(np.square(miss)))) if miss else 0.0)
+    report["uncertain_doubt"] = float(doubt)
+    say(f"frames with uncertain rows only ({', '.join(lone)}): own offsets, se includes "
+        f"{1000 * doubt:.0f} mD for the material")
+    for c in RB:
+        own = fit_channel([u for u in unc if u["frame"] in lone], c, fits[c]["k"])
+        for f in lone:
+            fits[c]["offs"][f] = own["offs"][f]
+            fits[c]["se"][f] = math.hypot(own["se"][f], doubt)
+    return lone
+
+
+def closest(row, mat):
+    """The material row of the same frame closest in density, or None."""
+    same = [m for m in mat if m["frame"] == row["frame"]]
+    return min(same, key=lambda m: abs(m["D"][1] - row["D"][1])) if same else None
+
+
+# ---- the fit's report ----
+
+
+def report_unset(mat, surf, unc, meta, again, report, say):
+    say("\nrows (no fit): frame | basis | object | D_G")
+    for basis, rs in (("material", mat), ("uniform_surface", surf), ("uncertain", unc)):
+        for r in sorted(rs, key=lambda r: (r["frame"], r["D"][1])):
+            say(f"  {r['frame']} | {basis} | {r['obj'][:36]} | {r['D'][1]:.2f}")
+            if basis != "uncertain":
+                level = dict(level=r.get("level")) if basis == "uniform_surface" else {}
+                report[basis].append(dict(frame=r["frame"], obj=r["obj"], material=r["material"], **level,
+                                          D_G=float(r["D"][1])))
+    for fr in sorted(meta):
+        report["frames"][fr] = dict(light=meta[fr]["light"], s=meta[fr]["s"], notes=["slope not set: no offset"])
+    say("\noffsets, residuals, uncertain-row comparisons and NamiColor all depend on the slope: "
+        "not printed. Rerun with --slopes or --prior" + (" after the second search" if again else ""))
+
+
+def report_offsets(mat, unc, lone, checked, meta, fits, final, report, say):
+    say("\nframe | light | offset R, B fit -> final (mD) | vs median of the rest of its light R, B (mD)"
+        " | lam R, B | note")
+    for fr in sorted(meta):
+        o = final[fr]
+        notes = [o.get("note", "")]
+        if fr in fits[0]["offs"]:
+            objs = [r for r in (unc if fr in lone else mat) if r["frame"] == fr]
+            if len(objs) == 1:
+                notes.append("weak: one object sets its offset")
+            if not mat or fr in lone:
+                notes.append("weak: uncertain rows only")
+            elif checked and objs and min(r["D"][1] for r in objs) > checked[1]:
+                notes.append("weak: neutrals only above the checked D_G range")
+        notes = [n for n in notes if n]
+        if "R" in o:
+            dev = " ".join(f"{1000 * v:+4.0f}" for v in o["dev"]) if "dev" in o else "   -    -"
+            fitted = " ".join(f"{1000 * o[ch]['fit']:+.0f}" if "fit" in o[ch] else "   -" for ch in "RB")
+            say(f"{fr} | {o['light']} | {fitted} -> {1000 * o['R']['final']:+.0f} {1000 * o['B']['final']:+.0f}"
+                f" | {dev} | {o['R']['lam']:.2f} {o['B']['lam']:.2f} | " + "; ".join(notes))
+        else:
+            say(f"{fr} | {o['light']} | - | - | - | " + "; ".join(notes))
+        report["frames"][fr] = dict(o, s=meta[fr]["s"], notes=notes)
+
+
+def residuals(row, fits, offset):
+    """Red's and blue's distance in mD from the line of the roll's slope through ``offset(c)``."""
+    return [float(1000.0 * (row["D"][c] - fits[c]["k"] * row["D"][1] - offset(c))) for c in RB]
+
+
+def frame_residuals(row, fits, final):
+    """A row's distance from its frame's line: as fitted, and with the final offset."""
+    frame = row["frame"]
+    return (residuals(row, fits, lambda c: fits[c]["offs"][frame]),
+            residuals(row, fits, lambda c: final[frame][NAME[c]]["final"]))
+
+
+def summary(rows_mD, prefix):
+    """RMS and largest residual per channel."""
+    per_channel = np.asarray(rows_mD, dtype=np.float64).T
+    return {
+        ch: {
+            f"{prefix}_rms_mD": float(math.sqrt(np.mean(np.square(values)))),
+            f"{prefix}_max_abs_mD": float(np.max(np.abs(values))),
+        }
+        for ch, values in zip("RB", per_channel, strict=True)
+    }
+
+
+def report_material(mat, fits, final, report, say):
+    say("\nmaterial rows: frame | object | D_G | fit resid R, B (mD) | final resid R, B (mD) | robust weight R, B")
+    all_fit, all_final = [], []
+    for i, r in sorted(enumerate(mat), key=lambda t: (t[1]["frame"], t[1]["D"][1])):
+        w = [float(fits[c]["rw"][i]) for c in RB]
+        fitted, left = frame_residuals(r, fits, final)
+        recorded = "as_recorded" in final[r["frame"]]
+        all_fit.append(fitted)
+        if not recorded:
+            all_final.append(left)
+        report["material"].append(dict(
+            frame=r["frame"], obj=r["obj"], material=r["material"],
+            D_G=float(r["D"][1]), resid_fit=fitted, resid_final=left, rw=w,
+        ))
+        say(f"  {r['frame']} | {r['obj'][:36]:<36} | {r['D'][1]:.2f} | "
+            f"{fitted[0]:+5.0f} {fitted[1]:+5.0f} | {left[0]:+5.0f} {left[1]:+5.0f} | "
+            f"{w[0]:.2f} {w[1]:.2f}" + ("  <- low weight" if min(w) < 0.3 else "")
+            + ("  <- final shows the scene light" if recorded else ""))
+    if not all_fit:
+        return
+    told = report["residual_summary"] = summary(all_fit, "fit")
+    text = f"residual RMS (mD): fit R {told['R']['fit_rms_mD']:.1f}, B {told['B']['fit_rms_mD']:.1f}"
+    if all_final:
+        for ch, values in summary(all_final, "final").items():
+            told[ch].update(values)
+        text += f" | post-shrinkage final R {told['R']['final_rms_mD']:.1f}, B {told['B']['final_rms_mD']:.1f}"
+    left_out = len(all_fit) - len(all_final)
+    if left_out:
+        text += f" ({left_out} row(s) of frames rendered as recorded left out of the final)"
+    say(text)
+
+
+def report_surfaces(surf, fits, report, say):
+    say("\nuniform_surface rows (slope only, per-surface intercept): "
+        "frame | surface | level | D_G | fit resid R, B (mD) | robust weight R, B")
+    all_fit = []
+    for i, r in sorted(enumerate(surf), key=lambda t: (t[1]["frame"], t[1]["obj"], t[1]["D"][1])):
+        group = intercept_group(r)
+        fitted = residuals(r, fits, lambda c, group=group: fits[c]["group_offs"][group])
+        w = [float(fits[c]["surf_rw"][i]) for c in RB]
+        all_fit.append(fitted)
+        report["uniform_surface"].append(dict(
+            frame=r["frame"], obj=r["obj"], material=r["material"],
+            level=r.get("level"), D_G=float(r["D"][1]), resid_fit=fitted, rw=w,
+        ))
+        say(f"  {r['frame']} | {r['obj'][:28]:<28} | {str(r.get('level') or '')[:12]:<12} | {r['D'][1]:.2f} | "
+            f"{fitted[0]:+5.0f} {fitted[1]:+5.0f} | {w[0]:.2f} {w[1]:.2f}"
+            + ("  <- low weight" if min(w) < 0.3 else ""))
+    told = report["uniform_surface_residual_summary"] = summary(all_fit, "fit")
+    say(f"uniform_surface residual RMS (mD): fit R {told['R']['fit_rms_mD']:.1f}, B {told['B']['fit_rms_mD']:.1f}")
+
+
+def report_uncertain(mat, unc, fits, half, report, say):
+    say("\nuncertain rows vs the closest material row of the frame (fit-free):")
+    for u in sorted(unc, key=lambda r: (r["frame"], r["D"][1])):
+        m = closest(u, mat)
+        if m is None:
+            say(f"  {u['frame']} | {u['obj'][:36]} | {u['D'][1]:.2f} | no material row in the frame")
+            report["uncertain"].append(dict(frame=u["frame"], obj=u["obj"], verdict="no material row"))
+            continue
+        gap = float(abs(m["D"][1] - u["D"][1]))
+        diff = [
+            float(1000.0 * ((u["D"][c] - fits[c]["k"] * u["D"][1]) - (m["D"][c] - fits[c]["k"] * m["D"][1])))
+            for c in RB
+        ]
+        tol = TOL_SAME if u["material"] == m["material"] else TOL
+        if not (math.isfinite(half[0]) and math.isfinite(half[2])):
+            verdict = "not comparable (slope uncertainty undefined)"
+        elif max(1000.0 * half[c] * gap for c in RB) > tol / 3.0:
+            verdict = "not comparable (gap too large for this slope)"
+        elif max(abs(d) for d in diff) <= tol:
+            verdict = f"agrees within {tol:.0f} (supports; does not clear the doubt alone)"
+        else:
+            verdict = "disagrees"
+        say(f"  {u['frame']} | {u['obj'][:36]} | {u['D'][1]:.2f} vs {m['obj'][:24]} | gap {gap:.2f} | "
+            f"{diff[0]:+4.0f} {diff[1]:+4.0f} mD | {verdict}")
+        report["uncertain"].append(dict(frame=u["frame"], obj=u["obj"], vs=m["obj"], gap=gap,
+                                        diff=diff, verdict=verdict))
+
+
+def report_light_only(cee, fits, final, report, say):
+    say("\nC rows (light only, never fitted): fit / final residual from the frame's line, mD "
+        "(+B = more blue-record density = bluer light)")
+    for r in sorted(cee, key=lambda r: (r["frame"], r["D"][1])):
+        if r["frame"] not in fits[0]["offs"]:
+            continue
+        fitted, left = frame_residuals(r, fits, final)
+        say(f"  {r['frame']} | {r['obj'][:36]} | {r['D'][1]:.2f} | "
+            f"fit {fitted[0]:+5.0f} {fitted[1]:+5.0f} | final {left[0]:+5.0f} {left[1]:+5.0f}")
+        report["C"].append(dict(frame=r["frame"], obj=r["obj"], resid=fitted, resid_final=left))
+
+
+# ---- the command ----
+
+
+def numbers(text):
+    return [float(v) for v in text.split(",")]
+
+
+def parse_matrix3x3(text, name="--matrix"):
+    vals = numbers(text)
+    if len(vals) != 9:
+        raise ValueError(f"{name} requires 9 comma-separated values (got {len(vals)})")
+    for i, v in enumerate(vals):
+        require_finite(v, f"{name}[{i}]")
+    return np.array(vals, dtype=np.float64).reshape(3, 3)
+
+
+def parse_args(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("picks")
     ap.add_argument("--flare", default="0,0,0")
@@ -916,886 +1180,135 @@ def main(argv=None):
     ap.add_argument("--basis", default=None,
                     help="processing basis label/JSON recorded in the reproducibility manifest")
     ap.add_argument("--json", help="write the full strict-JSON result here")
-    a = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def parse_processing(a) -> Processing:
+    return Processing(
+        flare=numbers(a.flare),
+        floor=require_positive(a.floor, "--floor"),
+        input_gamma=require_positive(a.input_gamma, "--input-gamma"),
+        w=require_positive(a.w, "--w"),
+        matrix=parse_matrix3x3(a.matrix, "--matrix") if a.matrix else None,
+        color_matrix=parse_matrix3x3(a.color_matrix, "--color-matrix") if a.color_matrix else np.eye(3),
+        basis=a.basis,
+    )
+
+
+def parse_slopes(a):
+    """`--slopes` and `--prior`, as `fit_roll` takes them."""
+    slopes = prior = None
+    if a.slopes:
+        values = numbers(a.slopes)
+        if len(values) != 2:
+            raise ValueError("--slopes requires 2 comma-separated values: kR,kB")
+        slopes = {0: require_positive(values[0], "slopes.kR"), 2: require_positive(values[1], "slopes.kB")}
+    if a.prior:
+        values = numbers(a.prior)
+        if len(values) not in (2, 3):
+            raise ValueError("--prior requires kR,kB[,sd]")
+        k0 = {0: require_positive(values[0], "prior.kR"), 2: require_positive(values[1], "prior.kB")}
+        prior = (k0, require_positive(values[2] if len(values) > 2 else 0.05, "prior.sd"))
+    return slopes, prior
+
+
+def check_choices(a, meta):
+    """The options that depend on each other or on the picks."""
+    if a.base_frame and a.base_frame not in meta:
+        raise ValueError(f"--base-frame {a.base_frame!r} not found in picks frames")
+    if a.soft_toe is not None:
+        if not a.base:
+            raise ValueError("--soft-toe requires --base R,G,B to anchor the unexposed film base")
+        p = require_positive(a.soft_toe, "--soft-toe")
+        if not (SOFT_TOE_P_RANGE[0] <= p <= SOFT_TOE_P_RANGE[1]):
+            raise ValueError(f"--soft-toe sharpness P must be in [0.5, 20.0] (got {p!r})")
+        if a.black_mode is not None and a.black_mode != "open_linear":
+            raise ValueError(
+                f"--soft-toe requires BlackMode=open_linear (got --black-mode {a.black_mode!r}); "
+                "combining soft-toe HDCurve with luminance_black or cineon_channel double-subtracts shadows"
+            )
+    lights = sorted({m["light"] for m in meta.values()})
+    if a.keep_light is not None and a.keep_light not in lights:
+        raise ValueError(f"--keep-light {a.keep_light!r} is not a light group of the picks "
+                         f"({', '.join(lights)})")
+
+
+def parse_target(a, proc: Processing, meta, black_mode, say) -> Target:
+    """`--green` and `--base`: where green goes."""
+    green = numbers(a.green or "1")
+    if len(green) not in (1, 2):
+        raise ValueError("--green takes den_G or den_G,s_G")
+    den_g = require_positive(green[0], "den_G")
+    gain = require_positive(a.input_gain, "--input-gain") if a.input_gain is not None else G_CINEON * den_g
+    d_base = None
+    if a.base:
+        if len(green) > 1:
+            raise ValueError("give s_G (--green den_G,s_G) or --base, not both")
+        base = numbers(a.base)
+        if len(base) != 3:
+            raise ValueError("--base requires 3 comma-separated R,G,B values")
+        d_base = proc.density(base) + proc.capture_density(meta[a.base_frame]["s"] if a.base_frame else 1.0)
+        s_g = anchor(d_base, den_g, gain)
+        say(f"\nanchor: film base D_G {float(d_base[1]):.3f} at code 95 (BlackMode={black_mode}) -> s_G {s_g:.5f}")
+    elif len(green) > 1:
+        s_g = require_finite(green[1], "s_G")
+    else:
+        raise ValueError("--green den_G needs s_G (den_G,s_G) or --base")
+    return Target(den_g=den_g, s_g=s_g, input_gain=gain, black_mode=black_mode, soft_toe_p=a.soft_toe, d_base=d_base)
+
+
+def main(argv=None):
+    a = parse_args(argv)
     try:
-        flare = validate_flare([float(v) for v in a.flare.split(",")])
-        floor = _require_pos_finite(a.floor, "--floor")
-        if floor >= 1.0:
-            raise ValueError(f"--floor must be < 1.0 (got {floor!r})")
-        input_gamma = _require_pos_finite(a.input_gamma, "--input-gamma")
-        w_ref = _require_pos_finite(a.w, "--w")
-        matrix = parse_matrix3x3(a.matrix, "--matrix") if a.matrix else None
-        color_matrix = (parse_matrix3x3(a.color_matrix, "--color-matrix")
-                        if a.color_matrix else np.eye(3, dtype=np.float64))
-        preset_slopes = None
-        if a.slopes:
-            sv = [float(v) for v in a.slopes.split(",")]
-            if len(sv) != 2:
-                raise ValueError("--slopes requires 2 comma-separated values: kR,kB")
-            preset_slopes = [_require_pos_finite(sv[0], "slopes.kR"),
-                             _require_pos_finite(sv[1], "slopes.kB")]
-        prior = None
-        if a.prior:
-            pv = [float(v) for v in a.prior.split(",")]
-            if len(pv) not in (2, 3):
-                raise ValueError("--prior requires kR,kB[,sd]")
-            k0_r = _require_pos_finite(pv[0], "prior.kR")
-            k0_b = _require_pos_finite(pv[1], "prior.kB")
-            sd0 = _require_pos_finite(pv[2] if len(pv) > 2 else 0.05, "prior.sd")
-            prior = ({0: k0_r, 2: k0_b}, sd0)
+        proc = parse_processing(a)
+        slopes, prior = parse_slopes(a)
         if a.input_gain is not None:
-            _require_pos_finite(a.input_gain, "--input-gain")
-        rows, meta = load(a.picks, flare, matrix, floor=floor, input_gamma=input_gamma)
-        if a.base_frame and a.base_frame not in meta:
-            raise ValueError(f"--base-frame {a.base_frame!r} not found in picks frames")
-        soft_toe_p = None
-        if a.soft_toe is not None:
-            if not a.base:
-                raise ValueError("--soft-toe requires --base R,G,B to anchor the unexposed film base")
-            soft_toe_p = _require_pos_finite(a.soft_toe, "--soft-toe")
-            if not (0.5 <= soft_toe_p <= 20.0):
-                raise ValueError(f"--soft-toe sharpness P must be in [0.5, 20.0] (got {soft_toe_p!r})")
-            if a.black_mode is not None and a.black_mode != "open_linear":
-                raise ValueError(
-                    f"--soft-toe requires BlackMode=open_linear (got --black-mode {a.black_mode!r}); "
-                    "combining soft-toe HDCurve with luminance_black or cineon_channel double-subtracts shadows"
-                )
-        lights = sorted({m["light"] for m in meta.values()})
-        if a.keep_light is not None and a.keep_light not in lights:
-            raise ValueError(f"--keep-light {a.keep_light!r} is not a light group of the picks "
-                             f"({', '.join(lights)})")
+            require_positive(a.input_gain, "--input-gain")
+        rows, meta = load(a.picks, proc)
+        check_choices(a, meta)
     except ValueError as exc:
         sys.exit(f"invalid parameter: {exc}")
+    # a soft toe is a curve under open_linear; otherwise the base is what black is measured from
+    black_mode = a.black_mode or ("luminance_black" if a.base and a.soft_toe is None else "open_linear")
 
-    if soft_toe_p is not None:
-        black_mode = "open_linear"
-    else:
-        black_mode = a.black_mode or ("luminance_black" if a.base else "open_linear")
-    mat_orig = rows["material"]
-    surf_orig = rows["uniform_surface"]
-    slope_orig = list(mat_orig) + list(surf_orig)
-    mat, unc, cee = list(mat_orig), list(rows["uncertain"]), list(rows["C"])
-    from_preset = preset_slopes is not None
-    prior_fallback = False
-
-    result = dict(
-        manifest=dict(
-            basis=a.basis,
-            matrix=(matrix.tolist() if matrix is not None else np.eye(3, dtype=np.float64).tolist()),
-            color_matrix=color_matrix.tolist(),
-            floor=floor,
-            gamma=input_gamma,
-            W=w_ref,
-            black_mode=black_mode,
-            soft_toe_p=soft_toe_p,
-            flare=[v / 65535.0 for v in flare],
-            flare_source=list(flare),
-        ),
-        slopes={},
-        checks=[],
-        frames={},
-        material=[],
-        uniform_surface=[],
-        residual_summary={},
-        uncertain=[],
-        C=[],
-        weak=[],
+    try:
+        fit = fit_roll(rows, meta, slopes=slopes, prior=prior, keep_light=a.keep_light, say=print)
+    except FitError as exc:
+        sys.exit(str(exc))
+    manifest = dict(
+        basis=proc.basis,
+        matrix=(np.eye(3) if proc.matrix is None else proc.matrix).tolist(),
+        color_matrix=proc.color_matrix.tolist(),
+        floor=proc.floor,
+        gamma=proc.input_gamma,
+        W=proc.w,
+        black_mode=black_mode,
+        soft_toe_p=a.soft_toe,
+        flare=[v / 65535.0 for v in proc.flare],
+        flare_source=list(proc.flare),
     )
-    P = print
-    n_mat, n_surf, n_unc = len(mat_orig), len(surf_orig), len(unc)
-    if from_preset and prior:
-        P("--prior ignored: --slopes fixes the slope")
+    if fit.k is not None:
+        manifest["keep_light"] = a.keep_light
+    result = dict(manifest=manifest, **fit.report)
 
-    k_fixed_map = {0: preset_slopes[0], 2: preset_slopes[1]} if from_preset else None
-    fixed_label = "preset" if from_preset else None
-
-    if not mat:
-        if not surf_orig:
-            if not (from_preset or prior) or not unc:
-                sys.exit("no material rows: give --slopes or --prior to fit offsets from the uncertain rows")
-            result["weak"].append("offsets from uncertain rows only")
-            if not from_preset:
-                # Uncertain rows NEVER set a slope, and this is prior_fallback (NOT from_preset!).
-                prior_fallback = True
-                fixed_label = "prior"
-                k_fixed_map = dict(prior[0])
-                result["weak"].append("slope is the prior's: no material rows")
-        elif unc:
-            result["weak"].append("offsets from uncertain rows only")
-
-    def _fit_all(k_map):
-        """Estimate pooled slope on `mat + surf_orig`, then refit neutral offsets
-        and surface intercepts separately at fixed `k` so `uniform_surface`
-        residuals/MAD scale never leak into neutral weights, SE, or shrinkage."""
-        out_f = {}
-        for c in (0, 2):
-            if k_map is not None:
-                k_use = float(k_map[c])
-                slope_scale = 1.0
-            else:
-                sf_joint = fit_channel(slope_orig, c, None)
-                k_use = float(sf_joint["k"])
-                slope_scale = float(sf_joint["scale"])
-            if mat:
-                mf = fit_channel(mat, c, k_use)
-                entry = dict(
-                    k=k_use,
-                    offs=mf["offs"],
-                    se=mf["se"],
-                    group_offs=dict(mf["group_offs"]),
-                    rw=mf["rw"],
-                    scale=float(mf["scale"]) if k_map is not None else slope_scale,
-                    neutral_scale=float(mf["scale"]),
-                )
-            else:
-                entry = dict(
-                    k=k_use,
-                    offs={},
-                    se={},
-                    group_offs={},
-                    rw=np.array([], dtype=np.float64),
-                    scale=slope_scale,
-                    neutral_scale=1.0,
-                )
-            if surf_orig:
-                sf_only = fit_channel(surf_orig, c, k_use)
-                entry["group_offs"].update(sf_only["group_offs"])
-                entry["surf_rw"] = sf_only["rw"]
-            else:
-                entry["surf_rw"] = np.array([], dtype=np.float64)
-            out_f[c] = entry
-        return out_f
-
-    try:
-        fits = _fit_all(k_fixed_map)
-    except (ValueError, ZeroDivisionError):
-        if not prior:
-            sys.exit("no frame or uniform_surface has two observations to carry a slope: give --slopes or --prior")
-        prior_fallback = True
-        fixed_label = "prior"
-        k_fixed_map = dict(prior[0])
-        fits = _fit_all(k_fixed_map)
-        result["weak"].append("slope is the prior's: no evidence in the picks")
-
-    surf_groups = sorted({intercept_group(r) for r in surf_orig})
-    count_line = f"material objects {n_mat} in {len({r['frame'] for r in mat_orig})} frames; "
-    if n_surf:
-        count_line += (
-            f"uniform_surface spots {n_surf} "
-            f"({len(surf_groups)} surface(s) in {len({r['frame'] for r in surf_orig})} frames); "
-        )
-    count_line += f"uncertain {n_unc}; C {len(cee)}"
-    P(count_line)
-    for w in result["weak"]:
-        P(f"WEAK: {w}")
-
-    # Step 5 informative-frame count is ALWAYS over true slope rows (`material` + `uniform_surface`), never `uncertain`.
-    carry = informative_frames(slope_orig, span=SPAN)
-    checked = checked_dg_range(slope_orig, span=SPAN)
-    result["checked_D_G"] = checked
-
-    half = {}
-    boot_info = {}
-    boot_text = {}
-    for c in (0, 2):
-        f = fits[c]
-        if from_preset:
-            lo = hi = float(f["k"])
-            binfo = dict(
-                lo=lo, hi=hi, valid_frac=1.0, failed_frac=0.0,
-                n_informative=len(carry), data_se=0.0,
-                boot_reason=None, data_se_reason=None,
-            )
-            half[c] = 0.0
-        elif prior_fallback:
-            lo = hi = float("nan")
-            binfo = dict(
-                lo=lo, hi=hi, valid_frac=0.0, failed_frac=1.0,
-                n_informative=len(carry), data_se=float("inf"),
-                boot_reason="prior fallback: no multi-observation slope groups",
-                data_se_reason="prior fallback: no slope evidence",
-            )
-            half[c] = float("nan")
+    if fit.k is not None and (a.green or a.base):
+        if fit.search_again:
+            print("\nNamiColor: not printed: search the frames listed under STEP 1 NOT DONE again, then refit")
         else:
-            binfo = bootstrap(slope_orig, c)
-            lo, hi = binfo["lo"], binfo["hi"]
-            half[c] = (hi - lo) / 2.0 if math.isfinite(hi - lo) else float("nan")
-        boot_info[c] = binfo
-        boot90_json = [lo, hi] if (math.isfinite(lo) and math.isfinite(hi)) else None
-        data_se_json = float(binfo["data_se"]) if math.isfinite(binfo["data_se"]) else None
-        slope_source = "preset" if from_preset else ("prior" if prior_fallback else "roll")
-        slope_entry = dict(
-            k=float(f["k"]),
-            slope_source=slope_source,
-            boot90=boot90_json,
-            boot_valid_frac=float(binfo["valid_frac"]),
-            boot_failed_frac=float(binfo["failed_frac"]),
-            informative_frames=int(binfo["n_informative"]),
-            data_se=data_se_json,
-            scale=float(f["scale"]),
-            fixed=fixed_label,
-        )
-        if binfo["boot_reason"]:
-            slope_entry["boot_reason"] = binfo["boot_reason"]
-        if binfo["data_se_reason"]:
-            slope_entry["data_se_reason"] = binfo["data_se_reason"]
-        result["slopes"][NAME[c]] = slope_entry
-
-        boot_text[c] = (
-            (f"frame-bootstrap 90% {lo:.3f}-{hi:.3f}" if math.isfinite(hi - lo) else "frame-bootstrap undefined")
-            + f" (valid {100.0 * binfo['valid_frac']:.0f}%, informative {binfo['n_informative']})"
-        )
-
-    # Diagnostic cross-check when both material and uniform_surface carry slope evidence
-    if mat_orig and surf_orig:
-        inf_mat = informative_frames(mat_orig, span=SPAN)
-        inf_surf = informative_frames(surf_orig, span=SPAN)
-        for c in (0, 2):
             try:
-                k_mat = float(fit_channel(mat_orig, c)["k"])
-                k_surf = float(fit_channel(surf_orig, c)["k"])
-            except (ValueError, ZeroDivisionError):
-                continue
-            bdiff = bootstrap_basis_diff(mat_orig, surf_orig, c, len(inf_mat), len(inf_surf))
-            diff_boot90 = (
-                [bdiff["lo"], bdiff["hi"]]
-                if (math.isfinite(bdiff["lo"]) and math.isfinite(bdiff["hi"]))
-                else None
-            )
-            bb_entry = dict(
-                material=k_mat,
-                uniform_surface=k_surf,
-                diff=float(k_surf - k_mat),
-                diff_boot90=diff_boot90,
-                diff_boot_valid_frac=float(bdiff["valid_frac"]),
-                material_informative_frames=len(inf_mat),
-                uniform_surface_informative_frames=len(inf_surf),
-            )
-            if bdiff["reason"]:
-                bb_entry["diff_boot_reason"] = bdiff["reason"]
-            result["slopes"][NAME[c]]["by_basis"] = bb_entry
-            ci_s = f" (diff 90% {bdiff['lo']:+.3f}..{bdiff['hi']:+.3f})" if diff_boot90 else ""
-            P(f"  slope by basis {NAME[c]}: material {k_mat:.3f} ({len(inf_mat)} inf) "
-              f"vs uniform_surface {k_surf:.3f} ({len(inf_surf)} inf){ci_s}")
-            if len(inf_mat) >= 1 and len(inf_surf) >= 1 and abs(k_surf - k_mat) > 0.08:
-                msg = (
-                    f"k_{NAME[c]} disagrees between material ({k_mat:.3f}) and "
-                    f"uniform_surface ({k_surf:.3f}){ci_s}: check for saturated-surface crosstalk "
-                    "or mixed illuminant on shaded surfaces"
-                )
-                P(f"WARNING: {msg}")
-                result["weak"].append(msg)
+                target = parse_target(a, proc, meta, black_mode, print)
+            except ValueError as exc:
+                sys.exit(f"invalid fold parameter: {exc}")
+            captures = {f: m["s"] for f, m in meta.items()}
+            folded = fold(fit.k, fit.offsets, captures, proc, target, rows=rows, say=print)
+            for f, settings in folded.frames.items():
+                result["frames"][f].update(settings)
+            result["weak"] += folded.weak
+            result["no_offset"] = folded.no_offset
 
-    # Step 5: is the slope set? (Always evaluated unless --slopes preset was given!)
-    reasons = []
-    if not from_preset:
-        if not slope_orig:
-            reasons.append("no material rows")
-        elif len(carry) < 3:
-            reasons.append(f"only {len(carry)} frame(s) with slope evidence at two levels {SPAN} D_G apart")
-        if not prior_fallback:
-            for c in (0, 2):
-                if boot_info[c]["valid_frac"] < MIN_BOOT_VALID_FRAC:
-                    reasons.append(
-                        f"k_{NAME[c]} bootstrap had only {100.0 * boot_info[c]['valid_frac']:.0f}% valid resamples"
-                    )
-                k = fits[c]["k"]
-                tol = max(half[c], 0.02) if math.isfinite(half[c]) else 0.02
-                movers = []
-                for fr in sorted({r["frame"] for r in slope_orig}):
-                    try:
-                        kf = fit_channel([r for r in slope_orig if r["frame"] != fr], c)["k"]
-                    except (ValueError, ZeroDivisionError):
-                        continue
-                    if abs(kf - k) > tol:
-                        movers.append(f"{fr} ({kf:.3f})")
-                if movers:
-                    reasons.append(f"k_{NAME[c]} {k:.3f} moves without " + ", ".join(movers))
-                side = {"low": set(), "high": set()}
-                for u in unc:
-                    far = [m for m in mat_orig if m["frame"] == u["frame"] and abs(m["D"][1] - u["D"][1]) >= SPAN]
-                    if not far:
-                        continue
-                    m = max(far, key=lambda m: abs(m["D"][1] - u["D"][1]))
-                    gap = u["D"][1] - m["D"][1]
-                    miss = 1000.0 * ((u["D"][c] - m["D"][c]) - k * gap)
-                    if abs(miss) > TOL:
-                        side["low" if miss / gap < 0 else "high"].add(u["frame"])
-                for s_dir, o_dir in (("low", "high"), ("high", "low")):
-                    if len(side[s_dir]) >= 3 and not side[o_dir]:
-                        reasons.append(f"uncertain rows in {len(side[s_dir])} frames imply k_{NAME[c]} "
-                                       f"{s_dir}er ({', '.join(sorted(side[s_dir]))})")
-    # A slope the roll does not set is not a value to read or to fit with: it is
-    # shown as what the roll alone gives, and stands in for nothing below.
-    for c in (0, 2):
-        f = fits[c]
-        if from_preset:
-            P(f"k_{NAME[c]} {f['k']:.3f}  (preset); robust scale {f['scale']:.2f}")
-        elif prior_fallback:
-            P(f"k_{NAME[c]} {f['k']:.3f}  (prior fallback); robust scale {f['scale']:.2f}")
-        elif reasons:
-            P(f"k_{NAME[c]} not set; the roll alone gives {f['k']:.3f}  {boot_text[c]}")
-        else:
-            P(f"k_{NAME[c]} {f['k']:.3f}  {boot_text[c]}; robust scale {f['scale']:.2f}")
-    if not from_preset:
-        P("slope " + ("NOT SET: " + "; ".join(reasons) + ". Take it from a preset (--slopes) "
-                      "and fit offsets only, or give --prior." if reasons else "SET"))
-    result["checks"] = reasons
-    unset = bool(reasons) and not prior
-    if unset:
-        for c in (0, 2):
-            result["slopes"][NAME[c]].update(k=None, roll_k=float(fits[c]["k"]), slope_source="unset")
-
-    # Search gate: never bypassed by prior_fallback!
-    research = []
-    if reasons and len(meta) > 1:
-        multi_surf_frames = {
-            g[1] for g in surf_groups
-            if sum(intercept_group(r) == g for r in surf_orig) >= 2
-        }
-        with_evidence = {r["frame"] for r in mat_orig} | multi_surf_frames
-        research = sorted(f for f in meta if f not in with_evidence and meta[f]["searches"] < 2)
-    result["search_again"] = research
-    if research:
-        P(f"STEP 1 NOT DONE: the slope is not set and {len(research)} frame(s) without material "
-          f"or uniform_surface slope evidence were searched once: {', '.join(research)}. Search each "
-          "again for a light and a dark neutral (or a shaded uniform low-saturation surface) under "
-          'one light, set its "searches" to 2 (with or without new squares), and refit before using --prior')
-
-    if prior and not from_preset:
-        k0, sd0 = prior
-        kp_map = {}
-        for c in (0, 2):
-            se = boot_info[c]["data_se"]
-            kd = fits[c]["k"]
-            inv_data = 0.0 if not math.isfinite(se) else 1.0 / (se ** 2)
-            inv_prior = 1.0 / (sd0 ** 2)
-            kp = (kd * inv_data + k0[c] * inv_prior) / (inv_data + inv_prior)
-            post_sd = 1.0 / math.sqrt(inv_data + inv_prior)
-            se_json = float(se) if math.isfinite(se) else None
-            if reasons:
-                kp_map[c] = kp
-                half[c] = 1.645 * post_sd
-                src_label = "prior" if (prior_fallback or not math.isfinite(se)) else "prior_posterior"
-                result["slopes"][NAME[c]].update(
-                    k=float(kp),
-                    roll_k=float(kd) if not prior_fallback else None,
-                    slope_source=src_label,
-                    prior=float(k0[c]),
-                    prior_sd=float(sd0),
-                    data_se=se_json,
-                    posterior=float(kp),
-                    posterior_sd=float(post_sd),
-                    posterior_applied=True,
-                )
-                if prior_fallback or not math.isfinite(se):
-                    P(f"k_{NAME[c]} {kp:.3f} from prior {k0[c]:.3f} (sd {sd0:.3f}; data_se undefined); "
-                      f"offsets refitted with it")
-                else:
-                    P(f"k_{NAME[c]} {kp:.3f} from the prior {k0[c]:.3f} (sd {sd0:.3f}) and the roll's "
-                      f"{kd:.3f} (sd {se:.3f}); offsets refitted with it")
-            else:
-                result["slopes"][NAME[c]].update(
-                    slope_source="roll",
-                    prior=float(k0[c]),
-                    prior_sd=float(sd0),
-                    data_se=se_json,
-                    posterior_comparison=float(kp),
-                    posterior_sd=float(post_sd),
-                    posterior_applied=False,
-                )
-                P(f"k_{NAME[c]} kept from the roll; the prior {k0[c]:.3f} is "
-                  f"{abs(kd - k0[c]) / math.hypot(se, sd0):.1f} sd away")
-        if reasons:
-            fits = _fit_all(kp_map)
-
-    if checked and not unset:
-        P(f"slope checked over D_G {checked[0]:.2f}-{checked[1]:.2f} "
-          f"(frames {', '.join(carry)}); outside it the line is extrapolated")
-
-    # Step 4: nonlinearity check strictly on true slope rows (`material` + `uniform_surface`),
-    # with sparse-roll and rank-deficiency guards.
-    span = max(r["D"][1] for r in slope_orig) - min(r["D"][1] for r in slope_orig) if slope_orig else 0.0
-    result["curvature"] = {}
-    for c in (0, 2):
-        r0 = curvature(slope_orig, c, [0.0, 0.0, 0.0]) if span >= SPAN_CURV else None
-        if r0 is None:
-            reason = (
-                "no true material or uniform_surface rows"
-                if not slope_orig
-                else (
-                    f"span {span:.2f} D_G < {SPAN_CURV}"
-                    if span < SPAN_CURV
-                    else "insufficient multi-object or full-rank quadratic support"
-                )
-            )
-            result["curvature"][NAME[c]] = dict(tested=False, reason=reason)
-            P(f"axis {NAME[c]}: not tested ({reason})")
-            continue
-        _, q, se = r0
-        bent = bool((se > 0.0 and abs(q) > 2.5 * se) or (se == 0.0 and abs(q) > 1e-3))
-        entry = dict(tested=True, q=float(q), se=float(se), bent=bent)
-        if bent:
-            entry["warning"] = "nonlinearity"
-            entry["possible_causes"] = list(NONLINEARITY_CAUSES)
-            entry["flare_caveat"] = FLARE_CAVEAT
-            s_eq = straighten(slope_orig, c)
-            if s_eq:
-                entry["equiv_additive_offset"] = float(s_eq[0])
-                entry["equiv_k"] = float(s_eq[1])
-            line = (
-                f"WARNING: axis {NAME[c]} nonlinearity detected (q {q:+.3f} +- {se:.3f}) — "
-                f"possible causes: {', '.join(NONLINEARITY_CAUSES)}. {FLARE_CAVEAT}"
-            )
-            if s_eq:
-                line += f" (diagnostic equiv. additive offset ~{s_eq[0]:.1f}, k~{s_eq[1]:.3f})"
-        else:
-            line = f"axis {NAME[c]}: q {q:+.3f} +- {se:.3f}  linear within tolerance"
-        result["curvature"][NAME[c]] = entry
-        P(line)
-
-    def write_json():
-        if a.json:
-            with open(a.json, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(result, indent=1, allow_nan=False))
-
-    if unset:
-        P("\nrows (no fit): frame | basis | object | D_G")
-        for basis, rs in (("material", mat_orig), ("uniform_surface", surf_orig), ("uncertain", unc)):
-            for r in sorted(rs, key=lambda r: (r["frame"], r["D"][1])):
-                P(f"  {r['frame']} | {basis} | {r['obj'][:36]} | {r['D'][1]:.2f}")
-                if basis == "material":
-                    result["material"].append(dict(frame=r["frame"], obj=r["obj"], material=r["material"],
-                                                   D_G=float(r["D"][1])))
-                elif basis == "uniform_surface":
-                    result["uniform_surface"].append(dict(
-                        frame=r["frame"], obj=r["obj"], material=r["material"],
-                        level=r.get("level"), D_G=float(r["D"][1]),
-                    ))
-        for fr in sorted(meta):
-            result["frames"][fr] = dict(light=meta[fr]["light"], s=meta[fr]["s"],
-                                        notes=["slope not set: no offset"])
-        P("\noffsets, residuals, uncertain-row comparisons and NamiColor all depend on the slope: "
-          "not printed. Rerun with --slopes or --prior"
-          + (" after the second search" if research else ""))
-        write_json()
-        return
-
-    # Uncertain-only frames get their own weak offset at the roll's slope
-    lone = sorted({u["frame"] for u in unc} - set(fits[0]["offs"]))
-    if lone:
-        miss = []
-        for u in unc:
-            same = [m for m in mat if m["frame"] == u["frame"]]
-            if same:
-                m = min(same, key=lambda m: abs(m["D"][1] - u["D"][1]))
-                miss += [(u["D"][c] - m["D"][c]) - fits[c]["k"] * (u["D"][1] - m["D"][1]) for c in (0, 2)]
-        doubt = max(TOL / 1000.0, math.sqrt(float(np.mean(np.square(miss)))) if miss else 0.0)
-        result["uncertain_doubt"] = float(doubt)
-        P(f"frames with uncertain rows only ({', '.join(lone)}): own offsets, se includes "
-          f"{1000 * doubt:.0f} mD for the material")
-        for c in (0, 2):
-            fu = fit_channel([u for u in unc if u["frame"] in lone], c, fits[c]["k"])
-            for f in lone:
-                fits[c]["offs"][f] = fu["offs"][f]
-                fits[c]["se"][f] = math.hypot(fu["se"][f], doubt)
-
-    # Step 6: shrinkage
-    try:
-        sh = shrink(fits, meta, set(fits[0]["offs"]), keep=a.keep_light)
-    except ValueError as exc:
-        sys.exit(f"--keep-light: {exc}")
-    result["manifest"]["keep_light"] = a.keep_light
-    P("\nframe | light | offset R, B fit -> final (mD) | vs median of the rest of its light R, B (mD)"
-      " | lam R, B | note")
-    for fr in sorted(meta):
-        o = sh[fr]
-        notes = [o.get("note", "")]
-        if fr in fits[0]["offs"]:
-            objs = [r for r in (unc if fr in lone else mat) if r["frame"] == fr]
-            if len(objs) == 1:
-                notes.append("weak: one object sets its offset")
-            if not n_mat or fr in lone:
-                notes.append("weak: uncertain rows only")
-            elif checked and objs and min(r["D"][1] for r in objs) > checked[1]:
-                notes.append("weak: neutrals only above the checked D_G range")
-        dev = " ".join(f"{1000 * v:+4.0f}" for v in o["dev"]) if "dev" in o else "   -    -"
-        if "R" in o:
-            fit_s = " ".join(f"{1000 * o[ch]['fit']:+.0f}" if "fit" in o[ch] else "   -" for ch in "RB")
-            P(f"{fr} | {o['light']} | {fit_s} -> {1000 * o['R']['final']:+.0f} {1000 * o['B']['final']:+.0f}"
-              f" | {dev} | {o['R']['lam']:.2f} {o['B']['lam']:.2f} | " + "; ".join(n for n in notes if n))
-        else:
-            P(f"{fr} | {o['light']} | - | - | - | " + "; ".join(n for n in notes if n))
-        result["frames"][fr] = dict(o, s=meta[fr]["s"], notes=[n for n in notes if n])
-
-    def resid_fit(r, c):
-        return 1000.0 * (r["D"][c] - fits[c]["k"] * r["D"][1] - fits[c]["offs"][r["frame"]])
-
-    def resid_final(r, c):
-        return 1000.0 * (r["D"][c] - fits[c]["k"] * r["D"][1] - sh[r["frame"]][NAME[c]]["final"])
-
-    P("\nmaterial rows: frame | object | D_G | fit resid R, B (mD) | final resid R, B (mD) | robust weight R, B")
-    fit_res_all = {0: [], 2: []}
-    final_res_all = {0: [], 2: []}
-    for i, r in sorted(enumerate(mat), key=lambda t: (t[1]["frame"], t[1]["D"][1])):
-        w = [float(fits[c]["rw"][i]) for c in (0, 2)]
-        rf = [float(resid_fit(r, 0)), float(resid_fit(r, 2))]
-        rn = [float(resid_final(r, 0)), float(resid_final(r, 2))]
-        recorded = "as_recorded" in sh[r["frame"]]
-        fit_res_all[0].append(rf[0])
-        fit_res_all[2].append(rf[1])
-        if not recorded:
-            final_res_all[0].append(rn[0])
-            final_res_all[2].append(rn[1])
-        result["material"].append(dict(
-            frame=r["frame"], obj=r["obj"], material=r["material"],
-            D_G=float(r["D"][1]), resid_fit=rf, resid_final=rn, rw=w,
-        ))
-        P(f"  {r['frame']} | {r['obj'][:36]:<36} | {r['D'][1]:.2f} | "
-          f"{rf[0]:+5.0f} {rf[1]:+5.0f} | {rn[0]:+5.0f} {rn[1]:+5.0f} | "
-          f"{w[0]:.2f} {w[1]:.2f}" + ("  <- low weight" if min(w) < 0.3 else "")
-          + ("  <- final shows the scene light" if recorded else ""))
-
-    if fit_res_all[0]:
-        result["residual_summary"] = {
-            NAME[c]: dict(
-                fit_rms_mD=float(math.sqrt(np.mean(np.square(fit_res_all[c])))),
-                fit_max_abs_mD=float(np.max(np.abs(fit_res_all[c]))),
-            )
-            for c in (0, 2)
-        }
-        rs = result["residual_summary"]
-        line = f"residual RMS (mD): fit R {rs['R']['fit_rms_mD']:.1f}, B {rs['B']['fit_rms_mD']:.1f}"
-        if final_res_all[0]:
-            for c in (0, 2):
-                rs[NAME[c]].update(
-                    final_rms_mD=float(math.sqrt(np.mean(np.square(final_res_all[c])))),
-                    final_max_abs_mD=float(np.max(np.abs(final_res_all[c]))),
-                )
-            line += (f" | post-shrinkage final R {rs['R']['final_rms_mD']:.1f}, "
-                     f"B {rs['B']['final_rms_mD']:.1f}")
-        left_out = len(fit_res_all[0]) - len(final_res_all[0])
-        if left_out:
-            line += f" ({left_out} row(s) of frames rendered as recorded left out of the final)"
-        P(line)
-
-    if surf_orig:
-        P("\nuniform_surface rows (slope only, per-surface intercept): "
-          "frame | surface | level | D_G | fit resid R, B (mD) | robust weight R, B")
-        surf_res = {0: [], 2: []}
-        for i, r in sorted(enumerate(surf_orig), key=lambda t: (t[1]["frame"], t[1]["obj"], t[1]["D"][1])):
-            g_key = intercept_group(r)
-            rf = [
-                float(1000.0 * (r["D"][c] - fits[c]["k"] * r["D"][1] - fits[c]["group_offs"][g_key]))
-                for c in (0, 2)
-            ]
-            w = [float(fits[c]["surf_rw"][i]) for c in (0, 2)]
-            surf_res[0].append(rf[0])
-            surf_res[2].append(rf[1])
-            result["uniform_surface"].append(dict(
-                frame=r["frame"], obj=r["obj"], material=r["material"],
-                level=r.get("level"), D_G=float(r["D"][1]), resid_fit=rf, rw=w,
-            ))
-            lvl = str(r.get("level") or "")[:12]
-            P(f"  {r['frame']} | {r['obj'][:28]:<28} | {lvl:<12} | {r['D'][1]:.2f} | "
-              f"{rf[0]:+5.0f} {rf[1]:+5.0f} | {w[0]:.2f} {w[1]:.2f}"
-              + ("  <- low weight" if min(w) < 0.3 else ""))
-        result["uniform_surface_residual_summary"] = {
-            NAME[c]: dict(
-                fit_rms_mD=float(math.sqrt(np.mean(np.square(surf_res[c])))),
-                fit_max_abs_mD=float(np.max(np.abs(surf_res[c]))),
-            )
-            for c in (0, 2)
-        }
-        srs = result["uniform_surface_residual_summary"]
-        P(f"uniform_surface residual RMS (mD): fit R {srs['R']['fit_rms_mD']:.1f}, "
-          f"B {srs['B']['fit_rms_mD']:.1f}")
-
-    P("\nuncertain rows vs the closest material row of the frame (fit-free):")
-    for u in sorted(unc, key=lambda r: (r["frame"], r["D"][1])):
-        same = [m for m in mat if m["frame"] == u["frame"]]
-        if not same:
-            P(f"  {u['frame']} | {u['obj'][:36]} | {u['D'][1]:.2f} | no material row in the frame")
-            result["uncertain"].append(dict(frame=u["frame"], obj=u["obj"], verdict="no material row"))
-            continue
-        m = min(same, key=lambda m: abs(m["D"][1] - u["D"][1]))
-        gap = float(abs(m["D"][1] - u["D"][1]))
-        diff = [
-            float(1000.0 * ((u["D"][c] - fits[c]["k"] * u["D"][1]) - (m["D"][c] - fits[c]["k"] * m["D"][1])))
-            for c in (0, 2)
-        ]
-        tol = TOL_SAME if u["material"] == m["material"] else TOL
-        if not (math.isfinite(half[0]) and math.isfinite(half[2])):
-            verdict = "not comparable (slope uncertainty undefined)"
-        else:
-            err = [1000.0 * half[c] * gap for c in (0, 2)]
-            if max(err) > tol / 3.0:
-                verdict = "not comparable (gap too large for this slope)"
-            elif max(abs(d) for d in diff) <= tol:
-                verdict = f"agrees within {tol:.0f} (supports; does not clear the doubt alone)"
-            else:
-                verdict = "disagrees"
-        P(f"  {u['frame']} | {u['obj'][:36]} | {u['D'][1]:.2f} vs {m['obj'][:24]} | gap {gap:.2f} | "
-          f"{diff[0]:+4.0f} {diff[1]:+4.0f} mD | {verdict}")
-        result["uncertain"].append(dict(frame=u["frame"], obj=u["obj"], vs=m["obj"], gap=gap,
-                                        diff=diff, verdict=verdict))
-
-    if cee:
-        P("\nC rows (light only, never fitted): fit / final residual from the frame's line, mD "
-          "(+B = more blue-record density = bluer light)")
-        for r in sorted(cee, key=lambda r: (r["frame"], r["D"][1])):
-            if r["frame"] in fits[0]["offs"]:
-                rf = [float(resid_fit(r, 0)), float(resid_fit(r, 2))]
-                rn = [float(resid_final(r, 0)), float(resid_final(r, 2))]
-                P(f"  {r['frame']} | {r['obj'][:36]} | {r['D'][1]:.2f} | "
-                  f"fit {rf[0]:+5.0f} {rf[1]:+5.0f} | final {rn[0]:+5.0f} {rn[1]:+5.0f}")
-                result["C"].append(dict(frame=r["frame"], obj=r["obj"], resid=rf, resid_final=rn))
-
-    # Step 7: fold into upgraded physical NamiColor
-    fold = a.green or a.base
-    if fold and research:
-        P("\nNamiColor: not printed: search the frames listed under STEP 1 NOT DONE again, then refit")
-    elif fold:
-        d_base_vec = None
-        try:
-            gv = [float(v) for v in (a.green or "1").split(",")]
-            if len(gv) not in (1, 2):
-                raise ValueError("--green takes den_G or den_G,s_G")
-            den_g = _require_pos_finite(gv[0], "den_G")
-            g = _require_pos_finite(a.input_gain, "--input-gain") if a.input_gain is not None else G_CINEON * den_g
-            base_term = 1.0 - g * math.log10(16.0)
-            if a.base:
-                if len(gv) > 1:
-                    raise ValueError("give s_G (--green den_G,s_G) or --base, not both")
-                base_rgb = [float(v) for v in a.base.split(",")]
-                if len(base_rgb) != 3:
-                    raise ValueError("--base requires 3 comma-separated R,G,B values")
-                s_base = meta[a.base_frame]["s"] if a.base_frame else 1.0
-                d_base_vec = (
-                    scan_density(base_rgb, flare, matrix, floor=floor, input_gamma=input_gamma)
-                    + exposure_comp_density(s_base, matrix)
-                )
-                d_base = float(d_base_vec[1])
-                s_g = 95.0 / 1023.0 * den_g - base_term - g * d_base
-                P(f"\nanchor: film base D_G {d_base:.3f} at code 95 (BlackMode={black_mode}) -> s_G {s_g:.5f}")
-            elif len(gv) > 1:
-                s_g = _require_finite(gv[1], "s_G")
-            else:
-                raise ValueError("--green den_G needs s_G (den_G,s_G) or --base")
-        except ValueError as exc:
-            sys.exit(f"invalid fold parameter: {exc}")
-
-        d_black = (95.0 / 1023.0 * den_g - base_term - s_g) / g  # D_G at code 95
-        low = [r for r in mat_orig + rows["uncertain"] if r["D"][1] < d_black]
-        if low:
-            if soft_toe_p is not None:
-                effect = (
-                    "fall below the --base soft-toe anchor and extrapolate steeply downward — "
-                    "verify --base is true unexposed rebate (not holder/vignetted border) "
-                    "and apply raw flat-field if copy-light falloff is present"
-                )
-            elif black_mode == "cineon_channel":
-                effect = "decode below zero per channel and exposure clamps them with shadow hue shifts"
-            elif black_mode == "luminance_black":
-                effect = "fall below the green code-95 anchor (may crush to black if Y <= c0)"
-            else:
-                effect = "sit below code 95 (strictly positive in open_linear, check shadow placement)"
-            P(f"WARNING: {len(low)} neutral row(s) thinner than D_G {d_black:.3f}, the density this "
-              f"anchor puts at code 95: they {effect} ("
-              + ", ".join(f"{r['frame']}:{r['obj']}" for r in low[:6]) + ")")
-        if soft_toe_p is not None and d_base_vec is not None:
-            sub_ch = [
-                f"{r['frame']}:{r['obj']}({NAME[c]})"
-                for r in mat_orig + surf_orig + rows["uncertain"]
-                for c in (0, 2)
-                if r["D"][c] <= float(d_base_vec[c])
-            ]
-            if sub_ch:
-                msg = (
-                    f"{len(sub_ch)} sample(s) are at or below --base in R/B ({', '.join(sub_ch[:6])}): "
-                    "verify --base is true unexposed film base and check for copy-light vignetting"
-                )
-                P(f"WARNING: {msg}")
-                result["weak"].append(msg)
-        e = 1023.0 / 300.0 * g / den_g  # linear exponent per unit of film density
-        P(f"\ntonal exponent e = {e:.2f} (linear light = 10^(e*D)); scene-linear "
-          f"is {1023.0 / 300.0 * G_CINEON:.2f} (Cineon, negative gamma 0.6)")
-        if abs(g / den_g / G_CINEON - 1.0) > 0.15:
-            P(f"WARNING: input gain / den_G = {g / den_g:.3f}, not {G_CINEON}: the positive is "
-              + ("steeper" if g / den_g > G_CINEON else "flatter")
-              + " than scene-linear; contrast belongs to the tone curve")
-        flare_norm = [float(v / 65535.0) for v in flare]
-        is_identity_mask = (matrix is None) or bool(np.allclose(matrix, np.eye(3, dtype=np.float64), atol=1e-9))
-        valid_matrix_basis = _is_valid_matrix_basis_json(a.basis, expected_gamma=input_gamma)
-        if not is_identity_mask and not valid_matrix_basis:
-            msg = (
-                "non-identity --matrix emitted without a valid JSON --basis (MatrixBasis matching "
-                f"input_gamma={input_gamma:g}): ART and art_mcp require matching MatrixBasis to apply a custom Matrix"
-            )
-            P(f"WARNING: {msg}")
-            result["weak"].append(msg)
-
-        P(f"NamiColor (BlackMode={black_mode}, input gain {g:.4f}, W {w_ref:.4f}, master gain and black 0, "
-          f"FitBase off; Flare " + ";".join(f"{v:.6g}" for v in flare_norm) + "):")
-        no_offset = [fr for fr in sorted(meta) if "R" not in sh[fr]]
-        result["no_offset"] = no_offset
-        for fr in sorted(meta):
-            o = sh[fr]
-            if "R" not in o:
-                continue
-            comp_vec = g * exposure_comp_density(meta[fr]["s"], matrix)
-            k = {0: fits[0]["k"], 1: 1.0, 2: fits[2]["k"]}
-            off = {0: o["R"]["final"], 1: 0.0, 2: o["B"]["final"]}
-            for c in range(3):
-                _require_pos_finite(k[c] * den_g, f"den[{NAME[c]}]")
-            gain = [float(1.0 - k[c] * den_g) for c in range(3)]
-            shift = [float(k[c] * (base_term + s_g) - base_term - g * off[c] + float(comp_vec[c])) for c in range(3)]
-
-            # Clean, strictly valid typed `edit_profile` payload (`adjustments.film_negative`)
-            # with explicit curve & matrix resets so applying over a calibrated profile is exact.
-            if soft_toe_p is not None:
-                st_curves, d_base_fr = build_soft_toe_curves(
-                    d_base_vec, g, gain, shift, comp_vec, soft_toe_p,
-                )
-                emitted_gain = [0.0, 0.0, 0.0]
-                emitted_shift = [0.0, 0.0, 0.0]
-            else:
-                st_curves = {"hd_curve_r": [], "hd_curve_g": [], "hd_curve_b": []}
-                d_base_fr = None
-                emitted_gain = gain
-                emitted_shift = shift
-            # Green is the fit's reference (slope 1, offset 0): its shift is where the film sits in the
-            # capture's range, the same for every channel, and goes to the master shift, which the engine
-            # adds to each channel's. Red and blue keep what they differ from it by: the colour.
-            master_shift = emitted_shift[1]
-            emitted_shift = [v - master_shift for v in emitted_shift]
-            if max(abs(v) for v in [master_shift, *emitted_shift]) > SHIFT_SPAN:
-                msg = (
-                    f"{fr}: NamiColor master shift {master_shift:.3f}, channel shifts "
-                    + ";".join(f"{v:.3f}" for v in emitted_shift)
-                    + f": outside what the sliders hold (+-{SHIFT_SPAN:g}). The film base is far down the "
-                    "capture's range; expose the scan more"
-                )
-                P(f"  WARNING: {msg}")
-                result["weak"].append(msg)
-
-            film_neg_payload = dict(
-                enabled=True,
-                film_type="negative",
-                input_gamma=float(input_gamma),
-                namicolor_input_gain=float(g),
-                namicolor_gain=emitted_gain,
-                namicolor_shift=emitted_shift,
-                namicolor_master_gain=0.0,
-                namicolor_master_shift=float(master_shift),
-                namicolor_black=[0.0, 0.0, 0.0],
-                namicolor_fit_base=False,
-                black_mode=black_mode,
-                cineon_reference_white=float(w_ref),
-                transmission_floor=float(floor),
-                flare=flare_norm,
-                color_matrix=[float(v) for v in color_matrix.reshape(-1)],
-                hd_curve_r=st_curves["hd_curve_r"],
-                hd_curve_g=st_curves["hd_curve_g"],
-                hd_curve_b=st_curves["hd_curve_b"],
-                matrix_preset="identity" if is_identity_mask else "custom",
-            )
-            if not is_identity_mask:
-                film_neg_payload["matrix"] = [float(v) for v in matrix.reshape(-1)]
-                if valid_matrix_basis:
-                    film_neg_payload["matrix_basis"] = a.basis
-
-            diag = dict(
-                gain=gain,
-                shift=shift,
-                s_G=float(s_g),
-                den_G=float(den_g),
-                exponent=float(e),
-            )
-            if soft_toe_p is not None:
-                diag["soft_toe_p"] = float(soft_toe_p)
-                diag["d_base_frame"] = d_base_fr
-                # Audit whether any neutral reference in this frame sits inside the soft-toe
-                # transition and gets shifted away from neutral by >0.15 EV.
-                toe_shifts = {}
-                fr_neutrals = [r for r in (mat if fr not in lone else unc) if r["frame"] == fr]
-                log16_val = math.log10(16.0)
-                den_arr = 1.0 - np.asarray(gain, dtype=np.float64)
-                sh_arr = np.asarray(shift, dtype=np.float64)
-                comp_d_fr = np.asarray(comp_vec, dtype=np.float64) / float(g)
-                for nr in fr_neutrals:
-                    d_raw_fr = np.asarray(nr["D"], dtype=np.float64) - comp_d_fr
-                    h_lin_nr = np.array([
-                        (
-                            1023.0 * ((1.0 + float(g) * (d_raw_fr[c] - log16_val) + sh_arr[c]) / den_arr[c])
-                            - 685.0
-                        ) / 300.0
-                        for c in range(3)
-                    ], dtype=np.float64)
-                    h_toe_nr = np.array([
-                        pchip_eval(
-                            [pt[0] for pt in st_curves[key]],
-                            [pt[1] for pt in st_curves[key]],
-                            float(d_raw_fr[c]),
-                        )
-                        for c, key in ((0, "hd_curve_r"), (1, "hd_curve_g"), (2, "hd_curve_b"))
-                    ], dtype=np.float64)
-                    dh_nr = h_toe_nr - h_lin_nr
-                    rg_ev = float((dh_nr[0] - dh_nr[1]) / math.log10(2.0))
-                    bg_ev = float((dh_nr[2] - dh_nr[1]) / math.log10(2.0))
-                    toe_shifts[nr["obj"]] = dict(
-                        d_above_base=[float(d_raw_fr[c] - d_base_fr[c]) for c in range(3)],
-                        rg_shift_ev=rg_ev,
-                        bg_shift_ev=bg_ev,
-                    )
-                    if max(abs(rg_ev), abs(bg_ev)) > 0.15:
-                        msg = (
-                            f"{fr}:{nr['obj']} sits inside the soft-toe transition "
-                            f"(R/G {rg_ev:+.2f} EV, B/G {bg_ev:+.2f} EV vs linear); "
-                            "verify neutral WB on a midtone reference"
-                        )
-                        P(f"  WARNING: {msg}")
-                        result["weak"].append(msg)
-                if toe_shifts:
-                    diag["toe_neutral_shifts_ev"] = toe_shifts
-            if d_base_vec is not None:
-                bcheck = evaluate_base_anchor(
-                    d_base_vec, g, gain, shift, comp_vec, color_matrix, w_ref, black_mode,
-                    hd_curves=st_curves if soft_toe_p is not None else None,
-                )
-                diag["base_anchor_check"] = bcheck
-                if black_mode == "luminance_black" and bcheck["predicted_Y_over_c0"] > 1.001:
-                    P(
-                        f"  WARNING: {fr} base does NOT decode to black under luminance_black "
-                        f"(predicted Y/c0 = {bcheck['predicted_Y_over_c0']:.3f} > 1.000, "
-                        f"lifted RGB/c0 = {[round(v, 3) for v in bcheck['e_lifted_over_c0']]}); "
-                        "verify converted base patch in ART"
-                    )
-
-            result["frames"][fr]["edit_profile"] = {
-                "adjustments": {
-                    "film_negative": film_neg_payload,
-                }
-            }
-            result["frames"][fr]["namicolor"] = dict(film_neg_payload)
-            result["frames"][fr]["diagnostics"] = diag
-            if soft_toe_p is not None:
-                P(f"  {fr}: BlackMode={black_mode}  soft-toe HDCurveR/G/B (p={soft_toe_p:.2f}, "
-                  f"{len(st_curves['hd_curve_g'])} knots/ch; linear Gain="
-                  + ";".join(f"{v:.5f}" for v in gain)
-                  + " Shift=" + ";".join(f"{v:.5f}" for v in shift) + " baked into curves)")
-            else:
-                P(f"  {fr}: BlackMode={black_mode}  NamiColorGain="
-                  + ";".join(f"{v:.5f}" for v in gain)
-                  + f"  NamiColorMasterShift={master_shift:.5f}"
-                  + "  NamiColorShift=" + ";".join(f"{v:.5f}" for v in emitted_shift))
-        if no_offset:
-            P(f"  no NamiColor for {len(no_offset)} frame(s) whose light group has no neutrals: "
-              + ", ".join(no_offset) + ". Find a neutral under that light, or apply the \"light as "
-              "recorded\" rule to the whole roll with --keep-light GROUP")
-
-    write_json()
+    if a.json:
+        with open(a.json, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(result, indent=1, allow_nan=False))
 
 
 if __name__ == "__main__":

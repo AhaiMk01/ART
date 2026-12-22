@@ -12,6 +12,8 @@ import sys
 import time
 from pathlib import Path
 
+import namicolor
+import namicolor_fold
 import numpy as np
 import pooled_fit
 
@@ -203,8 +205,10 @@ def score_holdouts(result, target_path, targets):
                     rows=[dict(row, status="split_fit_failed") for row in targets])
     m = result["manifest"]
     slopes = {ch: result["slopes"][ch]["k"] for ch in "RB"}
-    rows, _ = pooled_fit.load(target_path, m["flare_source"], np.array(m["matrix"]),
-                              m["floor"], m["gamma"])
+    proc = namicolor_fold.Processing(
+        flare=m["flare_source"], matrix=np.array(m["matrix"]), floor=m["floor"], input_gamma=m["gamma"]
+    )
+    rows, _ = pooled_fit.load(target_path, proc)
     measured = {(r["frame"], r["obj"]): r["D"] for r in rows["material"]}
     scored = []
     for target in targets:
@@ -341,7 +345,7 @@ def capture(config_path, output, repeats):
         "config": dict(fingerprint(snapshot), source_path=str(config_path)),
         "toolchain": {
             "python": sys.version, "numpy": np.__version__,
-            "pooled_fit": fingerprint(Path(pooled_fit.__file__).resolve()),
+            **{m.__name__: fingerprint(Path(m.__file__).resolve()) for m in (pooled_fit, namicolor_fold, namicolor)},
             "roll_regression": fingerprint(Path(__file__).resolve()),
         },
         "rolls": {},

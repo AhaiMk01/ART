@@ -7,21 +7,16 @@ against the NamiColor equation of reference.md: a neutral decodes to the
 same q in every channel.
 """
 
-import importlib.util
 import json
 import math
-from pathlib import Path
 
+import namicolor
+import namicolor_fold
+import numpy as np
+import pooled_fit as pf
 import pytest
 
 from art_mcp.schema import parse_adjustments
-
-np = pytest.importorskip("numpy")
-
-SCRIPT = Path(__file__).parents[1] / "skills/film-negative/scripts/pooled_fit.py"
-spec = importlib.util.spec_from_file_location("pooled_fit", SCRIPT)
-pf = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pf)
 
 K = {0: 0.8, 2: 1.05}
 DEN_G, S_G, GAIN = 1.0, -0.4, 0.5
@@ -248,7 +243,7 @@ def test_default_input_gain_decodes_at_cineon_spacing(tmp_path, capsys):
     for den_g in (1.0, 2.0):
         r = run(tmp_path, roll(tmp_path, offs), "--green", f"{den_g},{S_G}")
         nc = r["frames"]["00"]["namicolor"]
-        g = pf.G_CINEON * den_g
+        g = namicolor_fold.G_CINEON * den_g
         q = [
             (1 - g * math.log10(16 * 10 ** (-D)) + shift(nc, 1)) / (1 - nc["namicolor_gain"][1])
             for D in (1.0, 2.0)
@@ -276,7 +271,7 @@ def test_master_shift_places_the_film_and_channel_shifts_hold_the_colour(tmp_pat
     r = run(tmp_path, roll(tmp_path, offs), "--base", base_rgb)
     for f in offs:
         nc, total = r["frames"][f]["namicolor"], r["frames"][f]["diagnostics"]["shift"]
-        assert min(total) < -pf.SHIFT_SPAN
+        assert min(total) < -namicolor_fold.SHIFT_SPAN
         parse_adjustments(r["frames"][f]["edit_profile"]["adjustments"])
         assert [shift(nc, c) for c in range(3)] == pytest.approx(total, abs=1e-12)
     assert "WARNING" not in capsys.readouterr().out
@@ -299,7 +294,7 @@ def test_base_anchor_puts_the_film_base_at_cineon_black(tmp_path, capsys):
     nc = r["frames"]["00"]["namicolor"]
     parse_adjustments(r["frames"]["00"]["edit_profile"]["adjustments"])
     g = nc["namicolor_input_gain"]
-    assert g == pytest.approx(pf.G_CINEON) and nc["namicolor_fit_base"] is False
+    assert g == pytest.approx(namicolor_fold.G_CINEON) and nc["namicolor_fit_base"] is False
     q_g = (1 - g * math.log10(16 * 10 ** -0.35) + shift(nc, 1)) / (1 - nc["namicolor_gain"][1])
     assert 1023 * q_g == pytest.approx(95, abs=1e-6)
     assert "WARNING" not in capsys.readouterr().out
@@ -580,14 +575,14 @@ def test_soft_toe_emits_valid_hd_curves_and_suppresses_shadow_cast(tmp_path):
     curves = {}
     for ch, key in ((0, "hd_curve_r"), (1, "hd_curve_g"), (2, "hd_curve_b")):
         pts = nc[key]
-        assert len(pts) == len(pf.SOFT_TOE_OFFSETS_D) + 1
+        assert len(pts) == len(namicolor_fold.SOFT_TOE_OFFSETS_D) + 1
         ds = np.array([pt[0] for pt in pts])
         hs = np.array([pt[1] for pt in pts])
         assert ds[0] == pytest.approx(base_d[ch], abs=1e-9)
         assert np.all(np.diff(ds) > 0.0)
         assert np.all(np.diff(hs) > 0.0)
         # Bounded sub-base slope (<= 0.45 EV per 0.01 D)
-        end_slope_ev = float(pf.pchip_slopes(ds, hs)[0]) * 0.01 / math.log10(2.0)
+        end_slope_ev = float(namicolor.pchip_slopes(ds, hs)[0]) * 0.01 / math.log10(2.0)
         assert 0.0 < end_slope_ev <= 0.45
         curves[ch] = (ds, hs)
 
@@ -595,7 +590,7 @@ def test_soft_toe_emits_valid_hd_curves_and_suppresses_shadow_cast(tmp_path):
     bcheck = r_toe["frames"]["00"]["diagnostics"]["base_anchor_check"]
     assert bcheck["mode"] == "soft_toe_pchip"
     for ch in range(3):
-        h_pchip_base = pf.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch])
+        h_pchip_base = namicolor.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch])
         assert bcheck["h"][ch] == pytest.approx(h_pchip_base, abs=1e-9)
 
     # Midtone fidelity: at D_base + 0.75 D, exact PCHIP soft-toe matches open_linear within 0.002 dex
@@ -606,7 +601,7 @@ def test_soft_toe_emits_valid_hd_curves_and_suppresses_shadow_cast(tmp_path):
         d_mid = base_d[ch] + 0.75
         q_lin = (1.0 + g * (d_mid - log16) + shift(nc_lin, ch)) / (1.0 - nc_lin["namicolor_gain"][ch])
         h_lin = (1023.0 * q_lin - 685.0) / 300.0
-        h_toe = pf.pchip_eval(curves[ch][0], curves[ch][1], d_mid)
+        h_toe = namicolor.pchip_eval(curves[ch][0], curves[ch][1], d_mid)
         assert abs(h_toe - h_lin) < 0.002
 
     # Deep warm-indoor shadow (+0.06 G, +0.01 B above base): evaluated via exact PCHIP
@@ -617,15 +612,15 @@ def test_soft_toe_emits_valid_hd_curves_and_suppresses_shadow_cast(tmp_path):
     for ch in range(3):
         q_l = (1.0 + g * (d_sh[ch] - log16) + shift(nc_lin, ch)) / (1.0 - nc_lin["namicolor_gain"][ch])
         h_lin_sh.append((1023.0 * q_l - 685.0) / 300.0)
-        h_toe_sh.append(pf.pchip_eval(curves[ch][0], curves[ch][1], d_sh[ch]))
+        h_toe_sh.append(namicolor.pchip_eval(curves[ch][0], curves[ch][1], d_sh[ch]))
     bg_lin_ev = (h_lin_sh[2] - h_lin_sh[1]) / math.log10(2.0)
     bg_toe_ev = (h_toe_sh[2] - h_toe_sh[1]) / math.log10(2.0)
     assert bg_lin_ev - bg_toe_ev > 0.4
 
     # Sub-base grain noise (-0.01 D below base_d) extrapolates smoothly and boundedly
     for ch in range(3):
-        h_at_base = pf.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch])
-        h_below = pf.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch] - 0.01)
+        h_at_base = namicolor.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch])
+        h_below = namicolor.pchip_eval(curves[ch][0], curves[ch][1], base_d[ch] - 0.01)
         drop_ev = (h_at_base - h_below) / math.log10(2.0)
         assert 0.0 < drop_ev <= 0.45
 
