@@ -1,4 +1,4 @@
-"""Read-only capture evidence for a film scan or a roll, by stage.
+r"""Read-only capture evidence for a film scan or a roll, by stage.
 
 Per frame: TIFF code endpoints (file), how ART reads the input transfer,
 source squares and the density span of a known uniform reference, and on
@@ -9,9 +9,11 @@ its working profile, any other with its sidecar or ART's default.
 It runs on art-mcp's own modules, so use that project's environment, from
 `tools/art-mcp`:
 
-    uv run python skills/film-negative/scripts/preflight.py roll/ --file-region 240,180,5000,3300
-    uv run python skills/film-negative/scripts/preflight.py flat.tif --uniform-spot 3000,2000 --uniform-spot 400,400
-    uv run python skills/film-negative/scripts/preflight.py --all --converted --size 0 --report-json preflight.json
+    uv run --no-sync python skills/film-negative/scripts/preflight.py roll/ --file-region 240,180,5000,3300
+    uv run --no-sync python skills/film-negative/scripts/preflight.py flat.tif \
+        --uniform-spot 3000,2000 --uniform-spot 400,400
+    uv run --no-sync python skills/film-negative/scripts/preflight.py --all --converted --size 0 \
+        --report-json preflight.json
 
 Output is TOON on stdout, as art-axi prints. Exit 0, 1 (a frame failed) or 2
 (bad usage). See ../preflight.md for what each stage can and cannot show.

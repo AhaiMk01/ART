@@ -86,6 +86,10 @@ frame it gives:
 - `crop`: the candidate picture box in frame pixels, as `[Crop]` uses them, and
   `inset`, the width of its edge transition. `roll_items.py crop` moves every
   side in by that frame's own `inset`.
+- `clean`: where the frame's flat field corrects the light alone; null without a
+  flat field. Outside it, film that lay in the gate when the flat was shot (its
+  holes, its edge) is divided into the frame. No base square lies there and
+  `roll_items.py crop` stays inside; keep picks inside the orange lines too.
 - `from_roll`: box sides that were not visible in the frame and were placed by
   the picture size the roll shares. A magenta line on the sheet marks where the
   frame's own pair of edges disagrees with the box.
@@ -385,10 +389,13 @@ positive-domain tools.
   (ART warns when non-zero with Film Negative enabled). Scans (TIFF) have no
   pre-inversion vignetting path in ART.
 - **Raw flat-field from a base frame**: `[RAW] FlatFieldEnabled=true`,
-  `FlatFieldFile=<raw>`, where the raw is a frame of plain film base (unexposed
-  frame/leader) or empty backlight shot on the same rig in the same session.
-  Measure `--base` on the flat-fielded frame and avoid sprocket holes in the
-  flat frame. Adding a flat after a fit shifts each channel by
+  `FlatFieldFile=<raw>`, where the raw is the bare light without film, shot on
+  the same rig in the same session with the same position, focal length, focus
+  and aperture. A frame of plain film base (unexposed frame/leader) also serves,
+  but its sprocket holes and film edge are divided into every frame, as far in
+  as they lie plus ART's blur of the flat; `frame_candidates.py` measures what is
+  left (`clean`). Measure `--base` on the flat-fielded frame. Adding a flat
+  after a fit shifts each channel by
   `NamiColorShift_c += NamiColorInputGain * log10(rebate_flat,c / rebate_before,c)`
   (or `(M_D @ log10(ratio))_c` with a digital mask).
 - **Denoise**: runs on the inverted positive at full resolution and 1:1 crops
@@ -735,6 +742,12 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
    `uniform_surface`). When both `material` and `uniform_surface` carry slope
    evidence, inspect the `slope by basis` cross-check and any disagreement
    warning (`> 0.08` between `material` and `uniform_surface`).
+   With `--base`, a frame's own offset weighs each neutral by what its density
+   says about light. Near the base the film's curve is flat, so a small density
+   error is a large error in light, and at the base itself every material shows
+   the base's colour. `error in light, times` in the report is that factor. The
+   slopes are not weighted this way. A frame whose neutrals all lie there leans
+   on its light group; look for a denser neutral in it.
 4. **Nonlinearity warning (multi-cause, NOT an automatic flare diagnosis)**:
    strictly on true slope rows (`material` + `uniform_surface`) with span >= `0.5 D_G`, sufficient
    multi-observation groups, full numerical rank (`matrix_rank(X) == ncol`), and

@@ -1,4 +1,4 @@
-"""Candidate picture boxes and film-base squares for a roll of single-frame negatives.
+r"""Candidate picture boxes and film-base squares for a roll of single-frame negatives.
 
 Candidates only: nothing is written to a profile, a crop or `--base`. Look at
 the overlay sheet and check every box and square before using one.
@@ -42,14 +42,21 @@ and mirrored now:
   candidate, which keeps it off print lying over part of the strip. Squares
   are then sampled at the source stage. A holder that masks the rebate gives
   none.
+- Where a frame has a flat field, the frame is rendered with and without it: the
+  difference is the correction. Light falls off smoothly, so what is left of the
+  correction along a line, its fall-off along and across taken away, is nothing;
+  film left in the flat's gate (its holes, its edge) leaves its own pattern there
+  instead, printed onto every frame. The part inside those lines is `clean`:
+  squares come only from it, and a crop made from the file stays in it.
 
 Coordinates are frame pixels, the ones `[Crop]` and `--spot` use.
 
 It runs on art-mcp's own modules and needs numpy (in that project's dev
 group), so use that project's environment, from `tools/art-mcp`:
 
-    uv run python skills/film-negative/scripts/frame_candidates.py roll/
-    uv run python skills/film-negative/scripts/frame_candidates.py roll/ --out work/frames.jpg --json work/frames.json
+    uv run --no-sync python skills/film-negative/scripts/frame_candidates.py roll/
+    uv run --no-sync python skills/film-negative/scripts/frame_candidates.py roll/ \
+        --out work/frames.jpg --json work/frames.json
 
 `--json` keeps the candidates in a file for the steps after this one, by frame
 name. Correct it after looking at the sheet: change a `crop`, set it to null, or
@@ -57,9 +64,11 @@ delete a `base` row. `roll_items.py crop` turns its boxes into edits and
 `collect_picks.py --base-from` reads its base:
 
     {"space": "working",
-     "frames": {"01.ARW": {"crop": [x, y, w, h], "inset": 24, "from_roll": [],
+     "frames": {"01.ARW": {"crop": [x, y, w, h], "inset": 24, "clean": [x, y, w, h], "from_roll": [],
                            "base": [{"side": "left", "x": 120, "y": 2000, "size": 64,
                                      "avg": [r, g, b], "sd": [r, g, b]}, ...]}}}
+
+`clean` is null for a frame without a flat field.
 
 Output is TOON on stdout, as art-axi prints. Exit 0, 1 (failed) or 2 (bad usage).
 """
@@ -87,10 +96,13 @@ from art_mcp.render import export_ops, preview_ops, profile_ops, sampling_ops, s
 from art_mcp.render.errors import RenderError
 from art_mcp.render.session import RenderSession
 from art_mcp.sampling import MAX_SIZE, MIN_SIZE, SPACES, Spot
-from art_mcp.schema import EditItem
+from art_mcp.schema import EditItem, RawEdit
 
 PROG = "frame_candidates.py"
-TITLE = "CANDIDATES, unverified: green picture box, magenta the frame's own edge pair, cyan film-base squares"
+TITLE = (
+    "CANDIDATES, unverified: green picture box, magenta the frame's own edge pair, cyan film-base squares, "
+    "orange the area the flat field leaves clean"
+)
 AS_SCANNED = {
     "film_negative": {"enabled": False},
     "crop": {"enabled": False},
@@ -100,6 +112,7 @@ AS_SCANNED = {
 """What the copies are rendered with: the whole frame as the scan is, without the conversion or the
 brightness and print that finish the positive after it."""
 PRINT_PROJECTION = "Print Projection"
+NO_FLAT = RawEdit(group="RAW", key="FlatFieldEnabled", value="false")
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 FLOOR = 1 / 255 / 12.92
 """The linear value of the smallest non-zero 8-bit code: where the log stops."""
@@ -141,11 +154,15 @@ def parser() -> Parser:
 # ---- reading one frame ----
 
 
+def linear(codes: np.ndarray) -> np.ndarray:
+    """The linear value of sRGB-encoded 8-bit codes."""
+    a = np.asarray(codes, dtype=np.float64) / 255
+    return np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+
+
 def log_luminance(image: Image.Image) -> np.ndarray:
     """log2 of the linear luminance of an sRGB-encoded preview."""
-    a = np.asarray(image.convert("RGB"), dtype=np.float64) / 255
-    linear = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
-    return np.log2(np.maximum(linear @ LUMA, FLOOR))
+    return np.log2(np.maximum(linear(np.asarray(image.convert("RGB"))) @ LUMA, FLOOR))
 
 
 def edge_profile(lum: np.ndarray, axis: int) -> np.ndarray:
@@ -267,10 +284,11 @@ def roll_axis(own: dict[str, list[tuple[int, int, float] | None]]) -> tuple[str 
 
 
 def strip_lines(
-    grey: np.ndarray, axis: int, g: np.ndarray, edge: int, way: int, along: tuple[int, int]
+    grey: np.ndarray, axis: int, g: np.ndarray, edge: int, way: int, along: tuple[int, int], within: tuple[int, int]
 ) -> range | None:
     """The lines of film base outside the picture edge ``edge``, going ``way`` (-1 or 1): from where the
-    edge's step has ended, for as long as they read as the first of them does. None when no line is left.
+    edge's step has ended, for as long as they read as the first of them does and lie ``within`` the lines
+    the flat field leaves clean. None when no line is left.
 
     Base is the thinnest film, so where something denser lies over part of a line (edge print, the
     blur of the picture's edge) the base is the brighter part of it: a line reads by the median of its
@@ -281,14 +299,14 @@ def strip_lines(
     while 0 <= crest + way < len(g) and abs(g[crest + way]) >= abs(g[crest]) > 0:
         crest += way
     start = int(feet(g)[way > 0][crest]) + way
-    outward = list(range(start, len(g) - 1 if way > 0 else 0, way))
+    outward = [line for line in range(start, len(g) - 1 if way > 0 else 0, way) if within[0] <= line <= within[1]]
     if len(outward) < 2:
         return None
     codes = grey[:, along[0] : along[1] + 1] if axis == 0 else grey[along[0] : along[1] + 1, :]
     reads = np.percentile(codes, 75, axis=1 - axis, method="nearest").astype(int)[outward]
     left = np.abs(reads - reads[0]) > GREY_STEP
     last = outward[(int(np.argmax(left)) if left.any() else len(outward)) - 1]
-    return range(start, last + 1) if way > 0 else range(last, start + 1)
+    return range(outward[0], last + 1) if way > 0 else range(last, outward[0] + 1)
 
 
 def base_square(lum: np.ndarray, axis: int, lines: range, along: tuple[int, int]) -> tuple[int, int, int] | None:
@@ -306,11 +324,59 @@ def base_square(lum: np.ndarray, axis: int, lines: range, along: tuple[int, int]
     return (best[1], lines[0], size) if axis == 0 else (lines[0], best[1], size)
 
 
+# ---- what the flat field leaves clean ----
+
+
+def clean_area(corrected: Image.Image, plain: Image.Image, blur: float) -> tuple[int, int, int, int]:
+    """The part of the frame, (left, top, right, bottom) inclusive in preview pixels, where the flat field
+    corrects the light alone, from the frame rendered with it and without it.
+
+    A line is spoiled when the correction's quartile range along it, its median along the line and across
+    the lines taken away, is more than the ``GREY_STEP`` rounding makes. ART blurs the flat by ``blur``
+    (preview pixels), so nothing in the correction is smaller: values are averaged over that length along
+    the line, which takes the rounding of the picture under it away, and a run of fewer lines than that is
+    the picture's. The line next to a spoiled one can be spoiled in part and is left out too."""
+    correction = log_luminance(corrected) - log_luminance(plain)
+    codes = np.asarray(plain.convert("L"), dtype=np.float64)
+    in_codes = np.log2(linear(codes + 1) / np.maximum(linear(codes), FLOOR))
+    length = max(1, round(blur))
+    limits = []
+    for values, code in ((correction, in_codes), (correction.T, in_codes.T)):
+        left = values - np.median(values, axis=1, keepdims=True)
+        left = (left - np.median(left, axis=0, keepdims=True)) / code
+        count = left.shape[1] // length
+        means = left[:, : count * length].reshape(len(left), count, length).mean(axis=2)
+        spoiled = np.rint(np.subtract(*np.percentile(means, [75, 25], axis=1))) > GREY_STEP
+        limits.append(clean_lines(spoiled, length))
+    (top, bottom), (left_at, right_at) = limits
+    return left_at, top, right_at, bottom
+
+
+def clean_lines(spoiled: np.ndarray, shortest: int) -> tuple[int, int]:
+    """The first and last line between the spoiled runs of the two halves, at least ``shortest`` long."""
+    n = len(spoiled)
+    first, last, start = 0, n - 1, None
+    for line in range(n + 1):
+        if line < n and spoiled[line]:
+            start = line if start is None else start
+        elif start is not None:
+            if line - start >= shortest:
+                if start + line <= n:
+                    first = max(first, line + 1)
+                else:
+                    last = min(last, start - 2)
+            start = None
+    return first, last
+
+
 # ---- a roll of previews ----
 
 
-def analyse(images: list[Image.Image]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The roll's edge kinds and, per frame, its candidates in preview pixels."""
+def analyse(
+    images: list[Image.Image], clean: list[tuple[int, int, int, int] | None] | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The roll's edge kinds and, per frame, its candidates in preview pixels. ``clean`` is each frame's
+    `clean_area`, None for one without a flat field."""
     lums = [log_luminance(image) for image in images]
     # A frame turned a quarter (a coarse rotation in its profile) is read lying like the others, so the
     # roll's rows are the same film direction in every frame.
@@ -318,6 +384,9 @@ def analyse(images: list[Image.Image]) -> tuple[dict[str, Any], list[dict[str, A
     lums = [lum.T if quarter else lum for lum, quarter in zip(lums, turned, strict=True)]
     greys = [np.asarray(image.convert("L")) for image in images]
     greys = [grey.T if quarter else grey for grey, quarter in zip(greys, turned, strict=True)]
+    areas = [area or (0, 0, image.width - 1, image.height - 1)
+             for area, image in zip(clean or [None] * len(images), images, strict=True)]  # fmt: skip
+    areas = [(a[1], a[0], a[3], a[2]) if quarter else a for a, quarter in zip(areas, turned, strict=True)]
     profiles = [[edge_profile(lum, axis) for lum in lums] for axis in (0, 1)]
     levels = [[np.median(lum, axis=1 - axis) for lum in lums] for axis in (0, 1)]
     roll = {}
@@ -370,11 +439,17 @@ def analyse(images: list[Image.Image]) -> tuple[dict[str, Any], list[dict[str, A
         for axis, axis_roll in enumerate(chosen):
             if axis_roll is None or axis_roll["kind"] != "base":
                 continue
+            area = areas[index]
+            columns, rows = (area[0], area[2]), (area[1], area[3])
+            within, beside = (rows, columns) if axis == 0 else (columns, rows)
             along = (left, right) if axis == 0 else (top, bottom)
+            along = max(along[0], beside[0]), min(along[1], beside[1])
+            if along[1] < along[0]:
+                continue
             for side, edge, way in zip(SIDES[axis], pairs[axis], (-1, 1), strict=True):
                 if side in frame["from_roll"]:
                     continue
-                lines = strip_lines(greys[index], axis, profiles[axis][index], edge, way, along)
+                lines = strip_lines(greys[index], axis, profiles[axis][index], edge, way, along, within)
                 square = lines and base_square(lum, axis, lines, along)
                 if square:
                     frame["squares"].append((side, *square))
@@ -398,13 +473,22 @@ def turn_back(frame: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def draw(image: Image.Image, frame: dict[str, Any]) -> Image.Image:
-    """The preview with its candidates drawn on it."""
+def draw(image: Image.Image, frame: dict[str, Any], clean: tuple[int, int, int, int] | None = None) -> Image.Image:
+    """The preview with its candidates and the lines its clean area ends at drawn on it."""
     marked = image.convert("RGB")
-    if frame["box"] is None:
-        return marked
     pen = ImageDraw.Draw(marked)
     width = max(2, round(max(marked.size) / 400))
+    if clean is not None:
+        for at, end, line in (
+            (clean[0], 0, (clean[0], 0, clean[0], image.height)),
+            (clean[1], 0, (0, clean[1], image.width, clean[1])),
+            (clean[2], image.width - 1, (clean[2], 0, clean[2], image.height)),
+            (clean[3], image.height - 1, (0, clean[3], image.width, clean[3])),
+        ):
+            if at != end:
+                pen.line(line, fill=(255, 160, 0), width=width)
+    if frame["box"] is None:
+        return marked
     left, top, right, bottom = frame["box"]
     for side, line in frame["own"].items():
         ends = (left, line, right, line) if side in SIDES[0] else (line, top, line, bottom)
@@ -459,6 +543,48 @@ def as_scanned(scratch: RenderSession, path: str) -> dict[str, Any]:
     with scratch.image(path) as wp:
         has_print = PRINT_PROJECTION in wp.changes.profile
     return {tool: values for tool, values in AS_SCANNED.items() if has_print or tool != "print_projection"}
+
+
+def flat_blur(scratch: RenderSession, path: str) -> float | None:
+    """The radius, in pixels, a frame's flat field is blurred by; None for a frame without one."""
+    with scratch.image(path) as wp:
+        raw = wp.changes.profile.get("RAW", {})
+    chosen = raw.get("FlatFieldFile") or raw.get("FlatFieldAutoSelect") == "true"
+    if raw.get("FlatFieldEnabled") != "true" or not chosen:
+        return None
+    return float(raw.get("FlatFieldBlurRadius") or 0)
+
+
+def render_all(scratch: RenderSession, paths: list[str], label: str) -> tuple[dict[str, Any], dict[str, str]]:
+    """The frames' previews, and why the others have none."""
+    batch = preview_ops.render_previews(
+        scratch, paths, max_size=preview_ops.PREVIEW_SIZE, on_progress=progress(label) if len(paths) > 1 else None
+    )
+    done, failed = {}, {}
+    for item in batch.items:
+        if item.preview_path and item.shown and item.width and item.height:
+            done[item.path] = item
+        else:
+            failed[item.path] = item.error or "no preview"
+    return done, failed
+
+
+def clean_areas(
+    scratch: RenderSession, previews: dict[str, Any], images: dict[str, Image.Image]
+) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, str]]:
+    """The `clean_area` of every frame that has a flat field, and why one could not be measured."""
+    blurs = {path: blur for path in previews if (blur := flat_blur(scratch, path)) is not None}
+    if not blurs:
+        return {}, {}
+    without = scratch_session(scratch, list(blurs))
+    edits = profile_ops.edit_profile(without, items=[EditItem(path=p, raw_edits=[NO_FLAT]) for p in blurs])
+    failed = {item.path: item.error for item in edits.items if item.error}
+    plain, unrendered = render_all(without, [p for p in blurs if p not in failed], "render without the flat field")
+    areas = {}
+    for path, item in plain.items():
+        scale = item.shown["w"] / item.width
+        areas[path] = clean_area(images[path], load_preview(item.preview_path), blurs[path] / scale)
+    return areas, failed | unrendered
 
 
 def load_preview(path: str) -> Image.Image:
@@ -536,6 +662,7 @@ def by_frame(frames: list[dict[str, Any]], base: list[dict[str, Any]], space: st
         out[row["name"]] = {
             "crop": [int(v) for v in row["crop"].split(",")] if row["crop"] else None,
             "inset": row["inset"],
+            "clean": [int(v) for v in row["clean"].split(",")] if row.get("clean") else None,
             "from_roll": row["from_roll"].split(),
             "base": squares,
         }
@@ -569,21 +696,14 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         usable = [p for p in paths if p not in failed]
         if not usable:
             raise Failure(f"no frame could be read; the first: {next(iter(failed.values()), '')}", code="render_failed")
-        batch = preview_ops.render_previews(
-            scratch, usable, max_size=preview_ops.PREVIEW_SIZE,
-            on_progress=progress("render") if len(usable) > 1 else None,
-        )  # fmt: skip
-        previews = {}
-        for item in batch.items:
-            if item.preview_path and item.shown and item.width and item.height:
-                previews[item.path] = item
-            else:
-                failed[item.path] = item.error or "no preview"
+        previews, unrendered = render_all(scratch, usable, "render")
+        failed |= unrendered
         if not previews:
             first = next(iter(failed.values()), "")
             raise Failure(f"no frame could be rendered; the first: {first}", code="render_failed")
         images = {path: load_preview(item.preview_path) for path, item in previews.items()}
-        roll, results = analyse(list(images.values()))
+        areas, unmeasured = clean_areas(scratch, previews, images)
+        roll, results = analyse(list(images.values()), [areas.get(path) for path in previews])
         frames, base, cells = [], [], []
         for (path, preview), result in zip(previews.items(), results, strict=True):
             name = Path(path).name
@@ -596,6 +716,14 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
                 row["crop"] = f"{round(x0)},{round(y0)},{round(x1 - x0)},{round(y1 - y0)}"
                 row["weakest_step"] = round(min(result["steps"].values()), 3)
                 row["inset"] = math.ceil((result["inset"] + 1) * scale)
+            row["clean"] = None
+            if path in areas:
+                left, top, right, bottom = areas[path]
+                (x0, y0), (x1, y1) = place(left, top), place(right + 1, bottom + 1)
+                x0, y0 = math.ceil(x0), math.ceil(y0)
+                row["clean"] = f"{x0},{y0},{max(0, math.floor(x1) - x0)},{max(0, math.floor(y1) - y0)}"
+            elif path in unmeasured:
+                row["clean_error"] = unmeasured[path]
             row["from_roll"] = " ".join(result["from_roll"])
             box_line = dict(zip(("left", "top", "right", "bottom"), result["box"] or (), strict=False))
             row["own_edges_px"] = " ".join(
@@ -606,7 +734,7 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
             if error:
                 row["base_error"] = error
             base.extend(squares)
-            cells.append(contactsheet.Cell(name, draw(images[path], result)))
+            cells.append(contactsheet.Cell(name, draw(images[path], result, areas.get(path))))
         against_frame(base)
         columns = a.columns or sheet_ops.quick_columns(len(cells), a.thumb)
         sheet, _ = contactsheet.compose(cells, columns, a.thumb, TITLE)
@@ -633,7 +761,8 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         "sheet": shown(path),
         **({"json": shown(a.json.resolve())} if a.json is not None else {}),
         "candidates": "unverified: check each box and square on the sheet; nothing was written to a profile",
-        "coordinates": "frame pixels, as [Crop] and --spot; crop is x,y,w,h; inset is the widest edge transition",
+        "coordinates": "frame pixels, as [Crop] and --spot; crop is x,y,w,h; inset is the widest edge transition; "
+        "clean is where the flat field corrects the light alone",
         "roll": roll,
         "frames": frames,
         "base": [flat(row) for row in base],

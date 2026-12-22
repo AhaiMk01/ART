@@ -1,4 +1,4 @@
-"""Merge the neutral squares picked on a roll into the `picks.json` that pooled_fit.py reads.
+r"""Merge the neutral squares picked on a roll into the `picks.json` that pooled_fit.py reads.
 
 A picker, a person or an agent, says where a neutral is and what it is; this
 script measures it. Every square is sampled here, at the source stage, through
@@ -8,8 +8,9 @@ changed, give it the `picks.json` it made before: the squares are measured again
 Coordinates belong to the orientation they were read in; after a rotation or
 mirroring, pick again.
 
-    uv run python skills/film-negative/scripts/collect_picks.py roll/ picks/ --out picks.json
-    uv run python skills/film-negative/scripts/collect_picks.py roll/ picks/ --base-from frames.json --out picks.json
+    uv run --no-sync python skills/film-negative/scripts/collect_picks.py roll/ picks/ --out picks.json
+    uv run --no-sync python skills/film-negative/scripts/collect_picks.py roll/ picks/ \
+        --base-from frames.json --out picks.json
 
 A picks file holds one frame, or several as `{"frames": {"<name>": {...}}}`:
 
@@ -192,11 +193,16 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         raise UsageError(f"{a.roll} is not a folder")
     picks = read_picks(a.picks)
     levels, base = base_levels(a.base_from, a.space) if a.base_from else (None, None)
-    captures = capture(picks, levels)
     images = {Path(item.path).name: item.path for item in export_ops.folder_items(str(a.roll), None, None)}
     unknown = [name for name in picks if name not in images]
     if unknown:
-        raise UsageError(f"not in {a.roll}: {' '.join(unknown)}")
+        by_stem = {Path(name).stem: name for name in images}
+        meant = [by_stem[Path(name).stem] for name in unknown if Path(name).stem in by_stem]
+        raise UsageError(
+            f"not in {a.roll}: {' '.join(unknown)}",
+            f"name each frame by its file name, extension included: {' '.join(meant)}" if meant else None,
+        )
+    captures = capture(picks, levels)
     names = [name for name in images if name in picks]
 
     scratch, failed = scratch_copy(ctx.session(), [images[name] for name in names if picks[name].squares])

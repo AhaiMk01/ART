@@ -5,9 +5,9 @@ every recorded step a test case: what it read is the frozen input, what it
 wrote is the accepted result. To test one function, run only its step, from
 those inputs, somewhere else:
 
-    uv run python skills/film-negative/scripts/step_replay.py sandbox roll.json fit E:/work/fit-test
+    uv run --no-sync python skills/film-negative/scripts/step_replay.py sandbox roll.json fit E:/work/fit-test
     uv run pooled_fit.py E:/work/fit-test/picks.json --json E:/work/fit-test/fit.json
-    uv run python skills/film-negative/scripts/step_replay.py compare roll.json fit E:/work/fit-test
+    uv run --no-sync python skills/film-negative/scripts/step_replay.py compare roll.json fit E:/work/fit-test
 
 `sandbox` makes a new folder holding what the step read and nothing else, at
 the same paths relative to it as they have beside `roll.json`. It refuses when

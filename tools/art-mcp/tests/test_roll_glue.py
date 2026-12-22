@@ -140,6 +140,13 @@ def test_a_frame_without_base_keeps_its_own_s_or_is_refused(collect, roll, picks
     assert code == 2 and "02.tif" in report["error"] and not out.exists()
 
 
+def test_a_frame_named_without_its_extension_is_said_to_be_that(collect, roll, picks, tmp_path):
+    write(picks / "b.json", {"frame": "01", "light": "daylight", "squares": [square(300, 150)]})
+    candidates = write(tmp_path / "frames.json", base(1000, 1000, 1000))
+    code, report = collect(roll, picks, "--base-from", candidates, "--out", tmp_path / "picks.json")
+    assert code == 2 and "not in" in report["error"] and "01.tif" in str(report["help"])
+
+
 def test_nothing_is_written_when_a_square_cannot_be_measured(collect, roll, picks, tmp_path):
     write(picks / "c.json", {"frame": "03.tif", "light": "shade", "squares": [square(5000, 10)]})
     out = tmp_path / "picks.json"
@@ -220,6 +227,7 @@ def test_a_fit_and_the_boxes_become_edits_art_axi_applies(roll, tmp_path, factor
         ("fit", {"09.tif": {"edit_profile": {}}}, "09.tif"),
         ("crop", {"01.tif": {"crop": [0, 0, 20, 20], "inset": 10}}, "01.tif"),
         ("crop", {"01.tif": {"crop": [0, 0, 20]}}, "01.tif"),
+        ("crop", {"01.tif": {"crop": [0, 0, 20, 20], "clean": [30, 0, 90, 90]}}, "01.tif"),
         ("crop", None, "not the --json"),
     ],
 )
@@ -231,16 +239,20 @@ def test_items_prints_nothing_when_the_file_does_not_serve(roll, tmp_path, capsy
 
 
 def test_candidates_file_is_what_the_next_steps_read(tmp_path, roll):
-    rows = [{"name": "01.tif", "crop": "100,50,900,600", "inset": 10, "from_roll": "left top"},
+    rows = [{"name": "01.tif", "crop": "100,50,900,600", "inset": 10, "clean": "0,90,1200,500",
+             "from_roll": "left top"},
             {"name": "02.tif", "crop": None, "inset": None, "from_roll": ""}]  # fmt: skip
     squares = [{"name": "01.tif", "side": "left", "spot": "5,6,40", "avg": [3.0, 2.0, 1.0], "sd": [0.1, 0.1, 0.1]},
                {"name": "02.tif", "side": "top", "spot": "7,8,40"}]  # fmt: skip
     made = frame_candidates.by_frame(rows, squares, "working")
     assert made["frames"]["01.tif"] == {
-        "crop": [100, 50, 900, 600], "inset": 10, "from_roll": ["left", "top"],
+        "crop": [100, 50, 900, 600], "inset": 10, "clean": [0, 90, 1200, 500], "from_roll": ["left", "top"],
         "base": [{"side": "left", "x": 5, "y": 6, "size": 40, "avg": [3.0, 2.0, 1.0], "sd": [0.1, 0.1, 0.1]}],
     }  # fmt: skip
     source = write(tmp_path / "frames.json", made)
     assert collect_picks.base_levels(source, "working") == ({"01.tif": 1.0}, [3.0, 2.0, 1.0])
     edits, without = roll_items.items("crop", source, roll)
     assert [e["path"] for e in edits] == [str((roll / "01.tif").resolve())] and without == ["02.tif"]
+    # The top and bottom of the box, moved in by 10, still lie where the flat field is spoiled.
+    crop = edits[0]["adjustments"]["crop"]
+    assert [crop[key] for key in "xywh"] == [110, 90, 880, 500]

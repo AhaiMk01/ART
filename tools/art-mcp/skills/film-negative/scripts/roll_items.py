@@ -13,8 +13,9 @@ entry per frame with its path in ROLL:
 `fit` takes the `--json` of pooled_fit.py: each frame's film-negative settings.
 `crop` takes the `--json` of frame_candidates.py, after you looked at its sheet
 and corrected the file: each frame's box, every side moved in by the frame's own
-edge width (`inset`). The boxes are in the frame as it was oriented when they
-were found. Frames the file has nothing for are named on stderr and left out.
+edge width (`inset`), and further where the flat field is spoiled there (`clean`).
+The boxes are in the frame as it was oriented when they were found. Frames the
+file has nothing for are named on stderr and left out.
 
 It changes no profile. Exit 0, 1 (nothing printed) or 2 (bad usage).
 """
@@ -40,13 +41,18 @@ def crop_edit(frame: dict) -> dict | None:
         return None
     x, y, w, h = frame["crop"]
     inset = frame.get("inset") or 0
-    w, h = w - 2 * inset, h - 2 * inset
-    if w < 1 or h < 1:
-        raise ItemsError(f"an inset of {inset} leaves nothing of the box {frame['crop']}")
+    left, top, right, bottom = x + inset, y + inset, x + w - inset, y + h - inset
+    if frame.get("clean"):
+        x, y, w, h = frame["clean"]
+        left, top, right, bottom = max(left, x), max(top, y), min(right, x + w), min(bottom, y + h)
+    if right <= left or bottom <= top:
+        raise ItemsError(f"the box {frame['crop']} has nothing left inside its inset and clean area")
     # The box is measured, so the editor must not fit it to a ratio.
     return {
         "adjustments": {
-            "crop": {"enabled": True, "x": x + inset, "y": y + inset, "w": w, "h": h, "fixed_ratio": False}
+            "crop": {
+                "enabled": True, "x": left, "y": top, "w": right - left, "h": bottom - top, "fixed_ratio": False,
+            }  # fmt: skip
         }
     }
 

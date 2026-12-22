@@ -16,8 +16,9 @@ Projection and the tone-curve histogram matching are replaced, in the copy.
 It runs on art-mcp's own modules, so use that project's environment, from
 `tools/art-mcp`:
 
-    uv run python skills/film-negative/scripts/provisional_sheet.py roll/
-    uv run python skills/film-negative/scripts/provisional_sheet.py --all --thumb 500 --out work/provisional.jpg
+    uv run --no-sync python skills/film-negative/scripts/provisional_sheet.py roll/
+    uv run --no-sync python skills/film-negative/scripts/provisional_sheet.py --all \
+        --thumb 500 --out work/provisional.jpg
 
 Output is TOON on stdout, as art-axi prints. Exit 0, 1 (failed) or 2 (bad usage).
 """

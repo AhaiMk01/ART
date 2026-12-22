@@ -5,12 +5,12 @@
 The script runs on art-mcp's own modules, so use that project's environment. From `tools/art-mcp`:
 
 ```sh
-uv run python skills/film-negative/scripts/preflight.py scan.tif --file-region 240,180,5000,3300 --spot 3000,2000,64
-uv run python skills/film-negative/scripts/preflight.py /photos/roll/
-uv run python skills/film-negative/scripts/preflight.py flat.ARW --uniform-spot 3000,2000,64 --uniform-spot 400,400,64
-uv run python skills/film-negative/scripts/preflight.py scan.tif --converted --region 0.1,0.15,0.8,0.7 --size 0
-uv run python skills/film-negative/scripts/preflight.py scan.tif --display --size 1024
-uv run python skills/film-negative/scripts/preflight.py --all --converted --size 0 --report-json preflight.json
+uv run --no-sync python skills/film-negative/scripts/preflight.py scan.tif --file-region 240,180,5000,3300 --spot 3000,2000,64
+uv run --no-sync python skills/film-negative/scripts/preflight.py /photos/roll/
+uv run --no-sync python skills/film-negative/scripts/preflight.py flat.ARW --uniform-spot 3000,2000,64 --uniform-spot 400,400,64
+uv run --no-sync python skills/film-negative/scripts/preflight.py scan.tif --converted --region 0.1,0.15,0.8,0.7 --size 0
+uv run --no-sync python skills/film-negative/scripts/preflight.py scan.tif --display --size 1024
+uv run --no-sync python skills/film-negative/scripts/preflight.py --all --converted --size 0 --report-json preflight.json
 ```
 
 `--art-dir`, `--socket` and `--timeout` mean what they mean for art-axi, and `ART_AXI_HOME` selects the same state folder.

@@ -32,7 +32,7 @@ Open the roll with `art-axi open <folder>` (or `open_image`); edits then change 
 | 8. Exposure and finish | `edit`, `stats` | final positives |
 | 9. Check and export | `sheet`, `stats`, `preflight.py <folder> --converted`, `export` | delivered files |
 
-Run the scripts from `tools/art-mcp`: those marked * and `preflight.py` in its environment (`uv run python skills/film-negative/scripts/<name>`), the others with `uv run skills/film-negative/scripts/<name>`. The text at the head of each script gives its formats and options.
+Run the scripts from `tools/art-mcp`: those marked * and `preflight.py` in its environment (`uv run --no-sync python skills/film-negative/scripts/<name>`; without `--no-sync`, uv may reinstall the package under a running server and break it), the others with `uv run skills/film-negative/scripts/<name>`. The text at the head of each script gives its formats and options.
 
 Address the roll, not the frame, in every call that allows it: `art-axi stats`, `edit`, `preview`, `preset`, `inspect`, `sheet`, `save` and `export` take the folder, the MCP tools take `paths`, `source` or `items` (up to 50 images a call; split a longer roll). Values that differ per frame go in one call as well (`edit --items`). A loop of single-frame calls starts and renders once per frame.
 
@@ -58,7 +58,7 @@ Inspect metadata first (`inspect`) and record `embedded_icc` and `resolved_input
 - **RAW** works directly. With `color_space=working`, turn off a DCP's hue/saturation map and look table. `color_space=input` inverts on demosaiced sensor RGB ahead of white balance and matrix.
 - **A TIFF without ICC** falls back to the sRGB curve, which is wrong for a linear or power-gamma scan. Pin its transfer, working space and neutral white balance by the recipes there. When the transfer is unknown, verify it with bracketed neutrals (`calibrate_film.py --trc auto`) or state the unverified assumption.
 
-White balance under `color_space=working`, and any flat-field, are part of the basis: one setting for the roll. For a RAW use ART's raw flat-field, for a verified linear TIFF `scripts/flat_field.py`, unless the correction was already applied. Only corrections that act before inversion suit a negative ("Processing order and domains").
+White balance under `color_space=working`, and any flat-field, are part of the basis: one setting for the roll. For a RAW use ART's raw flat-field, for a verified linear TIFF `scripts/flat_field.py`, unless the correction was already applied. Its reference is best shot as the bare light without film: whatever is in the gate is printed onto every frame. Only corrections that act before inversion suit a negative ("Processing order and domains").
 
 ### First look and orientation
 

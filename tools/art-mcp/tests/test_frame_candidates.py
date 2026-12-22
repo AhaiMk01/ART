@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -185,6 +186,74 @@ def test_blank_frame_gets_no_box():
     assert all(frame["box"] is not None for frame in frames[:-1])
 
 
+def flat_field(holes=None):
+    """What a flat field multiplies a frame by, in stops: the light's fall-off, and with ``holes`` the
+    blurred print of a row of them along the top edge, as deep as that many lines."""
+    width, height = SIZE
+    x, y = np.arange(width) / width - 0.5, np.arange(height) / height - 0.5
+    stops = 0.8 * x[None, :] ** 2 + 0.8 * y[:, None] ** 2
+    if holes:
+        print_through = np.zeros((height, width))
+        for start in range(4, width - 10, 24):
+            print_through[:holes, start : start + 12] = -1
+        kernel = np.ones(5) / 5
+        blurred = np.apply_along_axis(np.convolve, 1, print_through, kernel, mode="same")
+        stops = stops + blurred
+    return stops
+
+
+def through(image, stops):
+    """``image`` with its light multiplied by ``stops``."""
+    light = fc.linear(np.asarray(image)) * 2.0 ** (stops[..., None] - 0.4)
+    codes = np.where(light <= 0.0031308, light * 12.92, 1.055 * np.maximum(light, 0) ** (1 / 2.4) - 0.055)
+    return Image.fromarray(np.clip(np.rint(codes * 255), 0, 255).astype(np.uint8), "RGB")
+
+
+def test_clean_area_ends_inside_the_holes_of_the_flat():
+    frame = negative(boxes([20])[0])
+    width, height = SIZE
+    corrected = through(frame, flat_field(holes=40))
+    plain = through(frame, np.zeros((height, width)))
+    # 40 lines are spoiled; the next may be in part.
+    assert fc.clean_area(corrected, plain, 5) == (0, 41, width - 1, height - 1)
+    turned = [image.transpose(Image.Transpose.ROTATE_90) for image in (corrected, plain)]
+    assert fc.clean_area(*turned, 5) == (41, 0, height - 1, width - 1)
+
+
+def test_a_flat_of_the_bare_light_spoils_nothing():
+    frame = negative(boxes([20])[0])
+    width, height = SIZE
+    plain = through(frame, np.zeros((height, width)))
+    assert fc.clean_area(through(frame, flat_field()), plain, 5) == (0, 0, width - 1, height - 1)
+
+
+def test_a_line_narrower_than_the_flats_blur_is_the_pictures():
+    spoiled = np.zeros(100, dtype=bool)
+    spoiled[[*range(0, 12), 30, *range(90, 100)]] = True
+    assert fc.clean_lines(spoiled, 5) == (13, 88)
+    assert fc.clean_lines(np.zeros(100, dtype=bool), 5) == (0, 99)
+
+
+def test_base_squares_keep_to_the_clean_area():
+    scans = [far_framed(left, seed) for seed, left in enumerate([52, 58, 63, 55, 60])]
+    images = [image for image, _ in scans]
+    images[1] = images[1].transpose(Image.Transpose.TRANSPOSE)
+    width, height = SIZE
+    # Rows down to 60 are spoiled: part of the strip above the picture, at 70, and of nothing else.
+    clean = [(0, 61, width - 1, height - 1)] * len(images)
+    clean[1] = (61, 0, height - 1, width - 1)
+    clean[2] = (0, 75, width - 1, height - 1)
+    _, free = fc.analyse(images)
+    _, kept = fc.analyse(images, clean)
+    for i, (before, after) in enumerate(zip(free, kept, strict=True)):
+        assert after["box"] == before["box"]
+        sides = {side: (x, y, size) for side, x, y, size in after["squares"]}
+        near = "left" if i == 1 else "top"
+        assert (near in sides) == (i != 2)
+        for x, y, _ in sides.values():
+            assert (x if i == 1 else y) >= clean[i][0 if i == 1 else 1]
+
+
 @pytest.fixture
 def backend():
     return FakeArtBackend(frame_size=(1200, 800))
@@ -276,6 +345,34 @@ def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_pat
     assert [wp.image for wp in state.all()] == [roll[2].resolve()]
     assert sidecar.read_text() == stored
     assert sorted(p.name for p in folder.iterdir()) == listing
+
+
+def test_a_frame_with_a_flat_field_says_where_it_is_clean(axi, roll, backend, monkeypatch):
+    width, height = SIZE
+    truth = boxes([20, 26, 31], top=30, height=150)
+    plain = [through(negative(box, seed=i), np.zeros((height, width))) for i, box in enumerate(truth)]
+    printed = [through(image, flat_field(holes=20)) for image in plain]
+    # 02 has no flat field, and is rendered once.
+    profile = keyfile.loads(DEFAULT_PROFILE)
+    profile.setdefault("RAW", {}).update(
+        {"FlatFieldEnabled": "true", "FlatFieldFile": "file:///flat.raw", "FlatFieldBlurRadius": "6"}
+    )
+    for path in (roll[0], roll[2]):
+        path.with_suffix(".tif.arp").write_text(keyfile.dumps(profile))
+    scans = iter([printed[0], plain[1], printed[2], plain[0], plain[2]])
+    monkeypatch.setattr(fc, "load_preview", lambda path: next(scans))
+    monkeypatch.setattr(fc, "flat_blur", lambda s, p, blur=fc.flat_blur: blur(s, p) and 5 * 1200 / 1024)
+
+    code, out = axi("frames", *roll, "--thumb", "100")
+
+    assert code == 0 and next(scans, None) is None
+    assert sorted(p["RAW"]["FlatFieldEnabled"] for p in backend.preview_profiles.values() if "RAW" in p) == [
+        "false", "false", "true", "true",
+    ]  # fmt: skip
+    assert out["frames"][1]["clean"] is None
+    for frame in (out["frames"][0], out["frames"][2]):
+        x, y, w, h = (int(v) for v in frame["clean"].split(","))
+        assert (x, y) == (0, math.ceil(21 * 1200 / 1024)) and y + h <= 800 and x + w <= 1200
 
 
 def test_an_art_without_print_projection_is_read_all_the_same(axi, roll, backend):
