@@ -489,7 +489,7 @@ give jobs that must not see each other their own `ART_AXI_HOME`.
 
 | Skill | For |
 |---|---|
-| `film-negative` | Agent-led, physical NamiColor negative conversion: uncalibrated pooled roll-fit workflow with `luminance_black`/`open_linear`, optional ColorChecker calibration (`HDCurve*` + `Matrix` + `ColorMatrix`), exposure-normalized comparisons, scene adaptation and final positive rendering |
+| `film-negative` | Agent-led, physical NamiColor negative conversion: uncalibrated pooled roll-fit workflow with a soft toe at the film base, optional ColorChecker calibration (`HDCurve*` + `Matrix` + `ColorMatrix`), exposure-normalized comparisons, scene adaptation and final positive rendering |
 | `faded-slide` | Restoring faded colour slides: per-channel power-law fit against neutrals with `color_correction`, edge fading with masked regions |
 
 The negative skill provides a general observation-and-comparison workflow

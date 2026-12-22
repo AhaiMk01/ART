@@ -210,8 +210,6 @@ def fitted(path: Path) -> tuple[dict[tuple[str, str], list[float]], str | None]:
         manifest = data["manifest"]
         if manifest.get("color_matrix") not in (None, [[1, 0, 0], [0, 1, 0], [0, 0, 1]]):
             return {}, "its colour matrix mixes the channels after the inversion"
-        if any((frame.get("namicolor") or {}).get("hd_curve_g") for frame in data["frames"].values()):
-            return {}, "its soft toe bends the density near the base"
         slopes = [data["slopes"][channel]["k"] for channel in "RB"]
         left = {}
         for row in data["material"]:
@@ -219,8 +217,12 @@ def fitted(path: Path) -> tuple[dict[tuple[str, str], list[float]], str | None]:
             diagnostics = data["frames"][row["frame"]].get("diagnostics")
             if not diagnostics or row.get("resid_final") is None:
                 return {}, "it holds no NamiColor settings: run it with --base or --green"
+            # A soft toe moves the neutrals close to the base off the straight line the residuals are from.
+            toe = diagnostics.get("toe_neutral_shifts_ev", {}).get(row["obj"], {})
+            moved = [1000 * math.log10(2) * toe.get(key, 0.0) for key in ("rg_shift_ev", "bg_shift_ev")]
             left[row["frame"], row["obj"]] = [
-                value * diagnostics["exponent"] / k for value, k in zip(row["resid_final"], slopes, strict=True)
+                value * diagnostics["exponent"] / k + move
+                for value, k, move in zip(row["resid_final"], slopes, moved, strict=True)
             ]
     except (KeyError, TypeError, AttributeError) as e:
         raise UsageError(f"{path} is not the --json of pooled_fit.py: {e!r}") from e

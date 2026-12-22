@@ -140,8 +140,8 @@ def recovered(patch, light, black):
 
 CASES = {
     "base-anchor": {},
-    "open-linear": dict(args=["--black-mode", "open_linear"], black="open_linear"),
-    "soft-toe": dict(args=["--soft-toe"], black="soft_toe", tolerance=TOE_KNOTS),
+    "open-linear": dict(args=["--black-mode", "open_linear"], black="open_linear", tolerance=ROUNDING),
+    "luminance-black": dict(args=["--black-mode", "luminance_black"], black="luminance_black", tolerance=ROUNDING),
     "underexposed-scan": dict(scan=dict(capture=0.15)),
     "uneven-capture": dict(captures={"day.tif": 1, "shade.tif": 0.5, "lamp.tif": 2}),
     "flare": dict(scan=dict(flare=0.003), args=["--flare", ",".join([str(0.003 * 65535)] * 3)]),
@@ -161,7 +161,7 @@ CASES = {
 @pytest.mark.parametrize("case", CASES)
 async def test_a_fitted_roll_gives_the_scene_light_back(server, tmp_path, case):
     case = CASES[case]
-    black = case.get("black", "luminance_black")
+    black = case.get("black", "soft_toe")
     captures = case.get("captures", dict.fromkeys(LIGHT, 1))
     async with Client(server) as client:
         frames, base = {}, {}
@@ -191,7 +191,7 @@ async def test_a_fitted_roll_gives_the_scene_light_back(server, tmp_path, case):
             for name, patch in PATCHES.items():
                 if name != BASE:
                     want = recovered(patch, light, black)
-                    assert got[name] == pytest.approx(want, rel=case.get("tolerance", ROUNDING)), (frame, name)
+                    assert got[name] == pytest.approx(want, rel=case.get("tolerance", TOE_KNOTS)), (frame, name)
             # What the script tells about the base before anything is rendered is what the engine makes of it.
             told = fit["frames"][frame]["diagnostics"]["base_anchor_check"]["predicted_e_scene"]
             assert got[BASE] == pytest.approx(told, rel=ROUNDING, abs=ROUNDING * BASE_LEVEL), frame

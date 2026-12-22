@@ -550,6 +550,7 @@ class TestPooledFitSparseRankStrictTyped:
         pooled_fit.main([
             str(p),
             "--base", ",".join(f"{v:.8f}" for v in off_base),
+            "--black-mode", "luminance_black",
             "--json", str(out_bad),
         ])
         captured = capsys.readouterr().out
@@ -567,6 +568,7 @@ class TestPooledFitSparseRankStrictTyped:
         pooled_fit.main([
             str(p),
             "--base", ",".join(f"{v:.8f}" for v in ok_base),
+            "--black-mode", "luminance_black",
             "--json", str(out_ok),
         ])
         res_ok = json.loads(out_ok.read_text(encoding="utf-8"))
@@ -755,12 +757,12 @@ class TestPooledFitMatrixExposureCompensation:
         pooled_fit.main([
             str(picks_path), "--matrix", M_str,
             "--base", ",".join(f"{v:.10f}" for v in base_f1), "--base-frame", "F1",
-            "--json", str(out1),
+            "--black-mode", "luminance_black", "--json", str(out1),
         ])
         pooled_fit.main([
             str(picks_path), "--matrix", M_str,
             "--base", ",".join(f"{v:.10f}" for v in base_f2), "--base-frame", "F2",
-            "--json", str(out2),
+            "--black-mode", "luminance_black", "--json", str(out2),
         ])
         r1 = json.loads(out1.read_text(encoding="utf-8"))
         r2 = json.loads(out2.read_text(encoding="utf-8"))

@@ -141,12 +141,21 @@ def test_a_reading_is_held_against_what_the_fit_left(check, roll, picks, tmp_pat
     assert door["fit_r"] is None and door["off"] is None  # not in this fit
 
 
-@pytest.mark.parametrize("why", ["matrix", "toe", "no settings"])
+def test_the_soft_toe_is_part_of_what_the_fit_left(check, roll, picks, tmp_path):
+    path = fit_file(tmp_path)
+    data = json.loads(path.read_text())
+    data["frames"]["01.tif"]["diagnostics"]["toe_neutral_shifts_ev"] = {
+        "wall": {"rg_shift_ev": 0.1, "bg_shift_ev": -0.5}
+    }
+    _, out = check("neutrals", roll, picks, "--fit", write(path, data))
+    wall = out["objects"][0]
+    assert (wall["fit_r"], wall["fit_b"]) == (30, -151)
+
+
+@pytest.mark.parametrize("why", ["matrix", "no settings"])
 def test_a_fit_that_says_nothing_of_the_light_is_not_compared(check, roll, picks, tmp_path, why):
     path = fit_file(tmp_path, **({"color_matrix": [[2, -1, 0], [0, 1, 0], [0, 0, 1]]} if why == "matrix" else {}))
     data = json.loads(path.read_text())
-    if why == "toe":
-        data["frames"]["01.tif"]["namicolor"]["hd_curve_g"] = [[0, 0], [1, 1]]
     if why == "no settings":
         del data["frames"]["01.tif"]["diagnostics"]
     code, out = check("neutrals", roll, picks, "--fit", write(path, data))

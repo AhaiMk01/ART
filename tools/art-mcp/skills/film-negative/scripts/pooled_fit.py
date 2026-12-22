@@ -39,7 +39,7 @@ den_G (default 1) and shift s_G, to fold the result into NamiColor gains and
 shifts (the master shift is green's, the channel shifts what red and blue differ
 from it by; master gain and black 0, FitBase off); --base sets s_G instead,
 anchoring green of the film base (or thinnest on-film area) at code 95 and
-checking all 3 channels under luminance_black. It also says how much light a
+checking all 3 channels. It also says how much light a
 reading stands for: a neutral close to the base shows the base's colour whatever
 lit it, so it counts for less in its frame's offset (`light_error`).
 
@@ -53,8 +53,10 @@ about its own light; with no such frame in the roll its offset is unknown.
 --keep-light: every frame takes the sun offset, so all scene light keeps its
 colour.
 
---black-mode defaults to luminance_black when --base is given, open_linear
-otherwise.
+With --base each channel runs into the base through a soft toe, as film does
+(--soft-toe, a curve under open_linear); --black-mode luminance_black takes the
+base's light off instead, --black-mode open_linear neither. Without --base:
+open_linear.
 The JSON carries strict RFC-8259 numbers (no NaN/Infinity), a reproducibility
 manifest, clean typed `edit_profile` payloads (`adjustments.film_negative` with
 explicit curve and matrix resets), and separate `diagnostics`.
@@ -1198,9 +1200,8 @@ def parse_args(argv):
         type=float,
         metavar="P",
         help=(
-            f"emit base-anchored 1-parameter soft-toe HDCurveR/G/B (default sharpness P={SOFT_TOE_DEFAULT_P}, "
-            "range 0.5..20.0) under BlackMode=open_linear to suppress near-base shadow color casts; "
-            "requires --base"
+            "sharpness P (range 0.5..20.0) of the base-anchored soft toe, HDCurveR/G/B under BlackMode=open_linear; "
+            f"the default with --base, at P={SOFT_TOE_DEFAULT_P}, unless --black-mode is given; requires --base"
         ),
     )
     ap.add_argument("--matrix", help="NamiColor digital mask, 9 row-major values (Custom preset): "
@@ -1216,7 +1217,8 @@ def parse_args(argv):
     ap.add_argument("--w", type=float, default=DEFAULT_W,
                     help=f"CineonReferenceWhite W (default {DEFAULT_W})")
     ap.add_argument("--black-mode", choices=BLACK_MODES, default=None,
-                    help="NamiColor BlackMode (default: luminance_black with --base, open_linear otherwise)")
+                    help="NamiColor BlackMode, without a soft toe (default: open_linear, "
+                    "with the soft toe if --base is given)")
     ap.add_argument("--basis", default=None,
                     help="processing basis label/JSON recorded in the reproducibility manifest")
     ap.add_argument("--json", help="write the full strict-JSON result here")
@@ -1303,8 +1305,9 @@ def main(argv=None):
         check_choices(a, meta)
     except ValueError as exc:
         sys.exit(f"invalid parameter: {exc}")
-    # a soft toe is a curve under open_linear; otherwise the base is what black is measured from
-    black_mode = a.black_mode or ("luminance_black" if a.base and a.soft_toe is None else "open_linear")
+    if a.base and a.black_mode is None and a.soft_toe is None:
+        a.soft_toe = SOFT_TOE_DEFAULT_P
+    black_mode = a.black_mode or "open_linear"
 
     try:
         target = parse_target(a, proc, meta, black_mode) if a.green or a.base else None

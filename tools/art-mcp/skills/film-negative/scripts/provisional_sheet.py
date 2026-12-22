@@ -99,7 +99,7 @@ def film_terms(shift: list[float]) -> dict[str, Any]:
 
 
 VIEW = {
-    "print_projection": {"enabled": True, "target": "kodak_endura_premier_v1", "view": "stock"},
+    "print_projection": {"enabled": True, "target": "kodak_portra_endura_v1", "view": "stock"},
     "tone_curve": {"histogram_matching": False},
 }
 """The skill's default finish, so a provisional frame is read like a finished one."""

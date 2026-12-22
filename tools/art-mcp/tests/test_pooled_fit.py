@@ -282,7 +282,7 @@ def test_master_shift_places_the_film_and_channel_shifts_hold_the_colour(tmp_pat
     # which no one slider holds; placed and coloured apart, each part is within the span
     offs = {f"{i:02d}": (-0.1, 1.2) for i in range(4)}
     base_rgb = ",".join(str(float(v)) for v in lin(np.array([K[0] * 0.35 - 0.1, 0.35, K[2] * 0.35 + 1.2])))
-    r = run(tmp_path, roll(tmp_path, offs), "--base", base_rgb)
+    r = run(tmp_path, roll(tmp_path, offs), "--base", base_rgb, "--black-mode", "luminance_black")
     for f in offs:
         nc, total = r["frames"][f]["namicolor"], r["frames"][f]["diagnostics"]["shift"]
         assert min(total) < -namicolor_fold.SHIFT_SPAN
@@ -291,7 +291,7 @@ def test_master_shift_places_the_film_and_channel_shifts_hold_the_colour(tmp_pat
     assert "WARNING" not in capsys.readouterr().out
     # a base so far down that the parts cannot hold it either is said, not hidden
     deep = ",".join(str(float(v)) for v in lin(np.array([K[0] * 1.6 - 0.1, 1.6, K[2] * 1.6 + 1.2])))
-    r = run(tmp_path, roll(tmp_path, offs), "--base", deep)
+    r = run(tmp_path, roll(tmp_path, offs), "--base", deep, "--black-mode", "luminance_black")
     assert "outside what the sliders hold" in capsys.readouterr().out
     assert any("outside what the sliders hold" in note for note in r["weak"])
 
@@ -304,7 +304,8 @@ def test_base_anchor_puts_the_film_base_at_cineon_black(tmp_path, capsys):
     # Base at D_G=0.35 on the neutral line, sampled in frame 01 (s=2)
     base_d = np.array([K[0] * 0.35 - 0.1, 0.35, K[2] * 0.35 + 0.2]) - math.log10(2.0)
     base_rgb = ",".join(str(float(v)) for v in lin(base_d))
-    r = run(tmp_path, roll(tmp_path, offs, s=s), "--base", base_rgb, "--base-frame", "01")
+    r = run(tmp_path, roll(tmp_path, offs, s=s), "--base", base_rgb, "--base-frame", "01",
+            "--black-mode", "luminance_black")
     nc = r["frames"]["00"]["namicolor"]
     parse_adjustments(r["frames"]["00"]["edit_profile"]["adjustments"])
     g = nc["namicolor_input_gain"]
@@ -564,6 +565,22 @@ def test_uniform_surface_warns_with_single_informative_surface_frame(tmp_path, c
     out2 = capsys.readouterr().out
     assert r2["slopes"]["B"]["by_basis"]["uniform_surface_informative_frames"] == 0
     assert "disagrees between material" not in out2
+
+
+def test_a_base_gives_the_soft_toe_unless_a_black_mode_is_named(tmp_path):
+    picks = roll(tmp_path, {f"{i:02d}": (-0.1, 0.2) for i in range(4)})
+    base = ["--base", ",".join(str(float(v)) for v in lin(np.array([K[0] * 0.35 - 0.1, 0.35, K[2] * 0.35 + 0.2])))]
+
+    def settings(*args):
+        r = run(tmp_path, picks, *args)
+        nc = r["frames"]["00"]["namicolor"]
+        return r["manifest"]["soft_toe_p"], nc["black_mode"], bool(nc["hd_curve_g"])
+
+    assert settings(*base) == (namicolor.SOFT_TOE_DEFAULT_P, "open_linear", True)
+    assert settings(*base, "--soft-toe", "4") == (4.0, "open_linear", True)
+    for mode in ("luminance_black", "open_linear"):
+        assert settings(*base, "--black-mode", mode) == (None, mode, False)
+    assert settings("--green", f"{DEN_G},{S_G}") == (None, "open_linear", False)
 
 
 def test_soft_toe_emits_valid_hd_curves_and_suppresses_shadow_cast(tmp_path):

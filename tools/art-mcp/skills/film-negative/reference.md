@@ -279,7 +279,7 @@ Recall `h_c = (1023 * q_c - 685) / 300` (or `pchip_c(D_ana_c)`).
 
 ART supports three `BlackMode` options:
 
-1. **`BlackMode=open_linear`** (engine default; default in `pooled_fit.py` without `--base`, default in `calibrate_film.py`):
+1. **`BlackMode=open_linear`** (engine default; default in `pooled_fit.py`, with a soft toe when `--base` is given, and in `calibrate_film.py`):
    ```
    E_film_c = W * 10^(h_c)
    ```
@@ -289,7 +289,7 @@ ART supports three `BlackMode` options:
    `h = 0` (code 685) gives `E_film = W`. The final black point belongs to the
    display stage (Print Projection or the external grade).
 
-2. **`BlackMode=luminance_black`** (default in `pooled_fit.py` when `--base` is given):
+2. **`BlackMode=luminance_black`** (`pooled_fit.py --base ... --black-mode luminance_black`):
    ```
    E_lifted_c = (W / (1 - b)) * 10^(h_c) = c0 * 10^(h_c + 590/300)
    Y = w_r * E_lifted_R + w_g * E_lifted_G + w_b * E_lifted_B   # Y row of ART's D50 working space (Rec2020: 0.2790, 0.6753, 0.0456)
@@ -833,11 +833,12 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
      colour and exposure sets the brightness.
    - Keep `g / den_G = 500/1023 = 0.4888` (scene-linear exponent `e = 1.67`,
      Cineon spacing).
-   - Default `BlackMode`: **`luminance_black`** when `--base` is given (anchoring
-     base green at code 95 and checking all 3 base channels in
-     `diagnostics.base_anchor_check`), or **`open_linear`** otherwise (and always
-     `open_linear` when `--soft-toe` is used, to avoid double black subtraction).
-   - **Optional base-anchored soft-toe (`--base R,G,B --soft-toe [P]`)**:
+   - `BlackMode` is **`open_linear`**. `--base` anchors base green at code 95,
+     checks all 3 base channels in `diagnostics.base_anchor_check`, and adds the
+     soft toe below. `--black-mode luminance_black` takes the base's light off
+     instead of the toe, never on top of it; `--black-mode open_linear` with
+     `--base` does neither.
+   - **Base-anchored soft toe (default with `--base`; `--soft-toe P` sets its sharpness)**:
      replaces the sharp linear extension near film base with per-channel
      14-knot monotonic PCHIP `HDCurveR/G/B` curves (including a bounded-slope
      anchor knot right at `D_base` capping sub-base grain extrapolation to
@@ -847,10 +848,18 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
      the curves (`namicolor_gain = [0, 0, 0]`, `namicolor_shift = [0, 0, 0]`,
      `black_mode = "open_linear"`). Midtones/highlights match linear NamiColor
      asymptotically (`< 0.002` dex above `D_base + 0.75 D`), while near-base
-     shadows roll off smoothly to neutral zero exposure per channel. It is for
-     underexposed or warm indoor frames whose blue or red comes close to the
-     base (e.g. `< 0.15 D` above it) and keeps a colour cast under the linear
-     fit.
+     shadows roll off smoothly to neutral zero exposure per channel.
+   - Why the toe is the default: against a published characteristic curve
+     (spektrafilm's Kodak UltraMax 400), its light is within `0.04` log10 from
+     `0.04 D` above the base upward and `0.06` at `0.02 D`. `luminance_black` is
+     the same formula with `P = 1` on luminance: at `0.07 D` it reads `0.46` too
+     dark (1.5 stops), at `0.2 D` still `0.2`, which blocks the shadows of thin
+     negatives. Plain `open_linear` reads `0.3` too light at `0.02 D` and leaves
+     the base grey. One stock's curve was compared, not a measurement of the
+     roll in hand.
+   - The toe acts per channel, so it can move the colour of what lies close to
+     the base either way; `diagnostics.toe_neutral_shifts_ev` gives the move at
+     each neutral.
    - Each frame's JSON output separates a clean, strictly valid typed
      `edit_profile` (`adjustments.film_negative`: `enabled`, `film_type`,
      `input_gamma`, `namicolor_input_gain`, `namicolor_gain`,
