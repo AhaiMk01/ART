@@ -1,3 +1,6 @@
+import io
+import json
+import re
 import sys
 from pathlib import Path
 
@@ -249,6 +252,100 @@ def test_edit_of_several_images_with_one_failing(axi, tmp_path):
     assert code == 1, out  # some images failed
     assert "edited: 1 of 2" in out and "failed[1]{image,error}:" in out and "not_open" in out
     assert "Exposure/Compensation,0,1.5" in out
+
+
+def items_file(tmp_path, items):
+    file = tmp_path / "items.json"
+    file.write_text(items if isinstance(items, str) else json.dumps(items), encoding="utf-8")
+    return file
+
+
+def compensation(axi, image):
+    return re.search(r"Exposure/Compensation,([^,\n]+)", axi("profile", image)[1])
+
+
+def test_edit_items_gives_each_image_its_own_edit(axi, tmp_path):
+    a, b = two_images(tmp_path)
+    axi("open", a, b)
+    items = [
+        {"path": str(a), "adjustments": {"exposure": {"compensation": 0.5, "black": 0.1}}},
+        {"path": str(b), "adjustments": {"exposure": {"compensation": 1.5}},
+         "raw_edits": [{"group": "Exposure", "key": "Black", "value": "0.1"}]},
+    ]  # fmt: skip
+    code, out = axi("edit", "--items", items_file(tmp_path, items))
+
+    assert code == 0, out
+    assert "edited: 2 of 2" in out
+    # What both got is said once, each image's own under its name.
+    assert out.count("Exposure/Black") == 1 and "changed_in_every_image" in out
+    of_a, of_b = out[out.index("image: A.ARW"):].split("image: B.ARW")
+    assert "Exposure/Compensation,0,0.5" in of_a and "Exposure/Compensation,0,1.5" in of_b
+    assert compensation(axi, a)[1] == "0.5" and compensation(axi, b)[1] == "1.5"
+
+
+def test_edit_items_reads_stdin(axi, image, monkeypatch):
+    axi("open", image)
+    items = [{"path": str(image), "adjustments": {"exposure": {"compensation": 0.5}}}]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\ufeff" + json.dumps(items)))
+    code, out = axi("edit", "--items", "-")
+
+    assert code == 0, out
+    assert "Exposure/Compensation,0,0.5" in out
+
+
+def test_edit_items_applies_two_edits_of_one_image_in_order(axi, image, tmp_path):
+    axi("open", image)
+    items = [{"path": str(image), "adjustments": {"exposure": {"compensation": v}}} for v in (0.5, 1.5)]
+    code, out = axi("edit", "--items", items_file(tmp_path, items))
+
+    assert code == 0, out
+    assert "Exposure/Compensation,0,0.5" in out and "Exposure/Compensation,0.5,1.5" in out
+
+
+def test_edit_items_with_one_failing_still_edits_the_others(axi, tmp_path):
+    a, b = two_images(tmp_path)
+    axi("open", a, b)
+    items = [
+        {"path": str(a), "adjustments": {"exposure": {"compensation": 999}}},
+        {"path": str(b), "adjustments": {"exposure": {"compensation": 1.5}}},
+    ]
+    code, out = axi("edit", "--items", items_file(tmp_path, items))
+
+    assert code == 1, out
+    assert "edited: 1 of 2" in out and "A.ARW" in out and "out_of_range" in out
+    assert compensation(axi, a) is None and compensation(axi, b)[1] == "1.5"
+
+
+@pytest.mark.parametrize(
+    ("items", "says"),
+    [
+        ("not json", "JSON"),
+        ("[]", "no images"),
+        ([{"adjustments": {}}], "--items[0].path"),
+        ([{"path": "A.ARW", "set": {}}], "--items[0].set"),
+    ],
+)
+def test_edit_items_refuses_a_list_it_cannot_read_before_changing_anything(axi, tmp_path, items, says):
+    a, _ = two_images(tmp_path)
+    axi("open", a)
+    if isinstance(items, list) and items:
+        items = [{"path": str(a), "adjustments": {"exposure": {"compensation": 1.5}}}] + items
+        says = says.replace("[0]", "[1]")
+    code, out = axi("edit", "--items", items_file(tmp_path, items))
+
+    assert code == 2 and says in out
+    assert compensation(axi, a) is None
+
+
+def test_edit_items_stands_alone(axi, image, tmp_path):
+    axi("open", image)
+    file = items_file(tmp_path, [{"path": str(image), "adjustments": {"exposure": {"compensation": 0.5}}}])
+    for more in ([image], ["--all"], ["--set", "Exposure/Black=0.1"], ["--adjust", "{}"]):
+        code, out = axi("edit", "--items", file, *more)
+        assert code == 2 and "--items names its images" in out
+    assert compensation(axi, image) is None
+    code, out = axi("edit", "--items", tmp_path / "gone.json")
+    assert code == 1 and "cannot read --items" in out
 
 
 def test_reset_says_what_it_discarded(axi, image):

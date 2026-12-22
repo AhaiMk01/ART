@@ -105,6 +105,7 @@ COMMANDS = {
             [
                 "art-axi edit IMG_1.ARW --set Exposure/Compensation=0.5",
                 'art-axi edit a.ARW b.ARW --adjust \'{"exposure":{"compensation":0.5}}\'',
+                "art-axi edit --items per-image.json",
             ],
             {"--raw-edits": "use --set Group/Key=value (repeatable)", "--adjustments": "use --adjust '<json>'"},
         ),

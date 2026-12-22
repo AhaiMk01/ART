@@ -3,6 +3,8 @@ and ``preset``."""
 
 import argparse
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 from art_mcp.axi import toon
@@ -97,29 +99,81 @@ def build_edit(p: Parser) -> None:
         "--adjust", metavar="JSON",
         help='curated adjustments as a JSON object, e.g. \'{"exposure":{"compensation":0.5}}\' (art-axi describe)',
     )  # fmt: skip
+    p.add_argument(
+        "--items", metavar="FILE",
+        help="a different edit per image, instead of PATHs, --set and --adjust: a JSON file (- for stdin) with a "
+        'list of {"path", "adjustments"?, "raw_edits"?: [{"group", "key", "value"}]}',
+    )  # fmt: skip
     p.add_argument("--full", action="store_true", help="also print the groups touched (one image only)")
+
+
+ITEMS_EXAMPLE = """[{"path":"a.ARW","adjustments":{"exposure":{"compensation":0.5}}}, ...]"""
+
+
+def read_items(source: str) -> list[Any]:
+    """The ``EditItem`` list of ``--items``, all of it checked before anything changes."""
+    from pydantic import TypeAdapter, ValidationError
+
+    from art_mcp.schema import EditItem
+
+    try:
+        # utf-8-sig: PowerShell's redirections can put a byte order mark in front
+        text = sys.stdin.read().removeprefix("\ufeff") if source == "-" else Path(source).read_text("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Failure(f"cannot read --items {source}: {e}", code="not_found") from e
+    try:
+        items = TypeAdapter(list[EditItem]).validate_json(text)
+    except ValidationError as e:
+        first = e.errors()[0]
+        where = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in first["loc"])
+        raise UsageError(f"--items{where}: {first['msg']}", f"--items takes {ITEMS_EXAMPLE}") from e
+    if not items:
+        raise UsageError("--items lists no images", f"--items takes {ITEMS_EXAMPLE}")
+    return items
+
+
+def edit_requests(a: argparse.Namespace) -> list[tuple[str, dict[str, Any] | None, list[Any] | None]]:
+    """What to edit: each image with its adjustments and raw edits."""
+    from art_mcp.schema import RawEdit
+
+    if a.items is not None:
+        if a.paths or a.all or a.raw or a.adjust is not None:
+            raise UsageError(
+                "--items names its images and their edits: give no PATH, --all, --set or --adjust with it",
+                ["art-axi edit --items <file>", "a second `art-axi edit` for what every image shares"],
+            )
+        return [(item.path, item.adjustments, item.raw_edits) for item in read_items(a.items)]
+    if not a.raw and a.adjust is None:
+        raise UsageError(
+            "nothing to change: give --set and/or --adjust, or --items",
+            ["art-axi edit <path> --set Group/Key=value", "art-axi edit --items <file>  (a different edit per image)"],
+        )
+    adjustments = adjustments_arg(a.adjust)
+    raw = [RawEdit(**r) for r in a.raw] or None
+    return [(path, adjustments, raw) for path in a.paths]
 
 
 def run_edit(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     from art_mcp.render import profile_ops
-    from art_mcp.schema import RawEdit
 
-    if not a.raw and a.adjust is None:
-        raise UsageError("nothing to change: give --set and/or --adjust", "art-axi edit <path> --set Group/Key=value")
-    adjustments = adjustments_arg(a.adjust)
-    raw = [RawEdit(**r) for r in a.raw] or None
-    session = ctx.session()
-    if a.full and len(a.paths) > 1:
+    requests = edit_requests(a)
+    if a.full and len(requests) > 1:
         raise UsageError("--full goes with one image", "art-axi edit <path> --full ...")
+    session = ctx.session()
     # One image at a time, each all-or-nothing: an image that fails is its own
     # error and the others still change, and every result lists its keys.
     results: list[tuple[str, dict[str, Any] | None, str | None]] = []
-    for path in a.paths:
+    for path, adjustments, raw in requests:
         try:
             before = call(lambda path=path: profile_before(session, path), path)
-            result = call(lambda path=path: profile_ops.edit_profile(session, path, adjustments, raw, a.full), path)
+            result = call(
+                lambda path=path, adjustments=adjustments, raw=raw: profile_ops.edit_profile(
+                    session, path, adjustments, raw, a.full
+                ),
+                path,
+            )
         except Failure as e:
-            if len(a.paths) == 1:
+            if len(requests) == 1:
                 raise
             results.append((path, None, f"{e.code}: {e}"))
             continue
@@ -130,19 +184,35 @@ def run_edit(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         if not out.get("changed") and not out.get("implied") and not out.get("created"):
             out = {"edit": "no change (the values were already set)", **out}
         results.append((path, out, None))
-    if len(a.paths) == 1:
+    if len(requests) == 1:
         return results[0][1] or {}
     done = [out for _, out, _ in results if out is not None]
-    folder, label = image_labels(a.paths)
+    folder, label = image_labels([path for path, _, _ in requests])
     failures = [{"image": label[path], "error": error} for path, _, error in results if error]
-    summary = {"edited": f"{len(done)} of {len(results)}", **({"folder": folder} if folder else {})}
+    summary: dict[str, Any] = {"edited": f"{len(done)} of {len(results)}", **({"folder": folder} if folder else {})}
     if failures:
         summary["failed"] = rows(failures, ["image", "error"])
     if done and all(out == done[0] for out in done):
         # The same change to every image: said once.
         return {**summary, **done[0]}
-    items = [{"image": label[path], **out} for path, out, _ in results if out is not None]
-    return {**summary, "images": items}
+    edited = [{"image": label[path], **out} for path, out, _ in results if out is not None]
+    shared = take_shared(edited)
+    if shared:
+        summary["changed_in_every_image"] = shared
+    return {**summary, "images": edited}
+
+
+def take_shared(images: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Take the changes every image has out of each one's `changed`, so a table says them once."""
+    tables = [image.get("changed", []) for image in images]
+    shared = [row for row in tables[0] if all(row in table for table in tables)] if tables else []
+    for image, table in zip(images, tables, strict=True):
+        own = [row for row in table if row not in shared]
+        if own:
+            image["changed"] = own
+        else:
+            image.pop("changed", None)
+    return shared
 
 
 def profile_before(session: Any, path: str) -> dict[str, dict[str, str]]:

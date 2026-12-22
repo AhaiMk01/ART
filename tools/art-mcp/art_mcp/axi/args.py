@@ -92,7 +92,7 @@ def open_in(ctx: Context, folder: Path) -> list[str]:
 def select_paths(ctx: Context, command: Command, a: argparse.Namespace) -> str | None:
     """Settle ``a.paths``: the open images with --all, else the PATHs given
     without sidecar files. Returns a note on what was skipped, if anything."""
-    if not hasattr(a, "paths"):
+    if not hasattr(a, "paths") or getattr(a, "items", None) is not None:  # `edit --items` names its images
         return None
     if getattr(a, "all", False):
         if a.paths:

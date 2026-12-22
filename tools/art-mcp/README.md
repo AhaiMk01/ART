@@ -448,7 +448,8 @@ uv run --directory tools/art-mcp art-axi save /raw/IMG_1.ARW
 
 Commands: `open`, `close`, `reset`, `profile` (default: only values that
 differ from ART's default; `--all` for every one), `edit` (`--set
-Group/Key=value`, `--adjust '<json>'`), `describe`, `preview`, `stats`,
+Group/Key=value`, `--adjust '<json>'`, or `--items <file>` for a different edit
+per image: the JSON list `edit_profile` takes as `items`, `-` for stdin), `describe`, `preview`, `stats`,
 `sample`, `save`, `export` (one `--out` file, or several images into
 `--out-dir`), `inspect`, `sheet` (a contact sheet to look at; `--record
 <folder>` saves it as a numbered pass), and `server` (`start`, `stop`, `status`
