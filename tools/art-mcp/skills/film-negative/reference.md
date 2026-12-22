@@ -74,10 +74,55 @@ Crop does not move the pixel grid; rotation and mirroring do. A box or square
 found before an orientation change is in the old grid: values already sampled
 there stay valid, the coordinates do not. Find them again in the new
 orientation (`frame_candidates.py` reads each frame as its profile turns and
-mirrors it) rather than converting by hand. On a 38-frame roll with frames at
-`0`, `90` and `270` degrees, all mirrored, boxes found after orienting matched
-the ones found before and converted by hand to within the frames' own edge
-width.
+mirrors it) rather than converting by hand.
+
+## Frame candidates
+
+`scripts/frame_candidates.py` reads un-inverted copies of the frames, with
+exposure compensation and Print Projection off, so a finished roll reads as it
+did before the fit. It keeps each frame's rotation and mirroring. For each
+frame it gives:
+
+- `crop`: the candidate picture box in frame pixels, as `[Crop]` uses them, and
+  `inset`, the width of its edge transition. `roll_items.py crop` moves every
+  side in by that frame's own `inset`.
+- `from_roll`: box sides that were not visible in the frame and were placed by
+  the picture size the roll shares. A magenta line on the sheet marks where the
+  frame's own pair of edges disagrees with the box.
+- `base`: film-base squares beside the picture with their source-stage values.
+  `d_vs_frame_mD` is how far a square lies from the others of its frame. One
+  that does not agree with them, or that touches a hole, edge print or the
+  picture, is not base.
+
+A holder that hides the rebate gives no squares, and a frame without edges no
+box. `--json` keeps all of it in one file: correct a `crop`, set it to null, or
+delete a `base` row there, and the later steps read the corrected file.
+
+## Keeping a roll resumable
+
+`scripts/roll_project.py record <roll.json> <step> --in ... --out ...` notes
+what a step read and wrote; `check` names what is missing, which steps are
+stale, the settings that changed and the frames they reach. Redo and record
+those, and leave the current ones alone. `roll.json` holds fingerprints only:
+parameters stay in the sidecars, picks and reports. The script expands patterns.
+
+- Record every step that leaves files behind: flat-field, picks, fit, applying
+  it, export. Name everything the step read, and put its options in `--note`.
+- A sidecar is named by settings, never whole, because ART rewrites the file
+  whenever it saves: `"*.arp#Film Negative"` for applying a fit,
+  `"*.arp#Film Negative+Crop+Print Projection"` for an export, `#Group.Key` for
+  one key. Only their values are compared.
+- `unnamed_changes` lists groups that changed in a sidecar outside what any step
+  names. They make nothing stale. When one is a decision to keep, such as a hand
+  correction, record it as a step naming that setting.
+- `art-axi open <folder>` restores the frames from the saved sidecars.
+
+To test one step (a changed script, another option), leave the roll alone:
+`scripts/step_replay.py sandbox <roll.json> <step> <new folder>` builds a folder
+holding only what the step was recorded to read, you run the step there with
+`ART_AXI_HOME` set to the `axi_home` it prints, and `compare <roll.json> <step>
+<folder>` measures what it wrote against the accepted outputs. A step is only as
+isolated as its record.
 
 ## NamiColor and the processing basis
 
@@ -144,6 +189,12 @@ Always inspect `get-info` / `inspect_image` before fitting and record both
 | `none` | No input TRC applied (`InputProfile=(none)`) | Linear passthrough (`InputGamma` applies for unprofiled non-RAW scans; `1.0` for linear, numeric `gamma` for power-encoded scans). |
 | `unsupported_icc_trc` | Input ICC profile lacks separable per-channel r/g/b TRCs (e.g. LUT-only profile) | Rejected on `ColorSpace=0` (INPUT) and `stage="source"`, `space="input"` spot sampling. Use `ColorSpace=1` (WORKING) with `InputGamma=1.0`, or assign a matrix/TRC profile. |
 | `ocio_profile` | OpenColorIO input transform | Rejected on `ColorSpace=0` (INPUT). Use `ColorSpace=1` (WORKING) with `InputGamma=1.0`. |
+
+For the pinned recipes leave `White Balance/Equal` out of `--set`: ART omits it
+at its default on a TIFF (use `--adjust` if `white_balance.equal` ever has to
+change).
+
+The default `InputProfile=(cameraICC)` refuses an `InputGamma` other than 1.
 
 These fields are honest diagnostics, never hard blockers: uncalibrated rolls
 without DCP or ICC profiles work directly once the input transfer assumption is
@@ -302,6 +353,12 @@ taken with Print Projection off.
     common points ≈ `+1` print EV; positive red adds cyan dye), `preflash` (`[0, 1]`,
     additive exposure fraction before development), `print_gamma` (`[0.25, 4.0]`, scene
     contrast around `0.18`), `viewing_flare` (`[0, 0.2]`, neutral veiling light lifting black).
+  - **Use**: freeze the roll's conversion first. Neither the negative's slopes and
+    offsets nor the printer lights make up for each other. Scene values above
+    `1.0` are handled smoothly, so do not lower the scene exposure only to fit
+    `[0, 1]`; `agx_neutral_v1` is graded with `Exposure.Compensation` alone.
+    A digital RAW can go through the same targets: leave `[Film Negative]` off
+    and use its normal white balance and camera characterization.
   - **Discovery, validation, and scene-linear export**:
     - `list_print_stocks` / `art-axi stocks` / `art_list_print_stocks` lists the built-in
       targets (derived spectral stocks + `agx_neutral_v1`) with `model_type`, `default_view`,
@@ -644,11 +701,7 @@ fitting, using the squares inside one frame (`d_vs_frame_mD` of
   `collect_picks.py --base-from` does this against the roll's median base.
 
 Without visible base neither check exists: say so, and treat the shared setup
-as an assumption. On one camera-scanned roll of 38 frames the as-shot white
-balance ran from 3078 K to 3331 K and moved the base's `D_B - D_G` by ±30 mD
-between frames; one fixed value left ±6 mD. After shutter normalization the
-base level still moved ±55 mD, and the perforations moved with it on the five
-frames checked.
+as an assumption.
 
 ## Pooled roll fit (NamiColor — primary uncalibrated workflow)
 
@@ -743,6 +796,11 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
      (green `0`; red and blue hold the colour). A part outside the span means
      the film base is far down the capture's range: the script warns, and the
      scan needs more exposure.
+   - `s_G` comes from `--base`, or from `--green den_G,s_G` when there is none;
+     without either the script folds nothing. Under `open_linear` it multiplies
+     all three channels by the same factor, `10^(1023 * s_G / (300 * den_G))`,
+     so any value within the sliders' span (`--green 1,0`) gives the same
+     colour and exposure sets the brightness.
    - Keep `g / den_G = 500/1023 = 0.4888` (scene-linear exponent `e = 1.67`,
      Cineon spacing).
    - Default `BlackMode`: **`luminance_black`** when `--base` is given (anchoring
@@ -759,7 +817,10 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
      the curves (`namicolor_gain = [0, 0, 0]`, `namicolor_shift = [0, 0, 0]`,
      `black_mode = "open_linear"`). Midtones/highlights match linear NamiColor
      asymptotically (`< 0.002` dex above `D_base + 0.75 D`), while near-base
-     shadows roll off smoothly to neutral zero exposure per channel.
+     shadows roll off smoothly to neutral zero exposure per channel. It is for
+     underexposed or warm indoor frames whose blue or red comes close to the
+     base (e.g. `< 0.15 D` above it) and keeps a colour cast under the linear
+     fit.
    - Each frame's JSON output separates a clean, strictly valid typed
      `edit_profile` (`adjustments.film_negative`: `enabled`, `film_type`,
      `input_gamma`, `namicolor_input_gain`, `namicolor_gain`,
@@ -777,11 +838,11 @@ slopes that rolls actually set, never prior-weighted results:
 
 ```json
 [{"roll": "roll-01", "film": "Kodak UltraMax 400",
-  "camera": "Sony A7III", "light": "white LED panel",
+  "camera": "<camera>", "light": "white LED panel",
   "basis": {"input_profile": "(cameraICC)", "working": "Rec2020",
             "color_space": 1, "input_gamma": 1},
-  "kR": 0.781, "kB": 1.030,
-  "kR_boot90": [0.772, 0.789], "kB_boot90": [1.012, 1.051]}]
+  "kR": 0.80, "kB": 1.00,
+  "kR_boot90": [0.79, 0.81], "kB_boot90": [0.98, 1.02]}]
 ```
 
 An entry with the same film, camera, light, and basis is a preset (`--slopes`).
@@ -850,6 +911,12 @@ What `calibrate_film.py` performs:
    `MatrixBasis` (or `MatrixPreset=identity` when $M_D \approx I$) and verifies
    that parsing the serialized `.arp` snippet reproduces scored model
    predictions to machine precision.
+
+To use the result, apply the `.arp` snippet of the `.filmcal.json`
+(`[Color Management]`, `[White Balance]`, `[Film Negative]` with its
+`MatrixBasis`) to rolls of the same film and rig. Per frame, set
+`Exposure.Compensation` and, for scene light, a small `NamiColorShift`; finish
+as for any roll.
 
 ## Choosing neutral references
 
