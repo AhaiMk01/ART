@@ -48,7 +48,8 @@ For each frame:
    `get_profile`; a returned batch result alone does not mean the edits applied.
    Inspect all four edges and corners at adequate preview size. Correct white
    strips, holder or rebate; preserve actual scene content. Check rounded
-   picture corners as well as the straight edges.
+   picture corners as well as the straight edges. `scripts/roll_check.py edges`
+   lays out the four sides of every exported picture, outer edge up.
 4. Keep enough geometry evidence to explain the chosen framing and revisit an
    uncertain edge. After inversion, inspect any newly visible borders and
    correct the geometry before trusting content-derived adjustments.

@@ -142,6 +142,22 @@ def read_picks(sources: list[Path]) -> dict[str, FramePicks]:
     return picks
 
 
+def roll_images(roll: Path, picks: dict[str, FramePicks]) -> dict[str, str]:
+    """The roll's images by name, which every frame of the picks has to be among."""
+    if not roll.is_dir():
+        raise UsageError(f"{roll} is not a folder")
+    images = {Path(item.path).name: item.path for item in export_ops.folder_items(str(roll), None, None)}
+    unknown = [name for name in picks if name not in images]
+    if unknown:
+        by_stem = {Path(name).stem: name for name in images}
+        meant = [by_stem[Path(name).stem] for name in unknown if Path(name).stem in by_stem]
+        raise UsageError(
+            f"not in {roll}: {' '.join(unknown)}",
+            f"name each frame by its file name, extension included: {' '.join(meant)}" if meant else None,
+        )
+    return images
+
+
 # ---- the capture multiplier ----
 
 
@@ -189,19 +205,9 @@ def moved(square: Square, avg: Values) -> float | None:
 def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     if a.out.exists() and not a.overwrite:
         raise Failure(f"{a.out} exists", "choose a new --out path, or add --overwrite", "exists")
-    if not a.roll.is_dir():
-        raise UsageError(f"{a.roll} is not a folder")
     picks = read_picks(a.picks)
+    images = roll_images(a.roll, picks)
     levels, base = base_levels(a.base_from, a.space) if a.base_from else (None, None)
-    images = {Path(item.path).name: item.path for item in export_ops.folder_items(str(a.roll), None, None)}
-    unknown = [name for name in picks if name not in images]
-    if unknown:
-        by_stem = {Path(name).stem: name for name in images}
-        meant = [by_stem[Path(name).stem] for name in unknown if Path(name).stem in by_stem]
-        raise UsageError(
-            f"not in {a.roll}: {' '.join(unknown)}",
-            f"name each frame by its file name, extension included: {' '.join(meant)}" if meant else None,
-        )
     captures = capture(picks, levels)
     names = [name for name in images if name in picks]
 

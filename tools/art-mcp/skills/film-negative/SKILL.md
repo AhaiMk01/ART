@@ -26,11 +26,11 @@ Open the roll with `art-axi open <folder>` (or `open_image`); edits then change 
 | 2. Input settings, flat-field | `edit`; [flat-field.md](flat-field.md) for linear TIFFs | the processing basis |
 | 3. First look, orientation | `provisional_sheet.py <folder>` *, then `edit` | scenes, light groups, upright and unmirrored frames |
 | 4. Picture boxes, film base | `frame_candidates.py <folder> --json frames.json` * | boxes and base squares, corrected by you |
-| 5. Neutral picks | one file per frame, then `collect_picks.py <folder> <picks folder> --out picks.json` * | measured picks |
+| 5. Neutral picks | one file per frame, then `collect_picks.py <folder> <picks folder> --out picks.json` *, `roll_check.py picks` * | measured picks, looked at on marked sheets |
 | 6. Fit | `pooled_fit.py picks.json --base R,G,B --json fit.json` | slopes, offsets, settings per frame |
-| 7. Apply | `roll_items.py fit fit.json <folder>` and `roll_items.py crop frames.json <folder>`, each into `art-axi edit --items -` | converted, cropped frames |
+| 7. Apply | `roll_items.py fit fit.json <folder>` and `roll_items.py crop frames.json <folder>`, each into `art-axi edit --items -`; `roll_check.py neutrals` * | converted, cropped frames that hold the fit |
 | 8. Exposure and finish | `edit`, `stats` | final positives |
-| 9. Check and export | `sheet`, `stats`, `preflight.py <folder> --converted`, `export` | delivered files |
+| 9. Check and export | `sheet`, `stats`, `preflight.py <folder> --converted`, `export`, `roll_check.py edges <exports>` * | delivered files |
 
 Run the scripts from `tools/art-mcp`: those marked * and `preflight.py` in its environment (`uv run --no-sync python skills/film-negative/scripts/<name>`; without `--no-sync`, uv may reinstall the package under a running server and break it), the others with `uv run skills/film-negative/scripts/<name>`. The text at the head of each script gives its formats and options.
 
@@ -68,7 +68,7 @@ Settle rotation and mirroring now. Film scanned from the wrong side mirrors ever
 
 ### Picture boxes and film base
 
-`frame_candidates.py` proposes, for one roll at a time, a picture box and film-base squares per frame, and draws them on a sheet. They are candidates: look at the sheet and accept, correct or drop each one in the JSON file. How to read the sheet is in "Frame candidates". Where a holder hides the rebate or a frame shows no edges there is nothing to read; do not invent it. Verify all four edges in an enlarged crop of the final render ("Per-frame geometry").
+`frame_candidates.py` proposes, for one roll at a time, a picture box and film-base squares per frame, and draws them on a sheet. They are candidates: look at the sheet and accept, correct or drop each one in the JSON file. How to read the sheet is in "Frame candidates". Where a holder hides the rebate or a frame shows no edges there is nothing to read; do not invent it. Verify all four edges of every exported picture on the sheets of `roll_check.py edges` ("Per-frame geometry").
 
 The base also tests the shared setup, before frames are pooled. It is one material, so across the roll its colour (the differences between its channel densities) must agree, and its level may differ only by capture exposure; the scatter of the squares inside one frame says what agreement means. A colour that moves more means something ahead of the logarithm changed per frame, usually the as-shot white balance. A level that moves after shutter, ISO and aperture are accounted for means each frame's `s` must come from its own base ("Capture exposure normalization"). Without visible base, say that the shared setup is an assumption.
 
@@ -76,7 +76,7 @@ The base also tests the shared setup, before frames are pooled. It is one materi
 
 Slopes and offsets come only from `pooled_fit.py`, never from hand adjustment.
 
-**Pick.** Follow "Choosing neutral references": clean frame, neutral by material, one light, measurable squares, independent objects and tones, active search. Choose by looking at the picture, never by how grey a spot reads or whether it agrees with a fit. Two or more brightness levels on one flat, near-neutral matte surface under one light may be added as `uniform_surface`; they inform the slope only. Pickers record places and materials; `collect_picks.py` measures them, so no sampled value is copied by hand. Each frame also needs its capture multiplier `s`, which is 1 unless given: `--base-from frames.json` takes it from the frame's own base and prints the matching `--base`; without base, work it out from shutter, ISO and aperture ("Capture exposure normalization") and put it in the frame's file.
+**Pick.** Follow "Choosing neutral references": clean frame, neutral by material, one light, measurable squares, independent objects and tones, active search. Choose by looking at the picture, never by how grey a spot reads or whether it agrees with a fit. Two or more brightness levels on one flat, near-neutral matte surface under one light may be added as `uniform_surface`; they inform the slope only. Pickers record places and materials; `collect_picks.py` measures them, so no sampled value is copied by hand. Then look at every square on the sheets of `roll_check.py picks` and show them to the user. Each frame also needs its capture multiplier `s`, which is 1 unless given: `--base-from frames.json` takes it from the frame's own base and prints the matching `--base`; without base, work it out from shutter, ISO and aperture ("Capture exposure normalization") and put it in the frame's file.
 
 To see a positive while picking, put a temporary conversion in the working profiles (Film Negative on with equal channel gains, `[ToneCurve]` curve linear, brightness per frame with exposure) and leave it unsaved. Keep that view the same while picking. Squares are sampled at `stage: "source"`, ahead of the inversion, so the view decides only where you look. The fit's settings replace it whole.
 
@@ -90,7 +90,7 @@ To see a positive while picking, put a temporary conversion in the working profi
 
 The fit is done when every frame has a picks entry, an unset slope has passed the second search, graded neutrals decode neutral at `stage: "converted"`, and what remains is explained by scene light. Mark conversions resting on a prior and `uncertain` picks only as provisional. When a roll sets its own slope, offer to add it to `film-slopes.json`.
 
-**Apply.** The fit file holds the complete film-negative settings of each frame, resets included; `roll_items.py` passes them on whole. Master gain and black stay `0`, `namicolor_fit_base` stays `false`, and brightness is set with exposure.
+**Apply.** The fit file holds the complete film-negative settings of each frame, resets included; `roll_items.py` passes them on whole. Master gain and black stay `0`, `namicolor_fit_base` stays `false`, and brightness is set with exposure. Then run `roll_check.py neutrals` with `--fit`: it reads the material squares as converted, beside what the fit left there. The two are one conversion computed twice, so a frame where they part does not hold this fit.
 
 ## Workflow B: calibrated
 
