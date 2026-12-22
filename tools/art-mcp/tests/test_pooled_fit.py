@@ -692,3 +692,35 @@ def test_soft_toe_guardrails(tmp_path, capsys):
     out_bad = capsys.readouterr().out
     assert "at or below --base in R/B" in out_bad
     assert any("at or below --base in R/B" in w for w in r_bad["weak"])
+
+
+def near_base_roll(tmp_path, wrong=0.0, base=True):
+    """Two frames of one light, their neutrals from near the base up; in the first the one nearest the
+    base is off by ``wrong`` D in blue. The base is 0.3 D in green."""
+    greens = [0.32, 0.9, 1.4]
+    frames = {}
+    for f in ("a", "b", "c"):
+        squares = []
+        for i, g in enumerate(greens):
+            D = [0.8 * g + 0.05, g, 1.1 * g + 0.1 + (wrong if f == "a" and i == 0 else 0)]
+            avg = lin(np.array(D)).tolist()
+            squares.append({"basis": "material", "object_id": f"o{i}", "avg": avg, "sd": [v * 0.01 for v in avg]})
+        frames[f] = {"light": "daylight", "squares": squares}
+    level = ",".join(str(v) for v in lin(np.array([0.8 * 0.3 + 0.05, 0.3, 1.1 * 0.3 + 0.1])))
+    args = ["--slopes", "0.8,1.1", *(["--base", level] if base else [])]
+    picks = tmp_path / "near.json"
+    picks.write_text(json.dumps({"frames": frames}))
+    return run(tmp_path, picks, *args)
+
+
+def test_a_neutral_near_the_base_hardly_moves_its_frame(tmp_path):
+    exact = near_base_roll(tmp_path)["frames"]["a"]["B"]["final"]
+    unweighted = near_base_roll(tmp_path, wrong=0.05, base=False)["frames"]["a"]["B"]["final"] - exact
+    weighted = near_base_roll(tmp_path, wrong=0.05)["frames"]["a"]["B"]["final"] - exact
+    assert abs(weighted) < abs(unweighted) / 5
+
+
+def test_light_error_is_one_far_from_the_base_and_grows_towards_it():
+    assert pf.light_error(2.0, 1.667) == pytest.approx(1, abs=1e-3)
+    assert pf.light_error(0.01, 1.667) == pytest.approx(26.6, abs=0.1)
+    assert math.isfinite(pf.light_error(-0.1, 1.667))

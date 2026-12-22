@@ -41,8 +41,11 @@ group with no neutrals have no offset otherwise). --green: green's den_G (defaul
 into NamiColor gains and shifts (the master shift is green's, the channel shifts
 what red and blue differ from it by; master gain and black 0, FitBase off); --base
 sets s_G instead, anchoring green of the film base (or thinnest on-film area) at
-code 95 and checking all 3 channels under luminance_black. --black-mode defaults
-to luminance_black when --base is given, open_linear otherwise.
+code 95 and checking all 3 channels under luminance_black. It also says how much
+light a reading stands for: a neutral close to the base shows the base's colour
+whatever lit it, so it counts for less in its frame's offset (`light_error`).
+--black-mode defaults to luminance_black when --base is given, open_linear
+otherwise.
 The JSON carries strict RFC-8259 numbers (no NaN/Infinity), a reproducibility
 manifest, clean typed `edit_profile` payloads (`adjustments.film_negative` with
 explicit curve and matrix resets), and separate `diagnostics`.
@@ -59,7 +62,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from namicolor import BLACK_MODES, DEFAULT_FLOOR, DEFAULT_W, SOFT_TOE_DEFAULT_P, SOFT_TOE_P_RANGE
+from namicolor import (
+    BLACK_MODES,
+    CODES,
+    CODES_PER_DECADE,
+    DEFAULT_FLOOR,
+    DEFAULT_W,
+    SOFT_TOE_DEFAULT_P,
+    SOFT_TOE_P_RANGE,
+)
 from namicolor_fold import (
     G_CINEON,
     NAME,
@@ -203,6 +214,15 @@ def var(r, c, k):
     return float(r["sd"][c] ** 2 + (k * r["sd"][1]) ** 2 + SIG_MODEL ** 2)
 
 
+def light_error(above_base, decades_per_d):
+    """How many times larger an error in density is in the light it stands for, ``above_base`` D over the
+    film base: about 1 far above it, without limit towards it.
+
+    What a layer received is what its density adds to the base, `10^(decades_per_d * above_base) - 1`."""
+    decades = max(decades_per_d * above_base, 1e-6)  # at the base or under it: no light to read
+    return -1.0 / math.expm1(-decades * math.log(10.0))
+
+
 def informative_frames(rows, span=SPAN):
     """Frames carrying at least one intercept group with D_G span >= `span`."""
     by_group = {}
@@ -238,7 +258,16 @@ def fit_channel(rows, c, k_fixed=None):
     All multi-observation intercept groups (`material` frames and
     `uniform_surface` objects) contribute to `k`. Frame neutral offsets `offs`
     and `se` are computed strictly from non-`uniform_surface` rows.
+
+    With ``k_fixed`` only the offsets, the scene light, are asked for, and each
+    row's error counts as the error in light it is (`light_error`, where the
+    film base is known). `se_reading` is `se` without that.
     """
+    read_as_light = [r.get("light_error", 1.0) if k_fixed is not None else 1.0 for r in rows]
+
+    def variances(k):
+        return np.array([var(r, c, k) * m * m for r, m in zip(rows, read_as_light, strict=True)], dtype=np.float64)
+
     groups = sorted({intercept_group(r) for r in rows})
     by = {g: [i for i, r in enumerate(rows) if intercept_group(r) == g] for g in groups}
     multi = [g for g in groups if len(by[g]) >= 2]
@@ -255,7 +284,7 @@ def fit_channel(rows, c, k_fixed=None):
     rw = np.ones(len(rows), dtype=np.float64)
     scale = 1.0
     for _ in range(50):
-        v = np.array([var(r, c, k) for r in rows], dtype=np.float64)
+        v = variances(k)
         w = rw / v
         stats = {}
         num = den = 0.0
@@ -285,13 +314,12 @@ def fit_channel(rows, c, k_fixed=None):
         k = k_new
         if done and k_fixed is None:
             break
-    v = np.array([var(r, c, k) for r in rows], dtype=np.float64)
-    w = np.maximum(rw, 1e-6) / v
+    w = np.maximum(rw, 1e-6) / variances(k)
     group_offs = {}
     for g in groups:
         idx = by[g]
         group_offs[g] = float(np.average(y[idx] - k * x[idx], weights=w[idx]))
-    offs, se = {}, {}
+    offs, se, se_reading = {}, {}, {}
     # Dispersion multiplier for SE never shrinks below 1.0 (the physical model floor SIG_MODEL).
     se_scale = max(scale, 1.0)
     neutral_frames = sorted({r["frame"] for r in rows if r.get("basis") != "uniform_surface"})
@@ -299,7 +327,8 @@ def fit_channel(rows, c, k_fixed=None):
         idx = [i for i, r in enumerate(rows) if r["frame"] == f and r.get("basis") != "uniform_surface"]
         offs[f] = float(np.average(y[idx] - k * x[idx], weights=w[idx]))
         se[f] = se_scale * math.sqrt(1.0 / w[idx].sum())
-    return dict(k=k, offs=offs, se=se, group_offs=group_offs, rw=rw, scale=scale)
+        se_reading[f] = se_scale * math.sqrt(1.0 / sum(w[i] * read_as_light[i] ** 2 for i in idx))
+    return dict(k=k, offs=offs, se=se, se_reading=se_reading, group_offs=group_offs, rw=rw, scale=scale)
 
 
 def bootstrap(rows, c, n=300, min_valid_frac=MIN_BOOT_VALID_FRAC):
@@ -489,6 +518,9 @@ def shrink(fits, meta, frames_fit, keep=None):
     groups = {}
     for f, m in meta.items():
         groups.setdefault(m["light"], []).append(f)
+    # How much the light of a group varies is a property of the group: one frame with nothing but
+    # near-base neutrals, whose own error is without limit, must not make it look like none.
+    read = {c: fits[c].get("se_reading", fits[c]["se"]) for c in (0, 2)}
     stats = {}
     for light, fs in groups.items():
         fitted = [f for f in fs if f in frames_fit]
@@ -497,7 +529,7 @@ def shrink(fits, meta, frames_fit, keep=None):
         tau2 = 1e-6
         if len(fitted) >= 2:
             t = [float(np.var([fits[c]["offs"][f] for f in fitted], ddof=1))
-                 - float(np.mean([fits[c]["se"][f] ** 2 for f in fitted])) for c in (0, 2)]
+                 - float(np.mean([read[c][f] ** 2 for f in fitted])) for c in (0, 2)]
             tau2 = max(float(np.mean(t)), 1e-6)
         mean = {}
         for c in (0, 2):
@@ -567,14 +599,19 @@ def fit_roll(
     slopes: dict[int, float] | None = None,
     prior: tuple[dict[int, float], float] | None = None,
     keep_light: str | None = None,
+    base: tuple[float, float] | None = None,
     say: Callable[[str], Any] = lambda text: None,
 ) -> RollFit:
     """Fit a roll's evidence (`load`): steps 3-6 of reference.md, "Pooled roll fit".
 
-    ``slopes`` fixes the slopes (channel 0 and 2), ``prior`` is `(slopes, sd)`.
+    ``slopes`` fixes the slopes (channel 0 and 2), ``prior`` is `(slopes, sd)`,
+    ``base`` the film base's green density and the decades of light per D.
     ``say`` gets the report line by line. Raises `FitError` when the evidence
     does not carry what is asked for.
     """
+    if base:
+        rows = {basis: [dict(r, light_error=light_error(float(r["D"][1]) - base[0], base[1])) for r in rs]
+                for basis, rs in rows.items()}
     mat, surf, unc, cee = (rows[b] for b in ("material", "uniform_surface", "uncertain", "C"))
     lines = mat + surf  # what a slope may come from; never uncertain rows
     report: dict[str, Any] = dict(
@@ -672,10 +709,11 @@ def fit_channels(mat, surf, slopes=None):
             k, scale = float(joint["k"]), float(joint["scale"])
         else:
             k, scale = float(slopes[c]), None
-        fit = fits[c] = dict(k=k, offs={}, se={}, group_offs={}, rw=np.array([]), surf_rw=np.array([]))
+        fit = fits[c] = dict(k=k, offs={}, se={}, se_reading={}, group_offs={}, rw=np.array([]), surf_rw=np.array([]))
         if mat:
             own = fit_channel(mat, c, k)
-            fit.update(offs=own["offs"], se=own["se"], group_offs=dict(own["group_offs"]), rw=own["rw"])
+            fit.update({key: own[key] for key in ("offs", "se", "se_reading", "rw")})
+            fit["group_offs"] = dict(own["group_offs"])
             scale = float(own["scale"]) if scale is None else scale
         fit["scale"] = 1.0 if scale is None else scale
         if surf:
@@ -952,6 +990,7 @@ def fit_uncertain_only(mat, unc, fits, report, say):
         for f in lone:
             fits[c]["offs"][f] = own["offs"][f]
             fits[c]["se"][f] = math.hypot(own["se"][f], doubt)
+            fits[c]["se_reading"][f] = math.hypot(own["se_reading"][f], doubt)
     return lone
 
 
@@ -1029,7 +1068,8 @@ def summary(rows_mD, prefix):
 
 
 def report_material(mat, fits, final, report, say):
-    say("\nmaterial rows: frame | object | D_G | fit resid R, B (mD) | final resid R, B (mD) | robust weight R, B")
+    say("\nmaterial rows: frame | object | D_G | fit resid R, B (mD) | final resid R, B (mD) | robust weight R, B"
+        + (" | error in light, times" if any("light_error" in r for r in mat) else ""))
     all_fit, all_final = [], []
     for i, r in sorted(enumerate(mat), key=lambda t: (t[1]["frame"], t[1]["D"][1])):
         w = [float(fits[c]["rw"][i]) for c in RB]
@@ -1041,10 +1081,12 @@ def report_material(mat, fits, final, report, say):
         report["material"].append(dict(
             frame=r["frame"], obj=r["obj"], material=r["material"],
             D_G=float(r["D"][1]), resid_fit=fitted, resid_final=left, rw=w,
+            **{key: float(r[key]) for key in ("light_error",) if key in r},
         ))
         say(f"  {r['frame']} | {r['obj'][:36]:<36} | {r['D'][1]:.2f} | "
             f"{fitted[0]:+5.0f} {fitted[1]:+5.0f} | {left[0]:+5.0f} {left[1]:+5.0f} | "
-            f"{w[0]:.2f} {w[1]:.2f}" + ("  <- low weight" if min(w) < 0.3 else "")
+            f"{w[0]:.2f} {w[1]:.2f}" + (f" | {r['light_error']:.1f}" if "light_error" in r else "")
+            + ("  <- low weight" if min(w) < 0.3 else "")
             + ("  <- final shows the scene light" if recorded else ""))
     if not all_fit:
         return
@@ -1233,7 +1275,7 @@ def check_choices(a, meta):
                          f"({', '.join(lights)})")
 
 
-def parse_target(a, proc: Processing, meta, black_mode, say) -> Target:
+def parse_target(a, proc: Processing, meta, black_mode) -> Target:
     """`--green` and `--base`: where green goes."""
     green = numbers(a.green or "1")
     if len(green) not in (1, 2):
@@ -1249,7 +1291,6 @@ def parse_target(a, proc: Processing, meta, black_mode, say) -> Target:
             raise ValueError("--base requires 3 comma-separated R,G,B values")
         d_base = proc.density(base) + proc.capture_density(meta[a.base_frame]["s"] if a.base_frame else 1.0)
         s_g = anchor(d_base, den_g, gain)
-        say(f"\nanchor: film base D_G {float(d_base[1]):.3f} at code 95 (BlackMode={black_mode}) -> s_G {s_g:.5f}")
     elif len(green) > 1:
         s_g = require_finite(green[1], "s_G")
     else:
@@ -1272,7 +1313,15 @@ def main(argv=None):
     black_mode = a.black_mode or ("luminance_black" if a.base and a.soft_toe is None else "open_linear")
 
     try:
-        fit = fit_roll(rows, meta, slopes=slopes, prior=prior, keep_light=a.keep_light, say=print)
+        target = parse_target(a, proc, meta, black_mode) if a.green or a.base else None
+    except ValueError as exc:
+        sys.exit(f"invalid fold parameter: {exc}")
+    base = None
+    if target is not None and target.d_base is not None:
+        base = (float(target.d_base[1]), target.input_gain / target.den_g * CODES / CODES_PER_DECADE)
+
+    try:
+        fit = fit_roll(rows, meta, slopes=slopes, prior=prior, keep_light=a.keep_light, base=base, say=print)
     except FitError as exc:
         sys.exit(str(exc))
     manifest = dict(
@@ -1291,14 +1340,13 @@ def main(argv=None):
         manifest["keep_light"] = a.keep_light
     result = dict(manifest=manifest, **fit.report)
 
-    if fit.k is not None and (a.green or a.base):
+    if fit.k is not None and target is not None:
         if fit.search_again:
             print("\nNamiColor: not printed: search the frames listed under STEP 1 NOT DONE again, then refit")
         else:
-            try:
-                target = parse_target(a, proc, meta, black_mode, print)
-            except ValueError as exc:
-                sys.exit(f"invalid fold parameter: {exc}")
+            if base:
+                print(f"\nanchor: film base D_G {base[0]:.3f} at code 95 (BlackMode={black_mode}) "
+                      f"-> s_G {target.s_g:.5f}")
             captures = {f: m["s"] for f, m in meta.items()}
             folded = fold(fit.k, fit.offsets, captures, proc, target, rows=rows, say=print)
             for f, settings in folded.frames.items():
