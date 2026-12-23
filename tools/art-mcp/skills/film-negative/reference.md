@@ -821,8 +821,19 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
      script reports what the roll alone gives (JSON `roll_k`, `k: null`) and
      stops: no offsets, residuals, uncertain-row comparisons or NamiColor.
    - When the slope remains unset after the second search, use a same-basis
-     `--slopes` preset or a `--prior kR,kB,sd` from `film-slopes.json` (or
-     `1,1,0.15` when no record exists).
+     `--slopes` preset or a `--prior kR,kB` from `film-slopes.json` (or `1,1`
+     when no record exists). The prior does not replace what the roll shows:
+     the two are averaged, each by its error, and the report gives both. The
+     roll's error is `sqrt(a^2 / S + t^2 * sum((S_f / S)^2))`, with `S_f` the
+     squared `D_G` spread of frame `f`'s neutrals about their mean and `S` their
+     sum. `a` is one neutral's miss of its frame's line (11 mD in red, 21 in
+     blue) and `t` one frame's miss of the film's slope (0.042, 0.065). On 10
+     pick sets of 5 rolls it matched what 1 to 4 frames really missed the slope
+     of the roll's other frames by; the bootstrap, where it gave a number, said a
+     third of it. The prior's is 0.15 unless given. There the average was about as good as a
+     prior from similar rolls, and far better than one that is off (red error
+     0.06 against 0.24 for `1,1`). Never pass an unset roll's own number
+     (`roll_k`) as `--slopes`: that hides that it is not settled.
 6. **Each frame's offset**: frames of a roll share the film and the capture, not
    the light, so no frame says anything about the light of another.
    - A frame with neutrals keeps the offset they give (`final` equals `fit`),
@@ -932,7 +943,7 @@ slopes that rolls actually set, never prior-weighted results:
 
 An entry with the same film, camera, light, and basis is a preset (`--slopes`).
 Otherwise the nearest entries with the same camera, light, and basis give the
-prior (`--prior kR,kB,sd`), or `1,1,0.15` when none match. Ask the user before
+prior (`--prior kR,kB`), or `1,1` when none match. Ask the user before
 appending a newly set roll slope.
 
 For an RGB LED roll, record the `basis` object `rgb_led_capture.py` reports

@@ -200,12 +200,16 @@ def test_single_frame_of_uncertain_rows_takes_the_prior(tmp_path):
     assert "weak: uncertain rows only" in f["notes"]
 
 
-def test_one_frame_never_outweighs_the_prior(tmp_path):
+def test_one_frames_slope_and_the_prior_count_by_their_errors(tmp_path):
     # a single frame carries a slope of its own, but resampling one frame has
-    # no spread: the prior must not be overruled by a zero-width interval
-    r = run(tmp_path, roll(tmp_path, {"01": (-0.1, 0.2)}), "--prior", "1,1,0.15")
-    for ch in "RB":
-        assert r["slopes"][ch]["posterior"] == pytest.approx(1.0)
+    # no spread: its error is what one frame is known to miss a film's slope by
+    r = run(tmp_path, roll(tmp_path, {"01": (-0.1, 0.2)}), "--prior", "1,1")
+    for ch, c in (("R", 0), ("B", 2)):
+        s = r["slopes"][ch]
+        assert s["data_se"] is None and s["roll_se"] > pf.SLOPE_SD[c][1]
+        w = 1 / s["roll_se"] ** 2, 1 / pf.PRIOR_SD ** 2
+        assert s["k"] == s["posterior"] == pytest.approx((w[0] * K[c] + w[1]) / sum(w))
+        assert s["slope_source"] == "prior_posterior"
     # uncertain rows at two levels in one frame do not set a slope either
     D = [np.array([K[0] * dg - 0.1, dg, K[2] * dg + 0.2]) for dg in (0.9, 1.4)]
     sq = [dict(material="granite", object_id=f"rock{i}", basis="uncertain",
@@ -214,6 +218,22 @@ def test_one_frame_never_outweighs_the_prior(tmp_path):
     p.write_text(json.dumps(dict(frames={"01": dict(light="daylight", squares=sq)})))
     r = run(tmp_path, p, "--prior", "1,1,0.15")
     assert r["slopes"]["B"]["k"] == 1.0 and r["slopes"]["B"]["fixed"] == "prior"
+
+
+def test_the_error_of_a_slope_falls_with_spread_and_with_frames():
+    def rows(*frames):
+        return [dict(frame=f"{i}", obj=f"{j}", basis="material", D=np.array([d, d, d]))
+                for i, dg in enumerate(frames) for j, d in enumerate(dg)]
+
+    for c in (0, 2):
+        off_line, off_film = pf.SLOPE_SD[c]
+        one = pf.slope_error(rows((0.8, 1.2)), c)
+        assert one == pytest.approx(np.hypot(off_line / np.sqrt(0.08), off_film))
+        assert pf.slope_error(rows((0.9, 1.1)), c) > one > pf.slope_error(rows((0.6, 1.4)), c)
+        assert pf.slope_error(rows((0.8, 1.2), (0.7, 1.1)), c) == pytest.approx(one / np.sqrt(2))
+        # a frame that says nothing about the slope neither helps nor counts as one more
+        assert pf.slope_error(rows((0.8, 1.2), (1.0,), (1.1, 1.1)), c) == pytest.approx(one)
+        assert pf.slope_error(rows((0.8,), (1.2,)), c) == np.inf
 
 
 def test_frame_of_uncertain_rows_keeps_its_own_weak_offset(tmp_path):

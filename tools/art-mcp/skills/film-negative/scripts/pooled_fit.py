@@ -31,9 +31,9 @@ avg/sd: sample_spots at stage "source", in the processing basis.
 --flare: veiling offset in source units (0..32767.5), subtracted before the log
 (NamiColor Flare = value / 65535). --slopes: a preset for the same film and
 basis; only offsets are fitted. --prior: when the slope is not set, weight the
-roll's own slope (its frame-bootstrap spread, only when >=3 informative frames
-and >=50% valid resamples) against this prior and refit the offsets with the
-result. Without --slopes or --prior an unset slope stops the run after the
+roll's own slope, however few frames it comes from, by its error (`slope_error`)
+against this prior and refit the offsets with the result.
+Without --slopes or --prior an unset slope stops the run after the
 checks: offsets, residuals and comparisons all depend on it. --green: green's
 den_G (default 1) and shift s_G, to fold the result into NamiColor gains and
 shifts (the master shift is green's, the channel shifts what red and blue differ
@@ -122,6 +122,12 @@ SUN = "sun"
 NEUTRAL_SD = {0: 0.008, 2: 0.013}
 """How far, in D of red and blue, one well exposed neutral lies from the others of its frame: measured on 8 pick
 sets of 5 rolls. Closer to the base it means `light_error` times as much."""
+SLOPE_SD = {0: (0.011, 0.042), 2: (0.021, 0.065)}
+"""Red's and blue's two sources of error in a slope (`slope_error`): one neutral off its frame's line, in D, and one
+frame's slope off the film's. Measured on 10 pick sets of 5 rolls, as what the slope of 1-4 of a roll's frames misses
+that of its other frames by."""
+PRIOR_SD = 0.15
+"""How far a prior from another film may lie from this one's slope, unless --prior says otherwise."""
 SUN_SD = {0: 0.030, 2: 0.047}
 """How far the sun offset lies from what a frame in any other light gets from its own well exposed neutrals: measured
 on the same rolls. A frame's own offset has to be better than this to be worth having."""
@@ -325,6 +331,24 @@ def checked_dg_range(rows, span=SPAN):
 
 
 # ---- one channel's statistics ----
+
+
+def slope_error(rows, c):
+    """The error to expect of the slope ``rows`` give, infinite when no group has two levels.
+
+    A resampling of so few frames as an unset slope has can't tell it. This is `SLOPE_SD`'s: the neutrals of a
+    group miss its line, which counts less the wider they lie apart, and a frame's slope misses the film's."""
+    levels = {}
+    for r in rows:
+        levels.setdefault(intercept_group(r), []).append(r["D"][1])
+    spread = {}
+    for (_, frame, *_), x in levels.items():
+        spread[frame] = spread.get(frame, 0.0) + float(np.sum((np.array(x) - np.mean(x)) ** 2))
+    total = sum(spread.values())
+    if total <= 0.0:
+        return float("inf")
+    off_line, off_film = SLOPE_SD[c]
+    return math.sqrt(off_line ** 2 / total + off_film ** 2 * sum((s / total) ** 2 for s in spread.values()))
 
 
 def fit_channel(rows, c, k_fixed=None):
@@ -729,7 +753,7 @@ def fit_roll(
         combined = {}
         for c in RB:
             combined[c], sd = weigh_prior(
-                source, c, fits[c]["k"], spread[c]["data_se"], prior, bool(reasons), report["slopes"][NAME[c]], say
+                source, c, fits[c]["k"], slope_error(lines, c), prior, bool(reasons), report["slopes"][NAME[c]], say
             )
             if reasons:
                 half[c] = 1.645 * sd
@@ -978,33 +1002,32 @@ def weigh_prior(source, c, k_roll, se, prior, apply, entry, say):
     """The roll's slope and the prior's, each by its own spread: the combined slope and its sd. Only a
     slope the roll does not set (``apply``) is replaced by it; ``entry`` records either."""
     k0, sd0 = prior[0][c], prior[1]
-    known = math.isfinite(se)
+    known = source != "prior" and math.isfinite(se)
     inv_data = 1.0 / (se ** 2) if known else 0.0
     inv_prior = 1.0 / (sd0 ** 2)
     k = (k_roll * inv_data + k0 * inv_prior) / (inv_data + inv_prior)
     sd = 1.0 / math.sqrt(inv_data + inv_prior)
-    told = dict(prior=float(k0), prior_sd=float(sd0), data_se=float(se) if known else None)
+    told = dict(prior=float(k0), prior_sd=float(sd0), roll_se=float(se) if known else None)
     if not apply:
         entry.update(slope_source="roll", **told, posterior_comparison=float(k), posterior_sd=float(sd),
                      posterior_applied=False)
         say(f"k_{NAME[c]} kept from the roll; the prior {k0:.3f} is "
             f"{abs(k_roll - k0) / math.hypot(se, sd0):.1f} sd away")
         return k, sd
-    from_prior = source == "prior" or not known
     entry.update(
         k=float(k),
         roll_k=None if source == "prior" else float(k_roll),
-        slope_source="prior" if from_prior else "prior_posterior",
+        slope_source="prior_posterior" if known else "prior",
         **told,
         posterior=float(k),
         posterior_sd=float(sd),
         posterior_applied=True,
     )
-    if from_prior:
-        say(f"k_{NAME[c]} {k:.3f} from prior {k0:.3f} (sd {sd0:.3f}; data_se undefined); offsets refitted with it")
-    else:
+    if known:
         say(f"k_{NAME[c]} {k:.3f} from the prior {k0:.3f} (sd {sd0:.3f}) and the roll's "
             f"{k_roll:.3f} (sd {se:.3f}); offsets refitted with it")
+    else:
+        say(f"k_{NAME[c]} {k:.3f} from the prior alone (sd {sd0:.3f}); offsets refitted with it")
     return k, sd
 
 
@@ -1265,7 +1288,7 @@ def parse_args(argv):
     ap.add_argument("--flare", default="0,0,0")
     ap.add_argument("--slopes", help="kR,kB preset: fit offsets only")
     ap.add_argument("--prior", help="kR,kB[,sd]: when the slope is not set, combine the roll's "
-                    "slope with this prior (sd default 0.05) and refit the offsets")
+                    f"slope with this prior (sd default {PRIOR_SD}) and refit the offsets")
     ap.add_argument("--keep-light", action="store_true",
                     help="one rule for the whole roll: every frame takes the film's offset in direct sun, "
                     "so its scene light shows as recorded")
@@ -1331,7 +1354,7 @@ def parse_slopes(a):
         if len(values) not in (2, 3):
             raise ValueError("--prior requires kR,kB[,sd]")
         k0 = {0: require_positive(values[0], "prior.kR"), 2: require_positive(values[1], "prior.kB")}
-        prior = (k0, require_positive(values[2] if len(values) > 2 else 0.05, "prior.sd"))
+        prior = (k0, require_positive(values[2] if len(values) > 2 else PRIOR_SD, "prior.sd"))
     return slopes, prior
 
 
