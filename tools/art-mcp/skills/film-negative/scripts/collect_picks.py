@@ -14,12 +14,16 @@ mirroring, pick again.
 
 A picks file holds one frame, or several as `{"frames": {"<name>": {...}}}`:
 
-    {"frame": "01.ARW", "light": "sun", "searches": 1,
+    {"frame": "01.ARW", "up": "top", "light": "sun", "searches": 1,
      "squares": [{"label": "M1", "basis": "material", "material": "white paint",
                   "object_id": "van", "x": 3900, "y": 3100, "size": 64}, ...]}
 
 `basis` is material, uniform_surface, uncertain or C; x, y is the square's centre
-in frame pixels. `light` says what lights the subject, in your words; the fit
+in frame pixels. `up` is the side of the picture, as the picker saw it, on which
+the top of the scene lies: top, right, bottom or left; left out when the picture
+does not show it. A frame whose top lies elsewhere stops the collection, with the
+`Rotate` that would set it upright: turn it and pick again, or correct `up` when
+the picker was wrong. `light` says what lights the subject, in your words; the fit
 reads one of them, "sun", for direct sun. What else a file says (reason, content, `level`) is kept.
 
 A frame's capture multiplier `s` is the one its picks file gives, or 1. With
@@ -48,6 +52,7 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 from frame_candidates import scratch_copy
+from orientation import GROUP, rotate_after
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from art_mcp.axi import core
@@ -56,11 +61,14 @@ from art_mcp.axi.output import shown
 from art_mcp.axi.state import default_home
 from art_mcp.render import export_ops, sampling_ops
 from art_mcp.render.errors import RenderError
+from art_mcp.render.session import RenderSession
 from art_mcp.sampling import MAX_SIZE, MIN_SIZE, SPACES, Spot
 
 PROG = "collect_picks.py"
 Basis = Literal["material", "uniform_surface", "uncertain", "C"]
 Values = list[float]
+UPRIGHT_BY = {"top": 0, "left": 90, "bottom": 180, "right": 270}
+"""By the side the top of the scene lies on: the clockwise turn that sets the picture upright."""
 emit = core.emit
 
 
@@ -78,6 +86,7 @@ class Square(BaseModel):
 class FramePicks(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    up: Literal["top", "right", "bottom", "left"] | None = None
     light: str = Field(min_length=1)
     s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     searches: int = Field(default=1, ge=0)
@@ -193,6 +202,25 @@ def capture(picks: dict[str, FramePicks], levels: dict[str, float] | None) -> di
     return {name: (levels[name], "base") if name in levels else (p.s, "picks") for name, p in picks.items()}
 
 
+# ---- the orientation ----
+
+
+def lying(session: RenderSession, picks: dict[str, FramePicks], images: dict[str, str]) -> list[dict[str, Any]]:
+    """The frames whose picker saw the top of the scene on another side than the top."""
+    turns = {name: UPRIGHT_BY[p.up] for name, p in picks.items() if p.up not in (None, "top")}
+    scratch, failed = scratch_copy(session, [images[name] for name in turns])
+    rows = []
+    for name, clockwise in turns.items():
+        if images[name] in failed:
+            rows.append({"name": name, "error": failed[images[name]]})
+            continue
+        with scratch.image(images[name]) as wp:
+            coarse = dict(wp.changes.profile.get(GROUP, {}))
+        now, then = coarse.get("Rotate", "0"), rotate_after(coarse, clockwise)
+        rows.append({"name": name, "error": f"the scene's top is on the {picks[name].up}: Rotate {now} -> {then}"})
+    return rows
+
+
 # ---- the command ----
 
 
@@ -211,6 +239,9 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     levels, base = base_levels(a.base_from, a.space) if a.base_from else (None, None)
     captures = capture(picks, levels)
     names = [name for name in images if name in picks]
+    turned = lying(ctx.session(), picks, images)
+    if turned:
+        return {"out": None, "written": "nothing: a picker saw these frames lying wrong", "failed": turned}
 
     scratch, failed = scratch_copy(ctx.session(), [images[name] for name in names if picks[name].squares])
     frames, rows, errors = {}, [], []
@@ -254,6 +285,7 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         **({"base": ",".join(f"{v:.1f}" for v in base)} if base else {}),
         "frames": rows,
         "without_picks": [name for name in images if name not in picks],
+        "up_not_said": [name for name in names if picks[name].up is None],
         "failed": [],
     }
 

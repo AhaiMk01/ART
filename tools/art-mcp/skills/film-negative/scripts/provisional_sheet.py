@@ -13,9 +13,10 @@ memory. Input settings already in a profile (input profile, film colour space,
 input gamma, flare, matrix) are kept; only the NamiColor terms, Print
 Projection and the tone-curve histogram matching are replaced, in the copy.
 
-With --turns each frame is shown in all four orientations, a row per frame, and
-under each the `[Coarse Transformation] Rotate` that gives it. It is for a frame
-whose upright side is in doubt: the one to choose is seen, not worked out.
+With --turns each frame is shown in all four orientations, and under each the
+`[Coarse Transformation] Rotate` that gives it. It is for a frame whose upright
+side is in doubt: the one to choose is seen, not worked out. Several frames take a
+row each; one frame alone is shown as large as a sheet allows.
 
 It runs on art-mcp's own modules, so use that project's environment, from
 `tools/art-mcp`:
@@ -37,6 +38,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
+from orientation import GROUP, rotate_after
 from PIL import Image
 
 from art_mcp.axi import core
@@ -61,8 +63,10 @@ CODE_PER_DECADE = 300 / 1023
 STATS_SIZE = 256
 """Long edge of the render the channel medians are read from: a median does not need more."""
 TURNS = (0, 90, 180, 270)
-TURNS_THUMB_SIZE = 600
-"""Long edge per picture with --turns: a row of four is still shown without shrinking."""
+TURNS_LAYOUT = {"thumb": 600, "columns": 4}
+"""--turns with several frames: a row of four is still shown without shrinking."""
+TURNS_LAYOUT_ONE = {"thumb": sheet_ops.MAX_THUMB_SIZE, "columns": 2}
+"""--turns with one frame: so is its two by two, at the largest size there is."""
 emit = core.emit
 
 
@@ -82,9 +86,10 @@ def parser() -> Parser:
     p.add_argument("--turns", action="store_true", help="each frame in all four orientations, with the Rotate of each")
     p.add_argument(
         "--thumb", type=int, metavar="PX",
-        help=f"long edge per picture (default {sheet_ops.DEFAULT_THUMB_SIZE}, with --turns {TURNS_THUMB_SIZE})",
+        help=f"long edge per picture, at most {sheet_ops.MAX_THUMB_SIZE} (default {sheet_ops.DEFAULT_THUMB_SIZE}; "
+        f"with --turns {TURNS_LAYOUT['thumb']}, for one frame {TURNS_LAYOUT_ONE['thumb']})",
     )  # fmt: skip
-    p.add_argument("--columns", type=int, metavar="N", help="pictures per row (with --turns 4)")
+    p.add_argument("--columns", type=int, metavar="N", help="pictures per row (with --turns 4, for one frame 2)")
     p.add_argument("--out", type=Path, metavar="FILE", help="also copy the sheet to this new .jpg")
     p.add_argument("--art-dir", metavar="FOLDER", help="ART's folder (default ART_DIR, PATH, newest install)")
     p.add_argument("--socket", metavar="PATH", help="ART-cli --server socket (default ART_SERVER_SOCKET)")
@@ -185,15 +190,9 @@ def edit_all(scratch: RenderSession, items: list[EditItem]) -> dict[str, str]:
 
 
 def turned(picture: Image.Image, coarse: dict[str, str]) -> dict[int, Image.Image]:
-    """A frame rendered with the ``coarse`` transformation, as it looks at each value of `Rotate`.
-
-    ART mirrors after it rotates, so in a mirrored frame a larger `Rotate` turns the picture the other way."""
-    now = int(coarse.get("Rotate", "0"))
-    mirrored = (coarse.get("HorizontalFlip") == "true") != (coarse.get("VerticalFlip") == "true")
-    return {
-        rotate: picture.rotate((rotate - now) * (1 if mirrored else -1) % 360, expand=True)  # counter-clockwise
-        for rotate in TURNS
-    }
+    """A frame rendered with the ``coarse`` transformation, as it looks at each value of `Rotate`."""
+    seen = {rotate_after(coarse, clockwise): picture.rotate(-clockwise, expand=True) for clockwise in TURNS}
+    return {rotate: seen[rotate] for rotate in TURNS}
 
 
 def show_turns(session: RenderSession, sheet: sheet_ops.SheetResult, columns: int, thumb: int) -> None:
@@ -207,7 +206,7 @@ def show_turns(session: RenderSession, sheet: sheet_ops.SheetResult, columns: in
             continue
         x, y, w, h = frame.box
         with session.image(Path(frame.path)) as wp:
-            coarse = dict(wp.changes.profile.get("Coarse Transformation", {}))
+            coarse = dict(wp.changes.profile.get(GROUP, {}))
         for rotate, picture in turned(frames.crop((x, y, x + w, y + h)), coarse).items():
             cells.append(Cell(f"Rotate={rotate}  {frame.name}", picture))
     grid, _ = compose(cells, columns, thumb, f"{LABEL}: which one is upright?")
@@ -217,13 +216,17 @@ def show_turns(session: RenderSession, sheet: sheet_ops.SheetResult, columns: in
 
 
 def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
-    thumb = a.thumb if a.thumb is not None else TURNS_THUMB_SIZE if a.turns else sheet_ops.DEFAULT_THUMB_SIZE
     if a.out is not None:
         if a.out.suffix.lower() not in (".jpg", ".jpeg"):
             raise UsageError("--out must end in .jpg")
         if a.out.exists() or a.out.is_symlink():
             raise Failure(f"{a.out} exists", "choose a new --out path", "exists")
     paths = select_paths(ctx, a)
+    layout = {"thumb": sheet_ops.DEFAULT_THUMB_SIZE, "columns": None}
+    if a.turns:
+        layout = TURNS_LAYOUT_ONE if len(paths) == 1 else TURNS_LAYOUT
+    thumb = layout["thumb"] if a.thumb is None else a.thumb
+    columns = layout["columns"] if a.columns is None else a.columns
     try:
         scratch, origin, failed = scratch_copy(ctx.session(), paths)
         zero = film_terms([0.0, 0.0, 0.0]) | VIEW
@@ -247,11 +250,11 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         failed |= edit_all(scratch, [EditItem(path=p, adjustments=film_terms(s)) for p, s in shifts.items()])
         shown_paths = [p for p in paths if p in shifts and p not in failed]
         sheet = sheet_ops.contact_sheet(
-            scratch, shown_paths, label=LABEL, columns=a.columns, thumb_size=thumb, record=False,
+            scratch, shown_paths, label=LABEL, columns=columns, thumb_size=thumb, record=False,
             on_progress=progress("render") if len(shown_paths) > 1 else None,
         )  # fmt: skip
         if a.turns:
-            show_turns(scratch, sheet, a.columns or len(TURNS), thumb)
+            show_turns(scratch, sheet, columns, thumb)
     except RenderError as e:
         raise core.failure_from(e, None) from e
     path = Path(sheet.path)

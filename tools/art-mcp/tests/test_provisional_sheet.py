@@ -210,6 +210,10 @@ def test_turns_shows_each_frame_four_times_and_stores_nothing(axi, roll, backend
 
     assert code == 0 and out["warnings"] == []
     assert [c.label for c in seen] == [f"Rotate={r}  {n}" for n in ("01.tif", "02.tif") for r in (0, 90, 180, 270)]
+    # Two wide by two high for a single frame, and larger.
+    code, one = axi("sheet", roll[0], "--turns")
+    assert code == 0 and one["warnings"] == []
+    assert one["width"] == 3 * 8 + 2 * 1024 and out["width"] == 5 * 8 + 4 * 600
     with Image.open(tmp_path / "turns.jpg") as image:
         assert image.size == (out["width"], out["height"])
     assert path.read_text() == before

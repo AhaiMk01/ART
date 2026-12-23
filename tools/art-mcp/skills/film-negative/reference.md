@@ -1015,8 +1015,9 @@ Principles:
 
 Steps:
 
-1. Render each frame at ~1600 px; note content, light, contamination, and
-   candidate areas.
+1. Render each frame at ~1600 px; note on which side of the picture the top of
+   the scene lies (what is ceiling or sky, what is floor, which way things hang
+   and stand), then content, light, contamination, and candidate areas.
 2. Place squares on every candidate area (>=10 per frame on >=4 objects across
    bands where available; doubtful ones become `uncertain`).
 3. Zoom check (`render_preview`, `marks`, `zoom: true`); move squares touching
@@ -1026,8 +1027,8 @@ Steps:
    diluted, one material within ~15 mD, different materials at similar D_G
    within ~25 mD.
 5. Record per square: material, `object_id`, x, y, size, basis (`material`,
-   `uniform_surface`, `uncertain`, or `C`) and reason, and per frame its light
-   and `searches`, in one JSON file per frame (format in `collect_picks.py`,
+   `uniform_surface`, `uncertain`, or `C`) and reason, and per frame `up`, its
+   light and `searches`, in one JSON file per frame (format in `collect_picks.py`,
    which measures the squares again and merges the files). Show marked previews
    (`M1`, `U1`, `C1`).
 6. After `pooled_fit.py`, revise basis only with a visible scene/material reason

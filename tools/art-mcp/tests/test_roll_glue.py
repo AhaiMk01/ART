@@ -7,9 +7,10 @@ import collect_picks
 import frame_candidates
 import pytest
 import roll_items
-from fake_backend import FakeArtBackend
+from fake_backend import DEFAULT_PROFILE, FakeArtBackend
 from PIL import Image
 
+from art_mcp import keyfile
 from art_mcp.axi import cli
 from art_mcp.axi.state import DiskStore, FileImageLocks, StatePreviews
 from art_mcp.render.session import RenderSession
@@ -161,6 +162,23 @@ def test_a_frame_searched_without_a_find_keeps_its_entry(collect, roll, picks, t
     assert json.loads(out.read_text())["frames"]["03.tif"] == {"light": "night", "s": 1, "searches": 2, "squares": []}
 
 
+@pytest.mark.parametrize(("flip", "rotate"), [("false", 0), ("true", 180)])
+def test_a_frame_its_picker_saw_lying_stops_the_collection(collect, roll, picks, tmp_path, flip, rotate):
+    coarse = {"Rotate": "270", "HorizontalFlip": flip, "VerticalFlip": "false"}
+    profile = keyfile.loads(DEFAULT_PROFILE) | {"Coarse Transformation": coarse}
+    (roll / "03.tif.arp").write_text(keyfile.dumps(profile))
+    found = {"frame": "03.tif", "light": "shade", "squares": []}
+    write(picks / "c.json", found | {"up": "left"})
+    out = tmp_path / "picks.json"
+    code, report = collect(roll, picks, "--out", out)
+    assert code == 1 and not out.exists()
+    assert report["failed"] == [{"name": "03.tif", "error": f"the scene's top is on the left: Rotate 270 -> {rotate}"}]
+
+    write(picks / "c.json", found | {"up": "top"})
+    code, report = collect(roll, picks, "--out", out)
+    assert code == 0 and report["up_not_said"] == ["01.tif", "02.tif"]
+
+
 @pytest.mark.parametrize(
     ("extra", "said"),
     [
@@ -169,6 +187,7 @@ def test_a_frame_searched_without_a_find_keeps_its_entry(collect, roll, picks, t
         ({"frame": "03.tif", "light": "x", "squares": [square(1, 1, "Material")]}, "squares.0.basis"),
         ({"frame": "03.tif", "light": "x", "squares": [{"basis": "C", "x": 1, "y": 1}]}, "object_id"),
         ({"frame": "03.tif", "squares": []}, "light"),
+        ({"frame": "03.tif", "light": "x", "up": "sky", "squares": []}, "up"),
         ({"frame": "03.tif", "light": "x", "s": 0, "squares": []}, "s:"),
         ({"note": "not picks"}, "not a picks file"),
     ],
