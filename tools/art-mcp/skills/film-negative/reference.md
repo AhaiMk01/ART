@@ -746,9 +746,13 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
    With `--base`, a frame's own offset weighs each neutral by what its density
    says about light. Near the base the film's curve is flat, so a small density
    error is a large error in light, and at the base itself every material shows
-   the base's colour. `error in light, times` in the report is that factor. The
-   slopes are not weighted this way. A frame whose neutrals all lie there has an
-   offset with a large error; look for a denser neutral in it.
+   the base's colour. `error in light, times` in the report is that factor. With
+   the soft toe on, a neutral's offset is the one that renders it neutral through
+   that toe, not the straight line's; the residuals are read the same way. The
+   slopes are neither read nor weighted this way. A neutral no further above the
+   base than its own error shows no light. A frame with no other kind is noted
+   `no basis for its colour`: its offset is the base's colour with a large error,
+   so look for a denser neutral in it, and say so if there is none.
 4. **Nonlinearity warning (multi-cause, NOT an automatic flare diagnosis)**:
    strictly on true slope rows (`material` + `uniform_surface`) with span >= `0.5 D_G`, sufficient
    multi-observation groups, full numerical rank (`matrix_rank(X) == ncol`), and

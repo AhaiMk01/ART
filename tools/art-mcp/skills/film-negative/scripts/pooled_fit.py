@@ -39,9 +39,10 @@ den_G (default 1) and shift s_G, to fold the result into NamiColor gains and
 shifts (the master shift is green's, the channel shifts what red and blue differ
 from it by; master gain and black 0, FitBase off); --base sets s_G instead,
 anchoring green of the film base (or thinnest on-film area) at code 95 and
-checking all 3 channels. It also says how much light a
-reading stands for: a neutral close to the base shows the base's colour whatever
-lit it, so it counts for less in its frame's offset (`light_error`).
+checking all 3 channels. It also says how much light a reading stands for: a
+neutral close to the base shows the base's colour whatever lit it. Its offset is
+read through the soft toe the frame is given, and it counts by the error it has
+in light (`FilmBase.read`).
 
 A frame's offset is its scene light, and the frames of a roll share film and
 capture, not light: a frame with neutrals keeps the offset they give, with its
@@ -228,13 +229,59 @@ def var(r, c, k):
     return float(r["sd"][c] ** 2 + (k * r["sd"][1]) ** 2 + SIG_MODEL ** 2)
 
 
-def light_error(above_base, decades_per_d):
-    """How many times larger an error in density is in the light it stands for, ``above_base`` D over the
-    film base: about 1 far above it, without limit towards it.
+@dataclass(frozen=True)
+class FilmBase:
+    """The film base, and what a density above it says about light."""
 
-    What a layer received is what its density adds to the base, `10^(decades_per_d * above_base) - 1`."""
-    decades = max(decades_per_d * above_base, 1e-6)  # at the base or under it: no light to read
+    density: np.ndarray
+    """The base's D per channel."""
+    decades: float
+    """Decades of light per D of green, as rendered."""
+    toe: float | None = None
+    """Sharpness P of the soft toe the frames are given; None without one."""
+
+    def shows_light(self, r) -> bool:
+        """Whether every channel of a row lies above the base by more than its error (90 %)."""
+        above = r["D"] - self.density
+        return bool(np.all(above > 1.645 * np.sqrt(np.square(r["sd"]) + SIG_MODEL ** 2)))
+
+    def read(self, r, c, k) -> tuple[float, float, float]:
+        """A row's offset in channel ``c`` at slope ``k``, and how many times larger than the error of its
+        densities the error of that offset is, and that of the light it stands for.
+
+        With a toe the offset is the one that renders the row neutral through it. A row that shows no
+        light has none to undo the toe with: it keeps the straight line's, with its error in light."""
+        green = self.decades * float(r["D"][1] - self.density[1])
+        straight = float(r["D"][c] - k * r["D"][1])
+        if self.toe is None:
+            return straight, 1.0, light_error(green)
+        own = self.decades * float(r["D"][c] - self.density[c]) / k
+        error = math.sqrt((light_error(green, self.toe) ** 2 + light_error(own, self.toe) ** 2) / 2.0)
+        if not self.shows_light(r):
+            return straight, 1.0, error
+        bend = toe_drop(own, self.toe) - toe_drop(green, self.toe)
+        return straight + k * bend / self.decades, error, error
+
+
+def light_error(decades, p=1.0):
+    """How many times larger an error in density is in the light it stands for, ``decades`` of light over
+    the film base: about 1 far above it, without limit towards it.
+
+    What a layer received is what its density adds to the base, `(10^(p * decades) - 1)^(1 / p)`; ``p`` is the
+    toe's sharpness, 1 for the base's light taken off."""
+    decades = max(p * decades, 1e-6)  # at the base or under it: no light to read
     return -1.0 / math.expm1(-decades * math.log(10.0))
+
+
+def toe_drop(decades, p):
+    """How far the soft toe lies under the straight line, in decades: `log10(1 - 10^(-p * decades)) / p`."""
+    return math.log10(-math.expm1(-p * decades * math.log(10.0))) / p
+
+
+def read_offset(r, c, k):
+    """`FilmBase.read` of a row whose film base is known; the straight line's offset of any other."""
+    base = r.get("base")
+    return base.read(r, c, k) if base else (float(r["D"][c] - k * r["D"][1]), 1.0, 1.0)
 
 
 def informative_frames(rows, span=SPAN):
@@ -274,21 +321,26 @@ def fit_channel(rows, c, k_fixed=None):
     and `se` are computed strictly from non-`uniform_surface` rows.
 
     With ``k_fixed`` only the offsets, the scene light, are asked for, and each
-    row's error counts as the error in light it is (`light_error`, where the
-    film base is known). `se_reading` is `se` without that.
+    row gives the one `read_offset` reads from it, by its error in light.
+    `se_reading` is the error of the offsets as read, without that.
     """
-    read_as_light = [r.get("light_error", 1.0) if k_fixed is not None else 1.0 for r in rows]
+    x = np.array([r["D"][1] for r in rows], dtype=np.float64)
+    y = np.array([r["D"][c] for r in rows], dtype=np.float64)
+    as_read = as_light = np.ones(len(rows), dtype=np.float64)
+    if k_fixed is not None:
+        k_fixed = require_positive(k_fixed, "k_fixed")
+        if rows:
+            offset, as_read, as_light = np.array([read_offset(r, c, k_fixed) for r in rows], dtype=np.float64).T
+            y = offset + k_fixed * x
 
     def variances(k):
-        return np.array([var(r, c, k) * m * m for r, m in zip(rows, read_as_light, strict=True)], dtype=np.float64)
+        return np.array([var(r, c, k) for r in rows], dtype=np.float64) * as_light ** 2
 
     groups = sorted({intercept_group(r) for r in rows})
     by = {g: [i for i, r in enumerate(rows) if intercept_group(r) == g] for g in groups}
     multi = [g for g in groups if len(by[g]) >= 2]
-    x = np.array([r["D"][1] for r in rows], dtype=np.float64)
-    y = np.array([r["D"][c] for r in rows], dtype=np.float64)
     if k_fixed is not None:
-        k = require_positive(k_fixed, "k_fixed")
+        k = k_fixed
     else:
         if not multi:
             raise ValueError("no frame or uniform_surface has two observations; give --slopes")
@@ -341,7 +393,7 @@ def fit_channel(rows, c, k_fixed=None):
         idx = [i for i, r in enumerate(rows) if r["frame"] == f and r.get("basis") != "uniform_surface"]
         offs[f] = float(np.average(y[idx] - k * x[idx], weights=w[idx]))
         se[f] = se_scale * math.sqrt(1.0 / w[idx].sum())
-        se_reading[f] = se_scale * math.sqrt(1.0 / sum(w[i] * read_as_light[i] ** 2 for i in idx))
+        se_reading[f] = se_scale * math.sqrt(1.0 / sum(w[i] * (as_light[i] / as_read[i]) ** 2 for i in idx))
     return dict(k=k, offs=offs, se=se, se_reading=se_reading, group_offs=group_offs, rw=rw, scale=scale)
 
 
@@ -595,19 +647,17 @@ def fit_roll(
     slopes: dict[int, float] | None = None,
     prior: tuple[dict[int, float], float] | None = None,
     keep_light: bool = False,
-    base: tuple[float, float] | None = None,
+    base: FilmBase | None = None,
     say: Callable[[str], Any] = lambda text: None,
 ) -> RollFit:
     """Fit a roll's evidence (`load`): steps 3-6 of reference.md, "Pooled roll fit".
 
     ``slopes`` fixes the slopes (channel 0 and 2), ``prior`` is `(slopes, sd)`,
-    ``base`` the film base's green density and the decades of light per D.
-    ``say`` gets the report line by line. Raises `FitError` when the evidence
-    does not carry what is asked for.
+    ``base`` the film base, where known. ``say`` gets the report line by line.
+    Raises `FitError` when the evidence does not carry what is asked for.
     """
     if base:
-        rows = {basis: [dict(r, light_error=light_error(float(r["D"][1]) - base[0], base[1])) for r in rs]
-                for basis, rs in rows.items()}
+        rows = {basis: [dict(r, base=base) for r in rs] for basis, rs in rows.items()}
     mat, surf, unc, cee = (rows[b] for b in ("material", "uniform_surface", "uncertain", "C"))
     lines = mat + surf  # what a slope may come from; never uncertain rows
     report: dict[str, Any] = dict(
@@ -1038,8 +1088,8 @@ def report_offsets(mat, unc, lone, checked, base, meta, fits, final, report, say
                 notes.append("weak: uncertain rows only")
             elif checked and objs and min(r["D"][1] for r in objs) > checked[1]:
                 notes.append("weak: neutrals only above the checked D_G range")
-            if base and all(r["D"][1] <= base[0] for r in objs):
-                notes.append("weak: neutrals at the film base only, which shows no light")
+            if base and not any(base.shows_light(r) for r in objs):
+                notes.append("no basis for its colour: neutrals at the film base only, which shows no light")
         notes = [n for n in notes if n]
         if "R" in o:
             own = "fit" in o["R"]
@@ -1055,16 +1105,17 @@ def report_offsets(mat, unc, lone, checked, base, meta, fits, final, report, say
         report["frames"][fr] = dict(o, s=meta[fr]["s"], notes=notes)
 
 
-def residuals(row, fits, offset):
-    """Red's and blue's distance in mD from the line of the roll's slope through ``offset(c)``."""
-    return [float(1000.0 * (row["D"][c] - fits[c]["k"] * row["D"][1] - offset(c))) for c in RB]
+def read_residuals(row, fits, offset):
+    """Red's and blue's distance in mD of a row from ``offset(c)``, as the fit reads the row (`read_offset`)."""
+    return [float(1000.0 * (read_offset(row, c, fits[c]["k"])[0] - offset(c))) for c in RB]
 
 
 def frame_residuals(row, fits, final):
-    """A row's distance from its frame's line: as fitted, and with the final offset."""
+    """A row's distance in mD from its frame's fitted offset, as the fit reads it, and that of its densities
+    from the straight line through the final offset."""
     frame = row["frame"]
-    return (residuals(row, fits, lambda c: fits[c]["offs"][frame]),
-            residuals(row, fits, lambda c: final[frame][NAME[c]]["final"]))
+    line = [float(1000.0 * (row["D"][c] - fits[c]["k"] * row["D"][1] - final[frame][NAME[c]]["final"])) for c in RB]
+    return read_residuals(row, fits, lambda c: fits[c]["offs"][frame]), line
 
 
 def summary(rows_mD):
@@ -1081,20 +1132,21 @@ def summary(rows_mD):
 
 def report_material(mat, fits, final, report, say):
     say("\nmaterial rows: frame | object | D_G | residual R, B (mD) | robust weight R, B"
-        + (" | error in light, times" if any("light_error" in r for r in mat) else ""))
+        + (" | error in light R, B, times" if any("base" in r for r in mat) else ""))
     all_fit = []
     for i, r in sorted(enumerate(mat), key=lambda t: (t[1]["frame"], t[1]["D"][1])):
         w = [float(fits[c]["rw"][i]) for c in RB]
         fitted, left = frame_residuals(r, fits, final)
+        in_light = [read_offset(r, c, fits[c]["k"])[2] for c in RB] if "base" in r else None
         all_fit.append(fitted)
         report["material"].append(dict(
             frame=r["frame"], obj=r["obj"], material=r["material"],
             D_G=float(r["D"][1]), resid_fit=fitted, resid_final=left, rw=w,
-            **{key: float(r[key]) for key in ("light_error",) if key in r},
+            **(dict(light_error=in_light) if in_light else {}),
         ))
         say(f"  {r['frame']} | {r['obj'][:36]:<36} | {r['D'][1]:.2f} | "
             f"{fitted[0]:+5.0f} {fitted[1]:+5.0f} | "
-            f"{w[0]:.2f} {w[1]:.2f}" + (f" | {r['light_error']:.1f}" if "light_error" in r else "")
+            f"{w[0]:.2f} {w[1]:.2f}" + (f" | {in_light[0]:.3g} {in_light[1]:.3g}" if in_light else "")
             + ("  <- low weight" if min(w) < 0.3 else ""))
     if not all_fit:
         return
@@ -1108,7 +1160,7 @@ def report_surfaces(surf, fits, report, say):
     all_fit = []
     for i, r in sorted(enumerate(surf), key=lambda t: (t[1]["frame"], t[1]["obj"], t[1]["D"][1])):
         group = intercept_group(r)
-        fitted = residuals(r, fits, lambda c, group=group: fits[c]["group_offs"][group])
+        fitted = read_residuals(r, fits, lambda c, group=group: fits[c]["group_offs"][group])
         w = [float(fits[c]["surf_rw"][i]) for c in RB]
         all_fit.append(fitted)
         report["uniform_surface"].append(dict(
@@ -1151,7 +1203,7 @@ def report_uncertain(mat, unc, fits, half, report, say):
 
 
 def report_light_only(cee, fits, final, report, say):
-    say("\nC rows (light only, never fitted): fit / final residual from the frame's line, mD "
+    say("\nC rows (light only, never fitted): residual as the fit reads them / from the final line, mD "
         "(+B = more blue-record density = bluer light)")
     for r in sorted(cee, key=lambda r: (r["frame"], r["D"][1])):
         if r["frame"] not in fits[0]["offs"]:
@@ -1315,7 +1367,7 @@ def main(argv=None):
         sys.exit(f"invalid fold parameter: {exc}")
     base = None
     if target is not None and target.d_base is not None:
-        base = (float(target.d_base[1]), target.input_gain / target.den_g * CODES / CODES_PER_DECADE)
+        base = FilmBase(target.d_base, target.input_gain / target.den_g * CODES / CODES_PER_DECADE, target.soft_toe_p)
 
     try:
         fit = fit_roll(rows, meta, slopes=slopes, prior=prior, keep_light=a.keep_light, base=base, say=print)
@@ -1342,7 +1394,7 @@ def main(argv=None):
             print("\nNamiColor: not printed: search the frames listed under STEP 1 NOT DONE again, then refit")
         else:
             if base:
-                print(f"\nanchor: film base D_G {base[0]:.3f} at code 95 (BlackMode={black_mode}) "
+                print(f"\nanchor: film base D_G {base.density[1]:.3f} at code 95 (BlackMode={black_mode}) "
                       f"-> s_G {target.s_g:.5f}")
             captures = {f: m["s"] for f, m in meta.items()}
             folded = fold(fit.k, fit.offsets, captures, proc, target, rows=rows, say=print)

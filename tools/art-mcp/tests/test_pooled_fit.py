@@ -703,7 +703,8 @@ def test_soft_toe_exposure_multiplier_s_invariance(tmp_path):
         d1 = np.array([pt[0] for pt in nc1[key]])
         h1 = np.array([pt[1] for pt in nc1[key]])
         np.testing.assert_allclose(d1, d0 - math.log10(2.0), atol=1e-9)
-        np.testing.assert_allclose(h1, h0, atol=1e-9)
+        # the squares' sd is not scaled by s, so the frames weigh their neutrals a little differently
+        np.testing.assert_allclose(h1, h0, atol=1e-5)
 
 
 def test_soft_toe_guardrails(tmp_path, capsys):
@@ -751,9 +752,60 @@ def test_a_neutral_near_the_base_hardly_moves_its_frame(tmp_path):
 
 
 def test_light_error_is_one_far_from_the_base_and_grows_towards_it():
-    assert pf.light_error(2.0, 1.667) == pytest.approx(1, abs=1e-3)
-    assert pf.light_error(0.01, 1.667) == pytest.approx(26.6, abs=0.1)
-    assert math.isfinite(pf.light_error(-0.1, 1.667))
+    assert pf.light_error(3.3) == pytest.approx(1, abs=1e-3)
+    assert pf.light_error(0.0167) == pytest.approx(26.6, abs=0.1)
+    assert pf.light_error(0.0167, 2.5) == pytest.approx(10.9, abs=0.1)
+    assert math.isfinite(pf.light_error(-0.1))
+
+
+DECADES = 5 / 3
+BASE_D = np.array([0.2, 0.3, 0.5])
+OFFSETS = {0: 0.04, 2: 0.26}
+SLOPES = {0: 0.8, 2: 1.1}
+
+
+def toed(green_line, p=2.5):
+    """The densities of a neutral whose straight lines give ``green_line`` D in green, each channel run into
+    the base through the soft toe; the inverse of what the toe curve renders."""
+    light = {c: (k * green_line + o - BASE_D[c]) * DECADES / k for c, k, o in ((1, 1.0, 0.0), *(
+        (c, SLOPES[c], OFFSETS[c]) for c in SLOPES))}
+    return np.array([BASE_D[c] + math.log10(1 + 10 ** (p * light[c])) / p * {1: 1.0, **SLOPES}[c] / DECADES
+                     for c in range(3)])
+
+
+def neutrals(*densities, frame="a", sd=0.002):
+    return [dict(frame=frame, obj=f"o{i}", material="grey", basis="material", D=np.asarray(d), sd=np.full(3, sd))
+            for i, d in enumerate(densities)]
+
+
+def fit_neutrals(rows, toe):
+    meta = {r["frame"]: dict(light="stage", s=1.0, searches=1) for r in rows}
+    evidence = dict(material=rows, uniform_surface=[], uncertain=[], C=[])
+    return pf.fit_roll(evidence, meta, slopes=SLOPES, base=pf.FilmBase(BASE_D, DECADES, toe))
+
+
+def test_neutrals_near_the_base_are_read_through_the_toe():
+    near = neutrals(toed(0.3), toed(0.35))
+    assert min(near[0]["D"] - BASE_D) > 0.02  # above the base, and well into the toe
+    straight, through = (fit_neutrals(near, toe).offsets["a"] for toe in (None, 2.5))
+    assert through == pytest.approx((OFFSETS[0], OFFSETS[2]), abs=1e-9)
+    assert abs(straight[1] - OFFSETS[2]) > 0.01
+
+
+def test_reading_through_the_toe_leaves_dense_neutrals_alone():
+    dense = neutrals(*([k * g + o for k, o in ((0.8, 0.04), (1, 0), (1.1, 0.26))] for g in (1.2, 1.9)))
+    straight, through = (fit_neutrals(dense, toe).offsets["a"] for toe in (None, 2.5))
+    assert through == pytest.approx(straight, abs=1e-3)
+
+
+def test_a_neutral_no_denser_than_its_error_above_the_base_is_no_evidence_of_light():
+    rows = neutrals(BASE_D + 0.002) + neutrals(toed(1.2), frame="b")
+    fit = fit_neutrals(rows, 2.5)
+    note = "no basis for its colour: neutrals at the film base only, which shows no light"
+    assert [f for f, told in fit.report["frames"].items() if note in told["notes"]] == ["a"]
+    # not blown up by a toe that has nothing to undo there: the base's own colour, with its error in light
+    assert fit.offsets["a"][1] == pytest.approx(BASE_D[2] - 1.1 * BASE_D[1], abs=0.001)
+    assert fit.report["frames"]["a"]["B"]["se"] > 0.1
 
 
 def test_neutrals_at_the_base_are_named_as_showing_no_light(tmp_path):
@@ -761,6 +813,6 @@ def test_neutrals_at_the_base_are_named_as_showing_no_light(tmp_path):
     sq = [dict(material="black cloth", object_id="cloth", basis="material", avg=list(lin(base)), sd=[5.0] * 3, size=32)]
     picks = roll(tmp_path, SUN_ROLL, light=SUN_LIGHT, extra={"10": dict(light="stage", squares=sq)})
     r = run(tmp_path, picks, "--base", ",".join(str(v) for v in lin(base)))
-    note = "weak: neutrals at the film base only, which shows no light"
+    note = "no basis for its colour: neutrals at the film base only, which shows no light"
     assert [f for f, fr in r["frames"].items() if note in fr["notes"]] == ["10"]
     assert r["frames"]["10"]["B"]["se"] > 1
