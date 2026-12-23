@@ -146,6 +146,34 @@ def test_a_square_in_the_cropped_away_part_is_shown_too(check, roll, tmp_path):
     assert code == 0 and len(out["squares"]) == 1
 
 
+def test_all_checks_read_squares_picked_on_a_preview(check, roll, picks, tmp_path, monkeypatch):
+    # The frame is 1200 wide: on a preview of 300, everything is at a quarter.
+    data = json.loads(picks.read_text())
+    seen = data["frames"]["01.tif"]
+    seen["preview"] = 300
+    for q in seen["squares"]:
+        q.update(x=q["x"] / 4, y=q["y"] / 4, size=q["size"] / 4)
+    small = write(tmp_path / "small.json", data)
+    marks = []
+    drawn = roll_check.preview_ops.render_preview
+
+    def render(session, path, *args, **kw):
+        marks.append([(m.x, m.y, m.size) for m in kw["marks"]])
+        return drawn(session, path, *args, **kw)
+
+    monkeypatch.setattr(roll_check.preview_ops, "render_preview", render)
+    for name in ("squares", "picks", "neutrals"):
+        reports = []
+        for i, file in enumerate((picks, small)):
+            sheets = () if name == "neutrals" else ("--out", tmp_path / f"{name}{i}")
+            code, out = check(name, roll, file, *sheets)
+            assert code == 0
+            reports.append({key: value for key, value in out.items() if key != "sheets"})
+        assert reports[0] == reports[1]
+    drawn_marks = [m for m in marks if m]
+    assert len(drawn_marks) == 4 and all(m == drawn_marks[0] for m in drawn_marks)
+
+
 def test_a_frame_that_fails_keeps_its_place_on_the_sheet(check, roll, backend, tmp_path):
     backend.spots_fail_x = 400
     frames = {"01.tif": {"light": "daylight", "squares": [square(400, 200), square(100, 200)]},

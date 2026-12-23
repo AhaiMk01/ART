@@ -14,12 +14,16 @@ mirroring, pick again.
 
 A picks file holds one frame, or several as `{"frames": {"<name>": {...}}}`:
 
-    {"frame": "01.ARW", "up": "top", "light": "sun", "searches": 1,
+    {"frame": "01.ARW", "preview": 1600, "up": "top", "light": "sun", "searches": 1,
      "squares": [{"label": "M1", "basis": "material", "material": "white paint",
-                  "object_id": "van", "x": 3900, "y": 3100, "size": 64}, ...]}
+                  "object_id": "van", "x": 1037, "y": 824, "size": 17}, ...]}
 
 `basis` is material, uniform_surface, uncertain or C; x, y is the square's centre
-in frame pixels. `up` is the side of the picture, as the picker saw it, on which
+and `size` its side. `preview` says in what picture they were read: the long edge,
+in pixels, of a preview of the whole frame, uncropped. All squares of the frame are
+in its pixels then, fractions allowed, and are converted here; a square that comes
+out larger than ART measures keeps its middle. Without `preview` they are frame
+pixels, as they are in the output. `up` is the side of the picture, as the picker saw it, on which
 the top of the scene lies: top, right, bottom or left; left out when the picture
 does not show it. A frame whose top lies elsewhere stops the collection, with the
 `Rotate` that would set it upright: turn it and pick again, or correct `up` when
@@ -62,7 +66,7 @@ from art_mcp.axi.state import default_home
 from art_mcp.render import export_ops, sampling_ops
 from art_mcp.render.errors import RenderError
 from art_mcp.render.session import RenderSession
-from art_mcp.sampling import MAX_SIZE, MIN_SIZE, SPACES, Spot
+from art_mcp.sampling import DEFAULT_SIZE, MAX_SIZE, MIN_SIZE, SPACES, Spot
 
 PROG = "collect_picks.py"
 Basis = Literal["material", "uniform_surface", "uncertain", "C"]
@@ -77,15 +81,16 @@ class Square(BaseModel):
 
     basis: Basis
     object_id: str = Field(min_length=1)
-    x: int
-    y: int
-    size: int = Field(default=32, ge=MIN_SIZE, le=MAX_SIZE)
+    x: float = Field(allow_inf_nan=False)
+    y: float = Field(allow_inf_nan=False)
+    size: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     avg: Values | None = Field(default=None, min_length=3, max_length=3)
 
 
 class FramePicks(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    preview: int | None = Field(default=None, gt=0)
     up: Literal["top", "right", "bottom", "left"] | None = None
     light: str = Field(min_length=1)
     s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -166,6 +171,26 @@ def roll_images(roll: Path, picks: dict[str, FramePicks]) -> dict[str, str]:
             f"name each frame by its file name, extension included: {' '.join(meant)}" if meant else None,
         )
     return images
+
+
+def in_frame_pixels(session: RenderSession, path: str, pick: FramePicks) -> FramePicks:
+    """The picks with their squares in whole frame pixels, whatever picture they were read in."""
+    scale = 1.0
+    if pick.preview:
+        with session.image(path) as wp:
+            frame = session.whole_frame(wp)
+        scale = max(1.0, max(frame.w, frame.h) / pick.preview)  # a preview is never larger than the frame
+
+    def side(size: float | None) -> int:
+        if size is None:
+            return DEFAULT_SIZE
+        return min(max(round(size * scale), MIN_SIZE), MAX_SIZE) if pick.preview else round(size)
+
+    squares = [
+        q.model_copy(update={"x": round(q.x * scale), "y": round(q.y * scale), "size": side(q.size)})
+        for q in pick.squares
+    ]
+    return pick.model_copy(update={"squares": squares, "preview": None})
 
 
 # ---- the capture multiplier ----
@@ -252,8 +277,9 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
             errors.append({"name": name, "error": failed[images[name]]})
             continue
         if pick.squares:
-            spots = [Spot(x=q.x, y=q.y, size=q.size) for q in pick.squares]
             try:
+                pick = in_frame_pixels(scratch, images[name], pick)
+                spots = [Spot(x=q.x, y=q.y, size=q.size) for q in pick.squares]
                 samples = sampling_ops.sample_spots(scratch, images[name], spots, space=a.space, stage="source").spots
             except RenderError as e:
                 errors.append({"name": name, "error": str(e)})
@@ -261,7 +287,7 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         if any(v.sd is None for v in samples):
             raise Failure("this ART reports no sd for a square, and the fit weighs by it", "update ART", "unsupported")
         s, origin = captures[name]
-        kept = pick.model_copy(update={"s": s}).model_dump(exclude_none=True)
+        kept = pick.model_copy(update={"s": s}).model_dump(exclude_none=True, exclude={"preview"})
         for square, values in zip(kept["squares"], samples, strict=True):
             square.pop("max", None)
             square.update(avg=values.avg, sd=values.sd)

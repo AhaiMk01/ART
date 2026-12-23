@@ -55,7 +55,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from collect_picks import FramePicks, Square, read_json, read_picks, roll_images
+from collect_picks import FramePicks, Square, in_frame_pixels, read_json, read_picks, roll_images
 from frame_candidates import load_preview, scratch_copy
 from PIL import Image
 
@@ -165,16 +165,21 @@ def open_whole(ctx: Context, paths: list[str]) -> tuple[RenderSession, dict[str,
     return scratch, failed
 
 
-def marks_of(squares: list[Square]) -> list[Mark]:
-    """Each square as a mark with its own label, or its basis and number when it has none that fits."""
-    marks, count = [], Counter()
+def labels_of(squares: list[Square]) -> list[str]:
+    """Each square's own label, or its basis and number when it has none that fits on a mark."""
+    labels, count = [], Counter()
     for square in squares:
         count[square.basis] += 1
         label = str((square.model_extra or {}).get("label") or "")
         if not 0 < len(label) <= MAX_LABEL:
             label = f"{LETTERS[square.basis]}{count[square.basis]}"
-        marks.append(Mark(x=square.x, y=square.y, size=square.size, label=label))
-    return marks
+        labels.append(label)
+    return labels
+
+
+def marks_of(squares: list[Square]) -> list[Mark]:
+    labels = labels_of(squares)
+    return [Mark(x=q.x, y=q.y, size=q.size, label=label) for q, label in zip(squares, labels, strict=True)]
 
 
 def caption(name: str, pick: FramePicks) -> str:
@@ -201,7 +206,8 @@ def check_picks(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         path = images[name]
         if path not in failed:
             try:
-                done = preview_ops.render_preview(scratch, path, size, marks=marks_of(picks[name].squares))
+                squares = in_frame_pixels(scratch, path, picks[name]).squares
+                done = preview_ops.render_preview(scratch, path, size, marks=marks_of(squares))
                 return Cell(caption(name, picks[name]), load_preview(done.path))
             except RenderError as e:
                 failed[path] = str(e)
@@ -244,10 +250,12 @@ def check_squares(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
 
     def look(name: str) -> tuple[list[Cell], list[dict[str, Any]]]:
         path, squares = images[name], picks[name].squares
-        marks = marks_of(squares)
-        labels = [f"{Path(name).stem}  {m.label}  {q.object_id}" for m, q in zip(marks, squares, strict=True)]
+        named = zip(labels_of(squares), squares, strict=True)
+        labels = [f"{Path(name).stem}  {label}  {q.object_id}" for label, q in named]
         if path not in failed:
             try:
+                squares = in_frame_pixels(scratch, path, picks[name]).squares
+                marks = marks_of(squares)
                 spots = [Spot(x=q.x, y=q.y, size=q.size) for q in squares]
                 samples = sampling_ops.sample_spots(scratch, path, spots, space=a.space, stage="source").spots
                 done = preview_ops.render_preview(scratch, path, marks=marks, zoom=True)
@@ -341,8 +349,9 @@ def check_neutrals(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         path = images[name]
         if path in failed:
             return []
-        spots = [Spot(x=q.x, y=q.y, size=q.size) for q in material[name]]
+        only = picks[name].model_copy(update={"squares": material[name]})
         try:
+            spots = [Spot(x=q.x, y=q.y, size=q.size) for q in in_frame_pixels(scratch, path, only).squares]
             samples = sampling_ops.sample_spots(scratch, path, spots, stage="converted").spots
         except RenderError as e:
             failed[path] = str(e)

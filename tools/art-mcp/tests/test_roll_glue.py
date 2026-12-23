@@ -105,6 +105,33 @@ def test_every_square_is_measured_and_the_rest_of_the_record_kept(collect, roll,
     assert report["without_picks"] == ["03.tif"]
 
 
+def test_squares_read_on_a_preview_are_measured_where_they_lie_in_the_frame(collect, backend, roll, tmp_path):
+    backend.frame_size = (6000, 4000)
+    seen = {"frame": "01.tif", "light": "sun", "preview": 1500, "squares": [
+        square(300, 150.25, size=10), square(400, 160, size=100), {**square(5, 5), "size": None},
+    ]}  # fmt: skip
+    out = tmp_path / "picks.json"
+    assert collect(roll, write(tmp_path / "p" / "a.json", seen), "--out", out)[0] == 0
+    frame = json.loads(out.read_text())["frames"]["01.tif"]
+    # What is larger than ART measures keeps its middle; a side not given is the usual one, in the frame.
+    assert [(q["x"], q["y"], q["size"]) for q in frame["squares"]] == [(1200, 601, 40), (1600, 640, 256), (20, 20, 32)]
+    assert [q["avg"] for q in frame["squares"]][0] == [1200, 601, 40]
+    # The output is in frame pixels and says so by leaving the preview out, or measuring it again would move them.
+    assert "preview" not in frame
+    again = tmp_path / "again.json"
+    collect(roll, out, "--out", again)
+    assert json.loads(again.read_text())["frames"]["01.tif"] == frame
+
+
+def test_a_preview_larger_than_the_frame_was_the_frame(collect, backend, roll, tmp_path):
+    backend.frame_size = (1200, 800)
+    seen = {"frame": "01.tif", "light": "sun", "preview": 1600, "squares": [square(300, 150)]}
+    out = tmp_path / "picks.json"
+    collect(roll, write(tmp_path / "p" / "a.json", seen), "--out", out)
+    (only,) = json.loads(out.read_text())["frames"]["01.tif"]["squares"]
+    assert (only["x"], only["y"], only["size"]) == (300, 150, 32)
+
+
 def test_the_result_can_be_measured_again_and_is_what_the_fit_reads(collect, roll, picks, tmp_path):
     from pooled_fit import load
 
@@ -189,6 +216,7 @@ def test_a_frame_its_picker_saw_lying_stops_the_collection(collect, roll, picks,
         ({"frame": "03.tif", "squares": []}, "light"),
         ({"frame": "03.tif", "light": "x", "up": "sky", "squares": []}, "up"),
         ({"frame": "03.tif", "light": "x", "s": 0, "squares": []}, "s:"),
+        ({"frame": "03.tif", "light": "x", "preview": 0, "squares": []}, "preview"),
         ({"note": "not picks"}, "not a picks file"),
     ],
 )

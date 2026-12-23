@@ -1015,7 +1015,7 @@ Principles:
 
 Steps:
 
-1. Render each frame at ~1600 px, in the view that `provisional_sheet.py --items`
+1. Render each frame whole at 1600 px, in the view that `provisional_sheet.py --items`
    put in its working profile; note on which side of the picture the top of
    the scene lies (what is ceiling or sky, what is floor, which way things hang
    and stand), then content, light, contamination, and candidate areas.
@@ -1033,7 +1033,9 @@ Steps:
 5. Record per square: material, `object_id`, x, y, size, basis (`material`,
    `uniform_surface`, `uncertain`, or `C`) and reason, and per frame `up`, its
    light and `searches`, in one JSON file per frame (format in `collect_picks.py`,
-   which measures the squares again and merges the files). Show marked previews
+   which measures the squares again and merges the files). Write positions as you
+   read them on the preview and its long edge as `"preview": 1600`; the scripts
+   convert them to frame pixels. Show marked previews
    (`M1`, `U1`, `C1`).
 6. After `pooled_fit.py`, revise basis only with a visible scene/material reason
    and refit until stable. Promote `uncertain` only when its own doubt is
