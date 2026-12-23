@@ -195,6 +195,8 @@ public:
     // Host capability queries for `get-version`
     virtual bool supportsSceneLinearExport() const { return true; }
     virtual bool supportsProjectionStageStats() const { return true; }
+    // `stage-stats --file`: it blocks until the file is processed
+    virtual bool supportsStageStatsOfFile() const { return true; }
 };
 
 

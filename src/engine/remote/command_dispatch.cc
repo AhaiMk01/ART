@@ -17,6 +17,7 @@
  */
 
 #include "command_dispatch.h"
+#include "editsession.h"
 #include "../clutparams.h"
 #include "../clutstore.h"
 #include "../imgiomanager.h"
@@ -879,7 +880,7 @@ void cmd_stage_stats(Context &c, Args &a)
     const char *usage =
         "usage: stage-stats [--stage converted|projection_input|projected] "
         "[--bins N] [--maxsize N] [--region X0,Y0,X1,Y1] [--preview OUT.jpg] "
-        "[--overwrite]";
+        "[--overwrite] [--file FILE --profile PROFILE]";
     StageStatsRequest req;
     Glib::ustring stage_val, bins_val, maxsize_val, region_val, preview_val;
     if (take_option(a, "--stage", stage_val)) {
@@ -944,16 +945,48 @@ void cmd_stage_stats(Context &c, Args &a)
         req.imagePath = abspath(preview_val, c.cwd).raw();
     }
     req.overwritePreview = take_flag(a, "--overwrite");
+    Glib::ustring file, profile;
+    const bool has_file = take_option(a, "--file", file);
+    const bool has_profile = take_option(a, "--profile", profile);
     for (auto &x : a) {
         if (x.compare(0, 2, "--") == 0) {
             throw std::runtime_error("unknown option: " + x);
         }
     }
-    if (!a.empty()) {
+    if (!a.empty() || has_file != has_profile) {
         throw std::runtime_error(usage);
     }
 
     auto reply = c.reply;
+    if (has_file) {
+        // a file with the parameters of a profile instead of the active
+        // image, which stays as it is
+        if (!c.host.supportsStageStatsOfFile()) {
+            throw std::runtime_error("--file is not supported in this mode");
+        }
+        file = abspath(file, c.cwd);
+        profile = abspath(profile, c.cwd);
+        if (!Glib::file_test(file, Glib::FILE_TEST_IS_REGULAR)) {
+            throw std::runtime_error("no such file: " + file);
+        }
+        if (!Glib::file_test(profile, Glib::FILE_TEST_IS_REGULAR)) {
+            throw std::runtime_error("no such profile: " + profile);
+        }
+        pp::ProcParams params;
+        if (!pp::FilePartialProfile(nullptr, profile, false).applyTo(params)) {
+            throw std::runtime_error("cannot load the profile: " + profile);
+        }
+        StageStatsResult res;
+        Glib::ustring err;
+        if (!EditSession::stageStatsOfFile(file, c.host.paramFileFor(file),
+                                           params, req, res, err)) {
+            throw std::runtime_error(
+                err.empty() ? std::string("cannot compute stage statistics")
+                            : err.raw());
+        }
+        reply->ok(json::Value::raw(stageStatsJson(res)));
+        return;
+    }
     with_target(c, [reply, req](CommandTarget &t) {
         StageStatsResult res;
         Glib::ustring err;
@@ -1447,6 +1480,7 @@ void cmd_get_version(Context &c, Args &a)
         statsStages.push("projected");
     }
     r.set("stage_stats_stages", statsStages);
+    r.set("stage_stats_file", c.host.supportsStageStatsOfFile());
 
     json::Value exportIntents = json::Value::array();
     exportIntents.push("display");

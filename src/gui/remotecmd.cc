@@ -325,6 +325,7 @@ public:
 
     bool supportsSceneLinearExport() const override { return false; }
     bool supportsProjectionStageStats() const override { return false; }
+    bool supportsStageStatsOfFile() const override { return false; }
 
     // run fn(editor) as soon as the visible editor has finished
     // loading/processing (waits up to 60 s); exceptions thrown by fn are

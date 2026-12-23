@@ -197,6 +197,14 @@ std::string canonical_path_for_compare(const Glib::ustring &path)
     return s;
 }
 
+// as ART-cli decides whether a file is a raw
+bool is_raw_file(const Glib::ustring &filename)
+{
+    const Glib::ustring ext = utils::getExtension(filename).lowercase();
+    return !(ext == "jpg" || ext == "jpeg" || ext == "tif" || ext == "tiff" ||
+             ext == "png" || eng::ImageIOManager::getInstance()->canLoad(ext));
+}
+
 bool same_file_identity(const Glib::ustring &a, const Glib::ustring &b)
 {
     if (a.empty() || b.empty()) {
@@ -292,13 +300,7 @@ void EditSession::open(const Glib::ustring &filename)
 {
     close();
 
-    // as ART-cli decides whether a file is a raw
-    is_raw_ = true;
-    const Glib::ustring ext = utils::getExtension(filename).lowercase();
-    if (ext == "jpg" || ext == "jpeg" || ext == "tif" || ext == "tiff" ||
-        ext == "png" || eng::ImageIOManager::getInstance()->canLoad(ext)) {
-        is_raw_ = false;
-    }
+    is_raw_ = is_raw_file(filename);
 
     int err = 0;
     eng::InitialImage *ii =
@@ -849,18 +851,31 @@ bool EditSession::stageStats(const eng::StageStatsRequest &req,
         err = "no image is open in the editor";
         return false;
     }
+    pp::ProcParams params;
+    ipc_->getParams(&params);
+    return stageStatsOfFile(fname_, sidecar_, params, req, res, err);
+}
+
+
+bool EditSession::stageStatsOfFile(const Glib::ustring &fname,
+                                   const Glib::ustring &sidecar,
+                                   const pp::ProcParams &params,
+                                   const eng::StageStatsRequest &req,
+                                   eng::StageStatsResult &res,
+                                   Glib::ustring &err)
+{
     if (!req.imagePath.empty()) {
         const Glib::ustring preview_path(req.imagePath);
         const std::string preview_canon =
             canonical_path_for_compare(preview_path);
-        if (preview_canon == canonical_path_for_compare(fname_) ||
-            same_file_identity(preview_path, fname_)) {
+        if (preview_canon == canonical_path_for_compare(fname) ||
+            same_file_identity(preview_path, fname)) {
             err = "cannot overwrite the input file: " + preview_path;
             return false;
         }
-        if (!sidecar_.empty() &&
-            (preview_canon == canonical_path_for_compare(sidecar_) ||
-             same_file_identity(preview_path, sidecar_))) {
+        if (!sidecar.empty() &&
+            (preview_canon == canonical_path_for_compare(sidecar) ||
+             same_file_identity(preview_path, sidecar))) {
             err = "cannot overwrite the sidecar file: " + preview_path;
             return false;
         }
@@ -880,14 +895,11 @@ bool EditSession::stageStats(const eng::StageStatsRequest &req,
             return false;
         }
     }
-    pp::ProcParams params;
-    ipc_->getParams(&params);
-
     int load_err = 0;
     eng::InitialImage *ii =
-        eng::InitialImage::load(fname_, is_raw_, &load_err, nullptr);
+        eng::InitialImage::load(fname, is_raw_file(fname), &load_err, nullptr);
     if (!ii) {
-        err = "cannot load the image: " + fname_;
+        err = "cannot load the image: " + fname;
         return false;
     }
     auto *job = eng::ProcessingJob::create(ii, params, false);
@@ -897,7 +909,7 @@ bool EditSession::stageStats(const eng::StageStatsRequest &req,
         return false;
     }
     job->setPrintStockAccessPolicy(
-        remote::buildPrintStockAccessPolicy(fname_));
+        remote::buildPrintStockAccessPolicy(fname));
     int errorCode = 0;
     const bool ok = eng::stageStats(job, req, res, errorCode);
     eng::ProcessingJob::destroy(job);
@@ -906,7 +918,7 @@ bool EditSession::stageStats(const eng::StageStatsRequest &req,
         if (!res.error.empty()) {
             err = res.error;
         } else {
-            err = "failure in stage statistics: " + fname_;
+            err = "failure in stage statistics: " + fname;
         }
         return false;
     }

@@ -127,6 +127,14 @@ public:
     bool stageStats(const art::engine::StageStatsRequest &req,
                     art::engine::StageStatsResult &res,
                     Glib::ustring &err) override;
+    // The same statistics of an image file with the given parameters, without
+    // opening it: the file is decoded and processed once, for them alone.
+    // `sidecar` (may be empty) is only protected from being overwritten
+    static bool stageStatsOfFile(
+        const Glib::ustring &fname, const Glib::ustring &sidecar,
+        const art::engine::procparams::ProcParams &params,
+        const art::engine::StageStatsRequest &req,
+        art::engine::StageStatsResult &res, Glib::ustring &err);
     std::vector<art::engine::remote::HistoryEntryInfo>
     getHistoryEntries() override;
     int getHistoryIndex() override;
