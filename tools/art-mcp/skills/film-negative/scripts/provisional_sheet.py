@@ -13,12 +13,17 @@ memory. Input settings already in a profile (input profile, film colour space,
 input gamma, flare, matrix) are kept; only the NamiColor terms, Print
 Projection and the tone-curve histogram matching are replaced, in the copy.
 
+With --turns each frame is shown in all four orientations, a row per frame, and
+under each the `[Coarse Transformation] Rotate` that gives it. It is for a frame
+whose upright side is in doubt: the one to choose is seen, not worked out.
+
 It runs on art-mcp's own modules, so use that project's environment, from
 `tools/art-mcp`:
 
     uv run --no-sync python skills/film-negative/scripts/provisional_sheet.py roll/
     uv run --no-sync python skills/film-negative/scripts/provisional_sheet.py --all \
         --thumb 500 --out work/provisional.jpg
+    uv run --no-sync python skills/film-negative/scripts/provisional_sheet.py --turns roll/07.ARW
 
 Output is TOON on stdout, as art-axi prints. Exit 0, 1 (failed) or 2 (bad usage).
 """
@@ -32,12 +37,15 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NoReturn
 
+from PIL import Image
+
 from art_mcp.axi import core
 from art_mcp.axi.args import SIDECAR_SUFFIXES
 from art_mcp.axi.core import EXIT_FAILED, EXIT_OK, Context, Failure, UsageError, error_output
 from art_mcp.axi.measuring import scratch_session
 from art_mcp.axi.output import progress, shown
 from art_mcp.axi.state import default_home
+from art_mcp.contactsheet import Cell, compose
 from art_mcp.render import export_ops, profile_ops, sampling_ops, sheet_ops
 from art_mcp.render.errors import RenderError
 from art_mcp.render.session import RenderSession
@@ -52,6 +60,9 @@ CODE_PER_DECADE = 300 / 1023
 """NamiColor shift per decade of exposure, with a unit denominator."""
 STATS_SIZE = 256
 """Long edge of the render the channel medians are read from: a median does not need more."""
+TURNS = (0, 90, 180, 270)
+TURNS_THUMB_SIZE = 600
+"""Long edge per picture with --turns: a row of four is still shown without shrinking."""
 emit = core.emit
 
 
@@ -68,8 +79,12 @@ def parser() -> Parser:
         help="the roll's images; a folder stands for the images in it; sidecar files (.arp, .bak) are skipped",
     )  # fmt: skip
     p.add_argument("--all", action="store_true", help="every image open in art-axi")
-    p.add_argument("--thumb", type=int, default=sheet_ops.DEFAULT_THUMB_SIZE, metavar="PX", help="long edge per frame")
-    p.add_argument("--columns", type=int, metavar="N", help="frames per row")
+    p.add_argument("--turns", action="store_true", help="each frame in all four orientations, with the Rotate of each")
+    p.add_argument(
+        "--thumb", type=int, metavar="PX",
+        help=f"long edge per picture (default {sheet_ops.DEFAULT_THUMB_SIZE}, with --turns {TURNS_THUMB_SIZE})",
+    )  # fmt: skip
+    p.add_argument("--columns", type=int, metavar="N", help="pictures per row (with --turns 4)")
     p.add_argument("--out", type=Path, metavar="FILE", help="also copy the sheet to this new .jpg")
     p.add_argument("--art-dir", metavar="FOLDER", help="ART's folder (default ART_DIR, PATH, newest install)")
     p.add_argument("--socket", metavar="PATH", help="ART-cli --server socket (default ART_SERVER_SOCKET)")
@@ -169,7 +184,40 @@ def edit_all(scratch: RenderSession, items: list[EditItem]) -> dict[str, str]:
     return {item.path: item.error for item in batch.items if item.error}
 
 
+def turned(picture: Image.Image, coarse: dict[str, str]) -> dict[int, Image.Image]:
+    """A frame rendered with the ``coarse`` transformation, as it looks at each value of `Rotate`.
+
+    ART mirrors after it rotates, so in a mirrored frame a larger `Rotate` turns the picture the other way."""
+    now = int(coarse.get("Rotate", "0"))
+    mirrored = (coarse.get("HorizontalFlip") == "true") != (coarse.get("VerticalFlip") == "true")
+    return {
+        rotate: picture.rotate((rotate - now) * (1 if mirrored else -1) % 360, expand=True)  # counter-clockwise
+        for rotate in TURNS
+    }
+
+
+def show_turns(session: RenderSession, sheet: sheet_ops.SheetResult, columns: int, thumb: int) -> None:
+    """Replace a sheet of frames by one of each frame's four orientations."""
+    cells = []
+    with Image.open(sheet.path) as opened:
+        frames = opened.convert("RGB")
+    for frame in sheet.images:
+        if frame.box is None:
+            cells += [Cell(frame.name, None, frame.error or "")] * len(TURNS)
+            continue
+        x, y, w, h = frame.box
+        with session.image(Path(frame.path)) as wp:
+            coarse = dict(wp.changes.profile.get("Coarse Transformation", {}))
+        for rotate, picture in turned(frames.crop((x, y, x + w, y + h)), coarse).items():
+            cells.append(Cell(f"Rotate={rotate}  {frame.name}", picture))
+    grid, _ = compose(cells, columns, thumb, f"{LABEL}: which one is upright?")
+    grid.save(sheet.path, quality=90)
+    sheet.width, sheet.height = grid.size
+    sheet.warnings = [w for w in sheet.warnings if not w.startswith("the sheet is ")] + sheet_ops.size_warnings(grid)
+
+
 def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
+    thumb = a.thumb if a.thumb is not None else TURNS_THUMB_SIZE if a.turns else sheet_ops.DEFAULT_THUMB_SIZE
     if a.out is not None:
         if a.out.suffix.lower() not in (".jpg", ".jpeg"):
             raise UsageError("--out must end in .jpg")
@@ -199,9 +247,11 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         failed |= edit_all(scratch, [EditItem(path=p, adjustments=film_terms(s)) for p, s in shifts.items()])
         shown_paths = [p for p in paths if p in shifts and p not in failed]
         sheet = sheet_ops.contact_sheet(
-            scratch, shown_paths, label=LABEL, columns=a.columns, thumb_size=a.thumb, record=False,
+            scratch, shown_paths, label=LABEL, columns=a.columns, thumb_size=thumb, record=False,
             on_progress=progress("render") if len(shown_paths) > 1 else None,
         )  # fmt: skip
+        if a.turns:
+            show_turns(scratch, sheet, a.columns or len(TURNS), thumb)
     except RenderError as e:
         raise core.failure_from(e, None) from e
     path = Path(sheet.path)

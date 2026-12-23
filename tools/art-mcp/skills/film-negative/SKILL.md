@@ -64,7 +64,7 @@ White balance under `color_space=working`, and any flat-field, are part of the b
 
 `provisional_sheet.py` renders a positive sheet from in-memory copies and stores nothing. Use it to recognise frames, to see what lights each one and to find where neutral materials may be. Frames whose subject stands in direct sun, which hard shadows show, get `"light": "sun"` in the picks: their neutrals give the film's offset for frames that have none. Its colour is not evidence: never read a neutral, a cast or a fit quality from it, and never copy its shifts into a profile.
 
-Settle rotation and mirroring now. Film scanned from the wrong side mirrors every frame, which readable text shows. `[Crop]`, spots and marks address the frame as it is oriented when they are read, so coordinates found before an orientation change have to be found again.
+Settle rotation and mirroring now. Film scanned from the wrong side mirrors every frame, which readable text shows. An orientation is seen, not worked out: a frame that does not show at a glance which way is up (no ground, no people, a view straight up) goes through `provisional_sheet.py --turns <image>...`, which shows it all four ways with the `Rotate` of each. Choose the one in which the whole scene stands, over any single line or cable. `[Crop]`, spots and marks address the frame as it is oriented when they are read, so coordinates found before an orientation change have to be found again.
 
 ### Picture boxes and film base
 

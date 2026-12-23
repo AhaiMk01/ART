@@ -31,6 +31,8 @@ For each frame:
    boundary; bright sky, white walls and dark scene edges can defeat them.
 2. Set upright coarse orientation first; use people, readable text and gravity
    or building lines where available, rather than the sensor's aspect ratio.
+   When they leave doubt, compare the four orientations of
+   `provisional_sheet.py --turns` instead of turning the frame in your head.
    Apply coarse rotation in a separate edit before the crop request: crop
    bounds are checked against the active frame. Coarse rotation is the raw edit
    `[Coarse Transformation] Rotate` = `0`, `90`, `180` or `270`, in degrees

@@ -1,15 +1,21 @@
 import importlib.util
 import math
+import os
 from pathlib import Path
 
 import pytest
 from fake_backend import DEFAULT_PROFILE, FakeArtBackend
 from PIL import Image
 
-from art_mcp import keyfile
+from art_mcp import artdir, keyfile
 from art_mcp.axi import cli
 from art_mcp.axi.state import DiskStore, FileImageLocks, StatePreviews
+from art_mcp.backend import LibArtBackend
+from art_mcp.contactsheet import compose
+from art_mcp.preview import PreviewFolder
+from art_mcp.render import sheet_ops
 from art_mcp.render.session import RenderSession
+from art_mcp.schema import EditItem, RawEdit
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "film-negative" / "scripts" / "provisional_sheet.py"
 spec = importlib.util.spec_from_file_location("film_provisional_sheet", SCRIPT)
@@ -143,3 +149,68 @@ def test_out_must_be_a_new_jpeg(axi, roll, tmp_path):
 @pytest.mark.parametrize("args", [(), ("--all", "x.tif"), ("only.tif.arp",), ("--thumb", "big", "x.tif")])
 def test_usage_errors(axi, args):
     assert axi("sheet", *args)[0] == 2
+
+
+ART_DIR = artdir.find_art_dir(None, os.environ, None) if os.environ.get("ART_DIR") else None
+LIBART = artdir.find_libart(ART_DIR) if ART_DIR else None
+CORNERS = [(220, 40, 40), (40, 200, 40), (40, 40, 220), (210, 210, 210)]
+"""Top left, top right, bottom left, bottom right."""
+
+
+def corners(image):
+    """Which of `CORNERS` each corner of a picture shows."""
+    w, h = image.size
+    at = [(w // 5, h // 5), (4 * w // 5, h // 5), (w // 5, 4 * h // 5), (4 * w // 5, 4 * h // 5)]
+    seen = [image.convert("RGB").getpixel(p) for p in at]
+    return [min(range(4), key=lambda i: sum(abs(a - b) for a, b in zip(CORNERS[i], s, strict=True))) for s in seen]
+
+
+@pytest.mark.skipif(LIBART is None, reason="ART_DIR does not name an ART build with libART")
+@pytest.mark.parametrize("flips", [(), ("HorizontalFlip",), ("VerticalFlip",), ("HorizontalFlip", "VerticalFlip")])
+def test_a_turned_picture_is_what_art_renders_with_the_rotate_under_it(tmp_path, flips):
+    source = Image.new("RGB", (240, 160))
+    for i, colour in enumerate(CORNERS):
+        source.paste(colour, (120 * (i % 2), 80 * (i // 2), 120 * (i % 2) + 120, 80 * (i // 2) + 80))
+    path = tmp_path / "scan.png"
+    source.save(path)
+    backend = LibArtBackend(
+        library=LIBART, data_dir=ART_DIR, config_dir=tmp_path / "config", cache_dir=tmp_path / "cache", max_workers=1
+    )
+    session = RenderSession(backend, tmp_path, PreviewFolder(tmp_path / "previews"))
+    session.open(path)
+    rendered = {}
+    try:
+        for rotate in sheet.TURNS:
+            coarse = {"Rotate": str(rotate)} | dict.fromkeys(flips, "true")
+            edits = [RawEdit(group="Coarse Transformation", key=k, value=v) for k, v in coarse.items()]
+            assert sheet.edit_all(session, [EditItem(path=str(path), raw_edits=edits)]) == {}
+            look = sheet_ops.contact_sheet(session, [str(path)], thumb_size=240, record=False)
+            x, y, w, h = look.images[0].box
+            with Image.open(look.path) as grid:
+                rendered[rotate] = coarse, grid.crop((x, y, x + w, y + h))
+    finally:
+        backend.close()
+    looks = {rotate: (corners(image), image.size) for rotate, (_, image) in rendered.items()}
+    assert len({tuple(seen) for seen, _ in looks.values()}) == 4
+    for coarse, image in rendered.values():
+        turns = sheet.turned(image, coarse)
+        assert {rotate: (corners(turn), turn.size) for rotate, turn in turns.items()} == looks
+
+
+def test_turns_shows_each_frame_four_times_and_stores_nothing(axi, roll, backend, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(sheet, "compose", lambda cells, *a: seen.extend(cells) or compose(cells, *a))
+    sidecar = keyfile.loads(DEFAULT_PROFILE)
+    sidecar["Coarse Transformation"] = {"Rotate": "90", "HorizontalFlip": "true", "VerticalFlip": "false"}
+    path = roll[1].with_suffix(".tif.arp")
+    path.write_text(keyfile.dumps(sidecar))
+    before = path.read_text()
+
+    code, out = axi("sheet", *roll[:2], "--turns", "--out", tmp_path / "turns.jpg")
+
+    assert code == 0 and out["warnings"] == []
+    assert [c.label for c in seen] == [f"Rotate={r}  {n}" for n in ("01.tif", "02.tif") for r in (0, 90, 180, 270)]
+    with Image.open(tmp_path / "turns.jpg") as image:
+        assert image.size == (out["width"], out["height"])
+    assert path.read_text() == before
+    assert DiskStore(tmp_path / "axi").all() == []
