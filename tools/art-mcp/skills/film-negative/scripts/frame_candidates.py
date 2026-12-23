@@ -79,6 +79,7 @@ import math
 import shutil
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -96,7 +97,7 @@ from art_mcp.render import export_ops, preview_ops, profile_ops, sampling_ops, s
 from art_mcp.render.errors import RenderError
 from art_mcp.render.session import RenderSession
 from art_mcp.sampling import MAX_SIZE, MIN_SIZE, SPACES, Spot
-from art_mcp.schema import EditItem, RawEdit
+from art_mcp.schema import RawEdit
 
 PROG = "frame_candidates.py"
 TITLE = (
@@ -112,7 +113,6 @@ AS_SCANNED = {
 """What the copies are rendered with: the whole frame as the scan is, without the conversion or the
 brightness and print that finish the positive after it."""
 PRINT_PROJECTION = "Print Projection"
-NO_FLAT = RawEdit(group="RAW", key="FlatFieldEnabled", value="false")
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 FLOOR = 1 / 255 / 12.92
 """The linear value of the smallest non-zero 8-bit code: where the log stops."""
@@ -521,7 +521,7 @@ def select_paths(ctx: Context, a: argparse.Namespace) -> list[str]:
             paths.append(path)
     if not paths:
         raise UsageError("no images given", f"{PROG} <image>... | <folder>")
-    return [str(Path(p).resolve()) for p in paths]
+    return list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
 
 
 def scratch_copy(session: RenderSession, paths: list[str]) -> tuple[RenderSession, dict[str, str]]:
@@ -545,6 +545,10 @@ def as_scanned(scratch: RenderSession, path: str) -> dict[str, Any]:
     return {tool: values for tool, values in AS_SCANNED.items() if has_print or tool != "print_projection"}
 
 
+def flat_field(on: bool) -> RawEdit:
+    return RawEdit(group="RAW", key="FlatFieldEnabled", value="true" if on else "false")
+
+
 def flat_blur(scratch: RenderSession, path: str) -> float | None:
     """The radius, in pixels, a frame's flat field is blurred by; None for a frame without one."""
     with scratch.image(path) as wp:
@@ -555,36 +559,43 @@ def flat_blur(scratch: RenderSession, path: str) -> float | None:
     return float(raw.get("FlatFieldBlurRadius") or 0)
 
 
-def render_all(scratch: RenderSession, paths: list[str], label: str) -> tuple[dict[str, Any], dict[str, str]]:
-    """The frames' previews, and why the others have none."""
-    batch = preview_ops.render_previews(
-        scratch, paths, max_size=preview_ops.PREVIEW_SIZE, on_progress=progress(label) if len(paths) > 1 else None
-    )
-    done, failed = {}, {}
-    for item in batch.items:
-        if item.preview_path and item.shown and item.width and item.height:
-            done[item.path] = item
-        else:
-            failed[item.path] = item.error or "no preview"
-    return done, failed
+def scan(scratch: RenderSession, path: str, *edits: RawEdit) -> tuple[Any, Image.Image]:
+    """The whole frame as the scan is, with ``edits`` on its copy: the preview's place and its picture."""
+    profile_ops.edit_profile(scratch, path, as_scanned(scratch, path), list(edits) or None)
+    preview = preview_ops.render_preview(scratch, path)
+    try:
+        return preview, load_preview(preview.path)
+    finally:
+        Path(preview.path).unlink(missing_ok=True)
 
 
-def clean_areas(
-    scratch: RenderSession, previews: dict[str, Any], images: dict[str, Image.Image]
-) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, str]]:
-    """The `clean_area` of every frame that has a flat field, and why one could not be measured."""
-    blurs = {path: blur for path in previews if (blur := flat_blur(scratch, path)) is not None}
-    if not blurs:
-        return {}, {}
-    without = scratch_session(scratch, list(blurs))
-    edits = profile_ops.edit_profile(without, items=[EditItem(path=p, raw_edits=[NO_FLAT]) for p in blurs])
-    failed = {item.path: item.error for item in edits.items if item.error}
-    plain, unrendered = render_all(without, [p for p in blurs if p not in failed], "render without the flat field")
-    areas = {}
-    for path, item in plain.items():
-        scale = item.shown["w"] / item.width
-        areas[path] = clean_area(images[path], load_preview(item.preview_path), blurs[path] / scale)
-    return areas, failed | unrendered
+@dataclass
+class Look:
+    """What one frame shows by itself."""
+
+    preview: Any
+    image: Image.Image
+    clean: tuple[int, int, int, int] | None
+    clean_error: str | None
+
+
+def look(scratch: RenderSession, path: str) -> Look | str:
+    """One frame, read in one go so that the image is opened once for it; or why it can't be read."""
+    try:
+        if scratch.store.get(Path(path)) is None:
+            scratch.open(Path(path))
+        blur, bare, clean, clean_error = flat_blur(scratch, path), None, None, None
+        if blur is not None:
+            try:
+                _, bare = scan(scratch, path, flat_field(False))
+            except RenderError as e:
+                clean_error = str(e)
+        preview, image = scan(scratch, path, *([] if blur is None else [flat_field(True)]))
+        if blur is not None and bare is not None:
+            clean = clean_area(image, bare, blur / (preview.shown["w"] / preview.width))
+        return Look(preview, image, clean, clean_error)
+    except (RenderError, OSError) as e:
+        return str(e)
 
 
 def load_preview(path: str) -> Image.Image:
@@ -599,13 +610,13 @@ def to_frame(preview: Any) -> Callable[[float, float], tuple[float, float]]:
 
 
 def base_rows(
-    scratch: RenderSession, path: str, preview: Any, frame: dict[str, Any], space: str
+    scratch: RenderSession, path: str, preview: Any, squares: list[tuple[str, int, int, int]], space: str
 ) -> tuple[list[dict[str, Any]], str | None]:
     """The frame's base squares as frame-pixel spots, sampled at the source stage."""
     place = to_frame(preview)
     scale = preview.shown["w"] / preview.width
     rows, spots = [], []
-    for side, x, y, size in frame["squares"]:
+    for side, x, y, size in squares:
         side_px = min(MAX_SIZE, math.floor(size * scale))
         if side_px < MIN_SIZE:
             continue
@@ -688,25 +699,26 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     paths = select_paths(ctx, a)
     try:
         session = ctx.session()
-        scratch, failed = scratch_copy(session, paths)
-        opened = [p for p in paths if p not in failed]
-        items = [EditItem(path=p, adjustments=as_scanned(scratch, p)) for p in opened]
-        edits = profile_ops.edit_profile(scratch, items=items)
-        failed |= {item.path: item.error for item in edits.items if item.error}
-        usable = [p for p in paths if p not in failed]
-        if not usable:
+        is_open = {str(wp.image) for wp in session.store.all()}
+        scratch = scratch_session(session, [p for p in paths if p in is_open])
+        looks = profile_ops.run_in_pool(
+            scratch, paths, lambda p: look(scratch, p), progress("read") if len(paths) > 1 else None
+        )
+        failed = {p: seen for p, seen in zip(paths, looks, strict=True) if isinstance(seen, str)}
+        read = {p: seen for p, seen in zip(paths, looks, strict=True) if isinstance(seen, Look)}
+        if not read:
             raise Failure(f"no frame could be read; the first: {next(iter(failed.values()), '')}", code="render_failed")
-        previews, unrendered = render_all(scratch, usable, "render")
-        failed |= unrendered
-        if not previews:
-            first = next(iter(failed.values()), "")
-            raise Failure(f"no frame could be rendered; the first: {first}", code="render_failed")
-        images = {path: load_preview(item.preview_path) for path, item in previews.items()}
-        areas, unmeasured = clean_areas(scratch, previews, images)
-        roll, results = analyse(list(images.values()), [areas.get(path) for path in previews])
+        roll, results = analyse([seen.image for seen in read.values()], [seen.clean for seen in read.values()])
+        # Where the squares lie is known only now that the whole roll has been read.
+        sampled = profile_ops.run_in_pool(
+            scratch,
+            list(zip(read, results, strict=True)),
+            lambda job: base_rows(scratch, job[0], read[job[0]].preview, job[1]["squares"], a.space),
+            progress("sample") if len(read) > 1 else None,
+        )
         frames, base, cells = [], [], []
-        for (path, preview), result in zip(previews.items(), results, strict=True):
-            name = Path(path).name
+        for (path, seen), result, (squares, error) in zip(read.items(), results, sampled, strict=True):
+            name, preview = Path(path).name, seen.preview
             row: dict[str, Any] = {"name": name, "crop": None, "weakest_step": None, "inset": None}
             place = to_frame(preview)
             scale = preview.shown["w"] / preview.width
@@ -717,24 +729,23 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
                 row["weakest_step"] = round(min(result["steps"].values()), 3)
                 row["inset"] = math.ceil((result["inset"] + 1) * scale)
             row["clean"] = None
-            if path in areas:
-                left, top, right, bottom = areas[path]
+            if seen.clean is not None:
+                left, top, right, bottom = seen.clean
                 (x0, y0), (x1, y1) = place(left, top), place(right + 1, bottom + 1)
                 x0, y0 = math.ceil(x0), math.ceil(y0)
                 row["clean"] = f"{x0},{y0},{max(0, math.floor(x1) - x0)},{max(0, math.floor(y1) - y0)}"
-            elif path in unmeasured:
-                row["clean_error"] = unmeasured[path]
+            elif seen.clean_error is not None:
+                row["clean_error"] = seen.clean_error
             row["from_roll"] = " ".join(result["from_roll"])
             box_line = dict(zip(("left", "top", "right", "bottom"), result["box"] or (), strict=False))
             row["own_edges_px"] = " ".join(
                 f"{side}{round((line - box_line[side]) * scale):+d}" for side, line in result["own"].items()
             )
             frames.append(row)
-            squares, error = base_rows(scratch, path, preview, result, a.space)
             if error:
                 row["base_error"] = error
             base.extend(squares)
-            cells.append(contactsheet.Cell(name, draw(images[path], result, areas.get(path))))
+            cells.append(contactsheet.Cell(name, draw(seen.image, result, seen.clean)))
         against_frame(base)
         columns = a.columns or sheet_ops.quick_columns(len(cells), a.thumb)
         sheet, _ = contactsheet.compose(cells, columns, a.thumb, TITLE)

@@ -1,4 +1,5 @@
 import importlib.util
+import itertools
 import json
 import math
 from pathlib import Path
@@ -294,10 +295,19 @@ def roll(tmp_path, backend):
     return frames
 
 
+def shows(monkeypatch, pictures):
+    """Each frame's preview is its picture in ``pictures``, by name: with its flat field and, second, without."""
+
+    def scan(scratch, path, *edits, render=fc.scan):
+        preview, _ = render(scratch, path, *edits)
+        return preview, pictures[Path(path).name][fc.flat_field(False) in edits]
+
+    monkeypatch.setattr(fc, "scan", scan)
+
+
 def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_path, monkeypatch):
     truth = boxes([20, 26, 31])
-    scans = iter(negative(box, seed=i) for i, box in enumerate(truth))
-    monkeypatch.setattr(fc, "load_preview", lambda path: next(scans))
+    shows(monkeypatch, {p.name: [negative(box, seed=i)] for i, (p, box) in enumerate(zip(roll, truth, strict=True))})
     folder = roll[0].parent
     profile = keyfile.loads(DEFAULT_PROFILE)
     profile.setdefault("Crop", {}).update({"Enabled": "true", "X": "100", "Y": "100", "W": "600", "H": "400"})
@@ -314,6 +324,7 @@ def test_run_reports_frame_pixels_and_stores_nothing(axi, roll, backend, tmp_pat
 
     out_file = tmp_path / "work" / "frames.jpg"
     kept = tmp_path / "work" / "frames.json"
+    backend.reset_calls()
     code, out = axi("frames", folder, "--thumb", "200", "--out", out_file, "--json", kept)
 
     assert code == 0 and out["failed"] == []
@@ -359,13 +370,12 @@ def test_a_frame_with_a_flat_field_says_where_it_is_clean(axi, roll, backend, mo
     )
     for path in (roll[0], roll[2]):
         path.with_suffix(".tif.arp").write_text(keyfile.dumps(profile))
-    scans = iter([printed[0], plain[1], printed[2], plain[0], plain[2]])
-    monkeypatch.setattr(fc, "load_preview", lambda path: next(scans))
+    shows(monkeypatch, {"01.tif": [printed[0], plain[0]], "02.tif": [plain[1]], "03.tif": [printed[2], plain[2]]})
     monkeypatch.setattr(fc, "flat_blur", lambda s, p, blur=fc.flat_blur: blur(s, p) and 5 * 1200 / 1024)
 
     code, out = axi("frames", *roll, "--thumb", "100")
 
-    assert code == 0 and next(scans, None) is None
+    assert code == 0
     assert sorted(p["RAW"]["FlatFieldEnabled"] for p in backend.preview_profiles.values() if "RAW" in p) == [
         "false", "false", "true", "true",
     ]  # fmt: skip
@@ -373,6 +383,25 @@ def test_a_frame_with_a_flat_field_says_where_it_is_clean(axi, roll, backend, mo
     for frame in (out["frames"][0], out["frames"][2]):
         x, y, w, h = (int(v) for v in frame["clean"].split(","))
         assert (x, y) == (0, math.ceil(21 * 1200 / 1024)) and y + h <= 800 and x + w <= 1200
+
+
+def test_a_frame_is_read_in_one_go(axi, roll, backend, monkeypatch):
+    # One image is open at a time here, so going back to a frame opens it again.
+    backend.max_workers = 1
+    profile = keyfile.loads(DEFAULT_PROFILE)
+    profile.setdefault("RAW", {}).update({"FlatFieldEnabled": "true", "FlatFieldFile": "file:///flat.raw"})
+    pictures = {}
+    for i, (path, box) in enumerate(zip(roll, boxes([20, 26, 31]), strict=True)):
+        path.with_suffix(".tif.arp").write_text(keyfile.dumps(profile))
+        pictures[path.name] = [negative(box, seed=i)] * 2
+    shows(monkeypatch, pictures)
+
+    code, out = axi("frames", *roll, roll[0], "--thumb", "100")
+
+    assert code == 0 and {row["name"] for row in out["base"]} == set(pictures)
+    opened = [Path(image).name for image, *_ in backend.calls_for("open")]
+    # Once to read it, and once for its base squares, which the whole roll decides.
+    assert [name for name, _ in itertools.groupby(opened)] == [*pictures, *pictures]
 
 
 def test_an_art_without_print_projection_is_read_all_the_same(axi, roll, backend):
