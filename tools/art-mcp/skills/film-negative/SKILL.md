@@ -29,7 +29,7 @@ Open the roll with `art-axi open <folder>` (or `open_image`); edits then change 
 | 5. Neutral picks | one file per frame, then `collect_picks.py <folder> <picks folder> --out picks.json` *, `roll_check.py squares` and `picks` * | measured picks, looked at enlarged and on marked sheets |
 | 6. Fit | `pooled_fit.py picks.json --base R,G,B --json fit.json` | slopes, offsets, settings per frame |
 | 7. Apply | `roll_items.py fit fit.json <folder>` and `roll_items.py crop frames.json <folder>`, each into `art-axi edit --items -`; `roll_check.py neutrals` * | converted, cropped frames that hold the fit |
-| 8. Exposure and finish | `edit`, `stats` | final positives |
+| 8. Finish and exposure | `edit`, `roll_exposure.py <folder> --show <image>... --out <folder>` * | one exposure for the roll, chosen by the user, and its few exceptions |
 | 9. Check and export | `sheet`, `stats`, `preflight.py <folder> --converted`, `export`, `roll_check.py edges <exports>` * | delivered files |
 
 Run the scripts from `tools/art-mcp`: those marked * and `preflight.py` in its environment (`uv run --no-sync python skills/film-negative/scripts/<name>`; without `--no-sync`, uv may reinstall the package under a running server and break it), the others with `uv run skills/film-negative/scripts/<name>`. The text at the head of each script gives its formats and options.
@@ -101,19 +101,27 @@ Separate the shared conversion from each scene's exposure and light. Without ins
 
 Frames of a roll share the film and the capture, not the light: never lend one frame's light to another. A frame without neutrals takes the sun offset as a default under either rule; report it as such, and where the picture shows warm lamps or mixed light, say that its colour may be off. When the roll has no sun frame with a `material` neutral either, its offset is unknown: search again and report it, do not fill it in.
 
-Set brightness with `Exposure.Compensation`, and keep low-key scenes low-key. Then finish in one of two ways, the same for the roll:
+Finish in one of two ways, the same for the roll, and set the exposure last, because the finish shapes how bright a picture looks:
 
 - **Print Projection**: one target for all frames. Without a user choice use an RA-4 paper, `target: "kodak_portra_endura_v1"`, `view: "stock"`: of the built-in papers it holds the longest range between black and white. The other targets are more papers (`kodak_endura_premier_v1` has more contrast and the shortest range), cinema print films (`kodak_2383_v1`, `kodak_2393_v1`), the neutral `agx_neutral_v1`, which lowers chroma above mid grey, and custom stocks. `art-axi stocks` lists the built-in ones. It replaces ART's tone curve, log encoding and film simulation, and scene values above 1.0 are expected. Name the target in the report. Targets, views and controls are in "Stage 3 Print Projection".
 - **Scene-linear export** for grading elsewhere: 32-bit float TIFF, `--intent scene_linear`, `OutputProfile=(none)`.
 
 There is no tone-curve finish. ART's default profile leaves a curve matched to the camera's JPEG, here a picture of the negative, in `[ToneCurve] Curve`; set it linear (`tone_curve: {"curve1": {"type": "linear"}}`) before judging a positive with Print Projection off. The finish never corrects the inversion, and the inversion is never refitted to suit a finish.
 
+**Exposure.** Brightness is `Exposure.Compensation`, one value for the whole roll. The camera has already exposed each scene; a value computed per frame takes a dark scene for an underexposed one and evens the roll out.
+
+1. `roll_exposure.py` measures where the roll starts and shows the pictures you name in rows, half a stop darker and brighter beside it. Name pictures that stand for the roll's different scenes, people among them where there are any. A measurement reaches the right level only to about half a stop; the rest is a look at the pictures.
+2. The user chooses the column that suits the roll as a whole. When the user is not there, choose yourself and report that you did, with the sheets and the value, so that one number changes the roll later. When an outer column is chosen, look again with `--level` at that value: any choice drifts towards the middle of what was shown.
+3. Set it on the folder, then look at the whole roll on a sheet for frames that are plainly wrong at it, such as one the camera itself misexposed. Change only those, and list each for the user with its difference from the roll and a one-sentence reason. A dark scene that looks dark is not wrong. If many frames seem wrong, the roll's level is, or the camera's exposure varied; say which.
+
+Highlights roll off through the paper's shoulder, as they do in a print. So never lower the exposure only to hold highlights, and never set a frame by putting its brightest part at white.
+
 ## Reason from the result
 
 Work from an observed problem: say what is wrong and where, separate geometry, scanner TRC, capture limits, shared conversion, scene light and display as causes, change the one at the root (picks, basis, TRC, sun frames; never slopes or offsets by eye), and verify on full renders across tones and on frames the change was not made from. A frame poor in references inherits the shared conversion with lower confidence.
 
-Label every quoted number with its stage (`source`, `converted`, `projection_input`, `projected`, `display`), space, transfer and unit ("Observing each stage"). At `converted` check `negative_frac`, `above_one_frac` and `floor_hit_frac`, and with Print Projection on also `projection_input` and `projected`; in the final render check for highlights clipped beyond light sources and reflections, and for crushed shadows, and recover them with exposure or the print controls. Display endpoints say nothing about sensor clipping.
+Label every quoted number with its stage (`source`, `converted`, `projection_input`, `projected`, `display`), space, transfer and unit ("Observing each stage"). At `converted` check `negative_frac`, `above_one_frac` and `floor_hit_frac`, and with Print Projection on also `projection_input` and `projected`; in the final render check for crushed shadows and for highlights that end hard instead of rolling off, and look for the cause in the base, the fit or the finish before touching the exposure. Display endpoints say nothing about sensor clipping.
 
 ## Hand off
 
-Embed the output profile in every display export (sRGB by default; 16-bit TIFF for a wide gamut), and declare the processing basis of a scene-linear one. Keep shared conversion presets apart from per-frame geometry and finish. Verify by reloading saved profiles and confirm that the sources are unchanged. Report what was compared, the output paths, `resolved_input_trc`, the finish (target, view, stock digest, suppressed tools), the output intent, and the remaining uncertainties.
+Embed the output profile in every display export (sRGB by default; 16-bit TIFF for a wide gamut), and declare the processing basis of a scene-linear one. Keep shared conversion presets apart from per-frame geometry and finish. Verify by reloading saved profiles and confirm that the sources are unchanged. Report what was compared, the output paths, `resolved_input_trc`, the finish (target, view, stock digest, suppressed tools), the roll's exposure, who chose it and the frames that differ, the output intent, and the remaining uncertainties.

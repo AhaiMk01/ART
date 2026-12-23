@@ -364,6 +364,8 @@ taken with Print Projection off.
     offsets nor the printer lights make up for each other. Scene values above
     `1.0` are handled smoothly, so do not lower the scene exposure only to fit
     `[0, 1]`; `agx_neutral_v1` is graded with `Exposure.Compensation` alone.
+    `scripts/roll_exposure.py` finds and shows the roll's one value ("One exposure
+    for a roll").
     A digital RAW can go through the same targets: leave `[Film Negative]` off
     and use its normal white balance and camera characterization.
   - **Discovery, validation, and scene-linear export**:
@@ -381,6 +383,34 @@ taken with Print Projection off.
       All exports surface rich audit metadata (`render_intent`, `effective_drt`,
       `suppressed_tools`, `actual_view`, `stock_sha256`, `standards_sha256`, `output_profile`,
       `gamut_compressed`).
+
+## One exposure for a roll
+
+`scripts/roll_exposure.py <folder>` reads green at `stage: "converted"`, ahead of
+exposure and finish, so what a profile holds there does not matter. A frame's own
+exposure is
+
+    ev = (log2(0.18 / p50) + log2(1 / p99)) / 2
+
+with `p50` and `p99` as fractions of 1.0, and the roll's `level` is the median of
+`ev`. Neither half serves alone: the median takes a dark scene for an underexposed
+one, and the 99th percentile takes any lamp or window for white. On two rolls of
+different film they disagreed by up to 2.5 EV on a frame; their mean had a
+standard deviation of 0.2 to 0.4 EV over the roll.
+
+What was seen on those two rolls, with one viewer and Print Projection on:
+
+- Side by side, the per-frame values looked slightly better than one value on one
+  roll, and one value looked better on the other: computing per frame gains nothing
+  to rely on.
+- The chosen value lay 0.1 and 0.4 EV above `level`. That is why the level is a
+  start and the choice is made by looking.
+- Choices followed the range that was shown: move the range by 1 EV and the choice
+  moved by about 0.75. That is why an outer column is looked at again from its own
+  middle.
+
+A roll from a camera whose exposure wandered has more exceptions; two rolls say
+nothing about how many.
 
 ## Processing order and domains
 
