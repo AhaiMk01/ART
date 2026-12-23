@@ -524,17 +524,25 @@ def select_paths(ctx: Context, a: argparse.Namespace) -> list[str]:
     return list(dict.fromkeys(str(Path(p).resolve()) for p in paths))
 
 
+def open_copies(session: RenderSession, paths: list[str]) -> RenderSession:
+    """A session over in-memory copies of the profiles of those of ``paths`` that are open."""
+    is_open = {str(wp.image) for wp in session.store.all()}
+    return scratch_session(session, [p for p in paths if p in is_open])
+
+
+def ensure_open(scratch: RenderSession, path: str) -> None:
+    if scratch.store.get(Path(path)) is None:
+        scratch.open(Path(path))
+
+
 def scratch_copy(session: RenderSession, paths: list[str]) -> tuple[RenderSession, dict[str, str]]:
     """A session over in-memory copies of the profiles, and the frames that did not open."""
-    is_open = {str(wp.image) for wp in session.store.all()}
-    scratch = scratch_session(session, [p for p in paths if p in is_open])
-    failed = {}
+    scratch, failed = open_copies(session, paths), {}
     for path in paths:
-        if path not in is_open:
-            try:
-                scratch.open(Path(path))
-            except RenderError as e:
-                failed[path] = str(e)
+        try:
+            ensure_open(scratch, path)
+        except RenderError as e:
+            failed[path] = str(e)
     return scratch, failed
 
 
@@ -582,8 +590,7 @@ class Look:
 def look(scratch: RenderSession, path: str) -> Look | str:
     """One frame, read in one go so that the image is opened once for it; or why it can't be read."""
     try:
-        if scratch.store.get(Path(path)) is None:
-            scratch.open(Path(path))
+        ensure_open(scratch, path)
         blur, bare, clean, clean_error = flat_blur(scratch, path), None, None, None
         if blur is not None:
             try:
@@ -699,8 +706,7 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     paths = select_paths(ctx, a)
     try:
         session = ctx.session()
-        is_open = {str(wp.image) for wp in session.store.all()}
-        scratch = scratch_session(session, [p for p in paths if p in is_open])
+        scratch = open_copies(session, paths)
         looks = profile_ops.run_in_pool(
             scratch, paths, lambda p: look(scratch, p), progress("read") if len(paths) > 1 else None
         )

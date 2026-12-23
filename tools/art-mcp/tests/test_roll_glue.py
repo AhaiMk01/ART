@@ -175,6 +175,18 @@ def test_a_frame_named_without_its_extension_is_said_to_be_that(collect, roll, p
     assert code == 2 and "not in" in report["error"] and "01.tif" in str(report["help"])
 
 
+def test_frames_are_measured_side_by_side_and_keep_their_order(collect, backend, roll, picks, tmp_path):
+    write(picks / "c.json", {"frame": "03.tif", "light": "shade", "squares": [square(500, 110)]})
+    # The first frame's square takes longest.
+    backend.spots_slow_x = 300
+    out = tmp_path / "picks.json"
+    code, report = collect(roll, picks, "--out", out)
+    assert code == 0 and [row["name"] for row in report["frames"]] == ["01.tif", "02.tif", "03.tif"]
+    frames = json.loads(out.read_text())["frames"]
+    assert [frame["squares"][0]["avg"] for frame in frames.values()] == [[300, 150, 32], [200, 100, 32], [500, 110, 32]]
+    assert backend.peak_active == backend.max_workers == 2
+
+
 def test_nothing_is_written_when_a_square_cannot_be_measured(collect, roll, picks, tmp_path):
     write(picks / "c.json", {"frame": "03.tif", "light": "shade", "squares": [square(5000, 10)]})
     out = tmp_path / "picks.json"

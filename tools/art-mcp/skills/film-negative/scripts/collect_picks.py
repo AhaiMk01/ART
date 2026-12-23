@@ -55,18 +55,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from frame_candidates import scratch_copy
+from frame_candidates import ensure_open, open_copies, scratch_copy
 from orientation import GROUP, rotate_after
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from art_mcp.axi import core
 from art_mcp.axi.core import EXIT_FAILED, EXIT_OK, Context, Failure, UsageError, error_output
-from art_mcp.axi.output import shown
+from art_mcp.axi.output import progress, shown
 from art_mcp.axi.state import default_home
-from art_mcp.render import export_ops, sampling_ops
+from art_mcp.render import export_ops, profile_ops, sampling_ops
 from art_mcp.render.errors import RenderError
 from art_mcp.render.session import RenderSession
-from art_mcp.sampling import DEFAULT_SIZE, MAX_SIZE, MIN_SIZE, SPACES, Spot
+from art_mcp.sampling import DEFAULT_SIZE, MAX_SIZE, MIN_SIZE, SPACES, Spot, SpotValues
 
 PROG = "collect_picks.py"
 Basis = Literal["material", "uniform_surface", "uncertain", "C"]
@@ -256,6 +256,22 @@ def moved(square: Square, avg: Values) -> float | None:
     return max(abs(1000 * math.log10(old / new)) for old, new in zip(square.avg, avg, strict=True))
 
 
+def measured(
+    scratch: RenderSession, path: str, pick: FramePicks, space: str
+) -> tuple[FramePicks, list[SpotValues]] | str:
+    """One frame's picks in frame pixels and the values of their squares, in one go so that the image is opened
+    once; or why they can't be read."""
+    if not pick.squares:
+        return pick, []
+    try:
+        ensure_open(scratch, path)
+        pick = in_frame_pixels(scratch, path, pick)
+        spots = [Spot(x=q.x, y=q.y, size=q.size) for q in pick.squares]
+        return pick, sampling_ops.sample_spots(scratch, path, spots, space=space, stage="source").spots
+    except RenderError as e:
+        return str(e)
+
+
 def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     if a.out.exists() and not a.overwrite:
         raise Failure(f"{a.out} exists", "choose a new --out path, or add --overwrite", "exists")
@@ -268,22 +284,17 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     if turned:
         return {"out": None, "written": "nothing: a picker saw these frames lying wrong", "failed": turned}
 
-    scratch, failed = scratch_copy(ctx.session(), [images[name] for name in names if picks[name].squares])
+    scratch = open_copies(ctx.session(), [images[name] for name in names if picks[name].squares])
+    reads = profile_ops.run_in_pool(
+        scratch, names, lambda name: measured(scratch, images[name], picks[name], a.space),
+        progress("sample") if len(names) > 1 else None,
+    )  # fmt: skip
     frames, rows, errors = {}, [], []
-    for name in names:
-        pick = picks[name]
-        samples = []
-        if images[name] in failed:
-            errors.append({"name": name, "error": failed[images[name]]})
+    for name, read in zip(names, reads, strict=True):
+        if isinstance(read, str):
+            errors.append({"name": name, "error": read})
             continue
-        if pick.squares:
-            try:
-                pick = in_frame_pixels(scratch, images[name], pick)
-                spots = [Spot(x=q.x, y=q.y, size=q.size) for q in pick.squares]
-                samples = sampling_ops.sample_spots(scratch, images[name], spots, space=a.space, stage="source").spots
-            except RenderError as e:
-                errors.append({"name": name, "error": str(e)})
-                continue
+        pick, samples = read
         if any(v.sd is None for v in samples):
             raise Failure("this ART reports no sd for a square, and the fit weighs by it", "update ART", "unsupported")
         s, origin = captures[name]
