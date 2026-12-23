@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from art_mcp import keyfile
 from art_mcp import ops as shared_ops
+from art_mcp.backend import ArtBackend
 from art_mcp.render.errors import RenderError, render_error
 from art_mcp.render.preview_ops import MAX_PREVIEW_SIZE, PREVIEW_SIZE, Region
 from art_mcp.render.session import RenderSession
@@ -64,41 +65,39 @@ def sample_in_runs(
 ) -> SpotSamples:
     """Sample ``points`` (up to ``MAX_SPOTS_PER_CALL``, each with its own square
     side from ``sizes``) of an open image's working profile in runs of at most
-    ``MAX_SPOTS`` spots of one size, up to ``session.max_workers`` at once, and
-    combine them in request order. A failing run fails the whole call with its
-    error, naming the spots it covered (the first such run in plan order). Call
-    with the image's lock held."""
-    return shared_ops.run_spot_plan(
-        points,
-        list(sizes),
-        size,
-        lambda batch, run_size: sample_working_profile(session, wp, batch, run_size, space, stage),
-        lambda e, label: render_error(e.code, f"{e.message} ({label})") if isinstance(e, RenderError) else e,
-        error_types=(RenderError,),
-        max_workers=session.max_workers,
-    )
+    ``MAX_SPOTS`` spots of one size, one after another on one engine (opening
+    the image on a second one takes far longer than sampling), and combine them
+    in request order. The first failing run fails the whole call with its error,
+    naming the spots it covered. Call with the image's lock held."""
+    with session.backend.session(wp.image) as eng:
+        session.apply_profile_text(eng, wp.image, keyfile.dumps(wp.changes.profile))
+        return shared_ops.run_spot_plan(
+            points,
+            list(sizes),
+            size,
+            lambda batch, run_size: sample_on(session, eng, batch, run_size, space, stage),
+            lambda e, label: render_error(e.code, f"{e.message} ({label})") if isinstance(e, RenderError) else e,
+            error_types=(RenderError,),
+        )
 
 
-def sample_working_profile(
+def sample_on(
     session: RenderSession,
-    wp: WorkingProfile,
+    eng: ArtBackend,
     points: list[tuple[int, int]],
     size: int,
     space: str,
     stage: str = "source",
 ) -> SpotSamples:
-    """Sample ``points`` (at most ``MAX_SPOTS``) of an open image's working
-    profile in one ``sample-spots`` call (call with the image's lock held; the
-    request is already checked)."""
+    """Sample ``points`` (at most ``MAX_SPOTS``) of the image open on ``eng`` in
+    one ``sample-spots`` call (the request is already checked)."""
     args = shared_ops.sample_spots_args(points, size, space, stage, always_stage=True)
-    with session.backend.session(wp.image) as eng:
-        session.apply_profile_text(eng, wp.image, keyfile.dumps(wp.changes.profile))
-        try:
-            reply = session.run_on(eng, "sample-spots", *args)
-        except RenderError as e:
-            if e.code == "unsupported":
-                raise render_error("unsupported", UNSUPPORTED_SPOTS if stage == "source" else UNSUPPORTED_STAGE) from e
-            raise
+    try:
+        reply = session.run_on(eng, "sample-spots", *args)
+    except RenderError as e:
+        if e.code == "unsupported":
+            raise render_error("unsupported", UNSUPPORTED_SPOTS if stage == "source" else UNSUPPORTED_STAGE) from e
+        raise
     return shared_ops.parse_spots_response(reply, size, space, stage, render_error, bad_code="render_failed")
 
 

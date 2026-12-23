@@ -1038,6 +1038,20 @@ async def test_render_image_stats_of_several_images_reports_progress_per_image(t
     assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
 
 
+async def test_squares_of_several_sizes_open_the_image_once(tmp_path, roll):
+    backend = FakeArtBackend(max_workers=2)
+    async with Client(render_server(tmp_path, backend=backend)) as client:
+        await open_all(client, roll[:1])
+        spots = [{"x": 10 * n, "y": 10, "size": 8 * n} for n in (1, 2, 3)]
+        await client.call_tool("sample_spots", {"path": str(roll[0]), "spots": spots})
+        opened = len(backend.calls_for("open"))
+        result = await client.call_tool("sample_spots", {"path": str(roll[0]), "spots": spots})
+
+    assert not result.is_error, result.content
+    assert len(backend.calls_for("sample-spots")) == 6
+    assert len(backend.calls_for("open")) - opened == 1 and peak_overlap(backend.intervals) == 1
+
+
 async def test_render_image_stats_of_several_images_runs_through_the_bounded_pool(tmp_path, roll):
     many = []
     for n in range(6):

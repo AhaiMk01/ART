@@ -137,6 +137,13 @@ def test_every_square_is_shown_enlarged_with_its_density(check, roll, picks, tmp
     assert check("squares", roll, picks, "--out", tmp_path / "s")[1]["code"] == "exists"
 
 
+def test_a_frame_measured_before_is_not_opened_to_learn_its_size(check, roll, picks, backend, tmp_path):
+    check("squares", roll, picks, "--out", tmp_path / "a")
+    before = len(backend.calls_for("get-info"))
+    assert before and check("squares", roll, picks, "--out", tmp_path / "b")[0] == 0
+    assert len(backend.calls_for("get-info")) == before
+
+
 def test_a_square_in_the_cropped_away_part_is_shown_too(check, roll, tmp_path):
     profile = keyfile.loads(DEFAULT_PROFILE)
     profile.setdefault("Crop", {}).update({"Enabled": "true", "X": "600", "Y": "400", "W": "300", "H": "200"})

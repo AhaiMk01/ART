@@ -87,7 +87,7 @@ def scratch_session(session: Any, paths: list[str]) -> Any:
     from art_mcp.render.session import RenderSession
     from art_mcp.render.store import MemoryStore
 
-    store = MemoryStore()
+    store = MemoryStore(frames=session.store)
     for path in paths:
         with session.image(path) as wp:
             store.put(copy.deepcopy(wp))

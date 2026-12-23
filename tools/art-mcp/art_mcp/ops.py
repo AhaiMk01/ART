@@ -9,7 +9,6 @@ mark overlays, and metadata inspection stay decoupled from transport adapters.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -329,7 +328,6 @@ def run_spot_plan(
     wrap_error: Callable[[Exception, str], Exception],
     *,
     error_types: tuple[type[Exception], ...],
-    max_workers: int = 1,
 ) -> SpotSamples:
     """Plan and execute ``sample-spots`` batches, merging results in request order."""
     plan = plan_runs([size if v is None else v for v in own_sizes])
@@ -342,23 +340,12 @@ def run_spot_plan(
         return merge_planned(plan, [execute(plan[0])], len(points), size)
 
     parts: list[SpotSamples] = []
-    if max_workers <= 1:
-        for run in plan:
-            _, indices = run
-            try:
-                parts.append(execute(run))
-            except error_types as e:
-                raise wrap_error(e, covering(indices, len(points))) from e
-    else:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(execute, run) for run in plan]
-            for (_, indices), future in zip(plan, futures, strict=True):
-                try:
-                    parts.append(future.result())
-                except error_types as e:
-                    for pending in futures:
-                        pending.cancel()
-                    raise wrap_error(e, covering(indices, len(points))) from e
+    for run in plan:
+        _, indices = run
+        try:
+            parts.append(execute(run))
+        except error_types as e:
+            raise wrap_error(e, covering(indices, len(points))) from e
     return merge_planned(plan, parts, len(points), size)
 
 

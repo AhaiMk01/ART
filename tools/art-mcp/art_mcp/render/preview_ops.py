@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from art_mcp import keyfile
 from art_mcp import ops as shared_ops
+from art_mcp.backend import ArtBackend
 from art_mcp.concurrency import image_key
 from art_mcp.frame import Rect, region_rect
 from art_mcp.marks import Mark, check_marks, draw_marks, labels_of, save_jpeg
@@ -202,32 +203,39 @@ def render_jpeg(
     caller removes the file. When ``shown`` is given, renders that frame
     rectangle; otherwise uses the profile's enabled ``[Crop]`` or the whole
     frame. Returns the JPEG and any backend warnings."""
+    with session.backend.session(image) as eng:
+        session.apply_profile_text(eng, image, profile_text)
+        area = shown
+        if area is None:
+            profile = keyfile.loads(profile_text)
+            x, y, w, h = crop_rect(profile)
+            if profile.get("Crop", {}).get("Enabled") == "true" and x >= 0 and y >= 0 and w > 0 and h > 0:
+                area = Rect(x, y, w, h)
+            else:
+                info = session.run_on(eng, "get-info")
+                size = shared_ops.extract_frame_size(info)
+                if size is None:
+                    raise render_error("render_failed", f"ART get-info returned invalid frame size: {info!r}")
+                area = Rect(0, 0, *size)
+        return render_area(session, eng, area, max_size)
+
+
+def render_area(session: RenderSession, eng: ArtBackend, area: Rect, max_size: int) -> tuple[Path, list[str]]:
+    """Render the frame rectangle ``area`` of the image open on ``eng``, with
+    the profile applied there, to a new JPEG, its long edge at most
+    ``max_size``; the caller removes the file. Returns it and any warnings."""
     output = session.previews.new_file("preview", ".jpg")
     try:
-        with session.backend.session(image) as eng:
-            session.apply_profile_text(eng, image, profile_text)
-            area = shown
-            if area is None:
-                profile = keyfile.loads(profile_text)
-                x, y, w, h = crop_rect(profile)
-                if profile.get("Crop", {}).get("Enabled") == "true" and x >= 0 and y >= 0 and w > 0 and h > 0:
-                    area = Rect(x, y, w, h)
-                else:
-                    info = session.run_on(eng, "get-info")
-                    size = shared_ops.extract_frame_size(info)
-                    if size is None:
-                        raise render_error("render_failed", f"ART get-info returned invalid frame size: {info!r}")
-                    area = Rect(0, 0, *size)
-            scale = min(1.0, max_size / max(area.w, area.h))
-            reply = session.run_on(
-                eng,
-                "preview",
-                str(output),
-                "--scale",
-                format(scale, ".9g"),
-                "--crop",
-                f"{area.x},{area.y},{area.w},{area.h}",
-            )
+        scale = min(1.0, max_size / max(area.w, area.h))
+        reply = session.run_on(
+            eng,
+            "preview",
+            str(output),
+            "--scale",
+            format(scale, ".9g"),
+            "--crop",
+            f"{area.x},{area.y},{area.w},{area.h}",
+        )
         if not output.is_file():
             raise render_error("render_failed", f"ART wrote no preview to {output}")
         raw_warnings = reply.get("warnings")
@@ -316,10 +324,9 @@ def render_preview(
             whole = session.whole_frame(wp)
             check_marks(marks, (whole.w, whole.h), render_error)
         if zoom:
-            rendered, warnings = render_jpeg(
-                session, wp.image, keyfile.dumps(wp.changes.profile), max(shown.w, shown.h), shown=shown
-            )
-            tiles = zoom_rendering(rendered, marks, shown)
+            windows = zoom_windows(marks, shown)
+            pieces, warnings = render_windows(session, wp.image, keyfile.dumps(wp.changes.profile), windows, shown)
+            rendered, tiles = zoom_sheet(session, pieces, marks, windows)
         else:
             rendered, warnings = render_jpeg(
                 session, wp.image, keyfile.dumps(wp.changes.profile), max_size, shown=shown
@@ -403,6 +410,12 @@ def jpeg_size(path: Path) -> tuple[int | None, int | None]:
         return None, None
 
 
+SAME_IN_PARTS = frozenset({
+    "Crop", "Exposure", "Film Negative", "Print Projection", "Sharpening", "ToneCurve", "White Balance",
+})  # fmt: skip
+"""The tools that render a part of the frame as they render the whole of it. Local
+contrast, denoise, the tone equalizer and grain do not; a tool that is not known to
+is not listed."""
 ZOOM_TILE = 320
 """Side in pixels of one tile of a zoom sheet."""
 ZOOM_COLUMNS = 4
@@ -422,28 +435,61 @@ def zoom_window(mark: Mark, area: Rect) -> Rect:
     return Rect(x, y, side, side)
 
 
-def zoom_rendering(rendered: Path, marks: list[Mark], area: Rect) -> list[ZoomTile]:
-    """Replace the full-size render ``rendered`` of ``area`` by a sheet of
-    tiles, one per mark in request order, each an enlarged window around the
-    mark with its square drawn and a caption under it (upscaled with nearest
-    neighbour so single pixels stay visible); the tiles' places. A mark centre
-    outside ``area`` is ``out_of_range``; an unreadable render is
-    ``render_failed``; the file is removed on either."""
+def zoom_windows(marks: list[Mark], area: Rect) -> list[Rect]:
+    """Each mark's window; a mark centre outside ``area`` is ``out_of_range``."""
     for number, mark in enumerate(marks, 1):
         if not (area.x <= mark.x < area.x + area.w and area.y <= mark.y < area.y + area.h):
-            rendered.unlink(missing_ok=True)
             raise render_error(
                 "out_of_range",
                 f"mark {number} ({mark.x}, {mark.y}) is outside the previewed area "
                 f"(x {area.x}, y {area.y}, w {area.w}, h {area.h} in frame pixels)",
             )
-    try:
-        with Image.open(rendered) as opened:
-            source = opened.convert("RGB")
-    except (OSError, ValueError, Image.DecompressionBombError) as e:
-        rendered.unlink(missing_ok=True)
-        raise render_error("render_failed", f"cannot read the image: {e}") from e
+    return [zoom_window(mark, area) for mark in marks]
+
+
+def render_windows(
+    session: RenderSession, image: Path, profile_text: str, windows: list[Rect], area: Rect
+) -> tuple[list[Image.Image], list[str]]:
+    """The pictures of ``windows``, one frame pixel per pixel, and any
+    warnings: cut from one render of ``area``, or each rendered by itself when
+    that is less work and shows the same."""
+    enabled = {name for name, keys in keyfile.loads(profile_text).items() if keys.get("Enabled") == "true"}
+    apart = enabled <= SAME_IN_PARTS and sum(w.w * w.h for w in windows) < area.w * area.h
+
+    def render(eng: ArtBackend, rect: Rect) -> tuple[Image.Image, list[str]]:
+        rendered, warnings = render_area(session, eng, rect, max(rect.w, rect.h))
+        try:
+            with Image.open(rendered) as opened:
+                return opened.convert("RGB"), warnings
+        except (OSError, ValueError, Image.DecompressionBombError) as e:
+            raise render_error("render_failed", f"cannot read the image: {e}") from e
+        finally:
+            rendered.unlink(missing_ok=True)
+
+    with session.backend.session(image) as eng:
+        session.apply_profile_text(eng, image, profile_text)
+        if apart:
+            done = [render(eng, window) for window in windows]
+            return [piece for piece, _ in done], list(dict.fromkeys(w for _, warnings in done for w in warnings))
+        source, warnings = render(eng, area)
     across, down = source.width / area.w, source.height / area.h
+    pieces = [
+        source.crop((
+            round((w.x - area.x) * across), round((w.y - area.y) * down),
+            round((w.x - area.x + w.w) * across), round((w.y - area.y + w.h) * down),
+        ))
+        for w in windows
+    ]  # fmt: skip
+    return pieces, warnings
+
+
+def zoom_sheet(
+    session: RenderSession, pieces: list[Image.Image], marks: list[Mark], windows: list[Rect]
+) -> tuple[Path, list[ZoomTile]]:
+    """A JPEG sheet of tiles, one per mark in request order, each the picture
+    of its window with the mark's square drawn and a caption under it (upscaled
+    with nearest neighbour so single pixels stay visible), and the tiles'
+    places; the caller removes the file."""
     columns = min(ZOOM_COLUMNS, len(marks))
     rows = -(-len(marks) // columns)
     cell_h = ZOOM_TILE + ZOOM_CAPTION
@@ -455,31 +501,26 @@ def zoom_rendering(rendered: Path, marks: list[Mark], area: Rect) -> list[ZoomTi
     font = ImageFont.load_default(size=14)
     draw = ImageDraw.Draw(sheet)
     tiles: list[ZoomTile] = []
-    for index, (mark, label) in enumerate(zip(marks, labels_of(marks), strict=True)):
-        window = zoom_window(mark, area)
-        box = (
-            round((window.x - area.x) * across), round((window.y - area.y) * down),
-            round((window.x - area.x + window.w) * across), round((window.y - area.y + window.h) * down),
-        )  # fmt: skip
-        piece = source.crop(box)
+    for index, (piece, mark, window, label) in enumerate(zip(pieces, marks, windows, labels_of(marks), strict=True)):
         grow = ZOOM_TILE > piece.width
-        piece = piece.resize((ZOOM_TILE, ZOOM_TILE), Image.NEAREST if grow else Image.BOX)
-        draw_marks(piece, [mark.model_copy(update={"label": label})], window)
+        tile = piece.resize((ZOOM_TILE, ZOOM_TILE), Image.NEAREST if grow else Image.BOX)
+        draw_marks(tile, [mark.model_copy(update={"label": label})], window)
         left = ZOOM_GAP + (index % columns) * (ZOOM_TILE + ZOOM_GAP)
         top = ZOOM_GAP + (index // columns) * (cell_h + ZOOM_GAP)
-        sheet.paste(piece, (left, top))
+        sheet.paste(tile, (left, top))
         draw.text(
             (left, top + ZOOM_TILE + 2),
             f"{label}: ({mark.x},{mark.y}) {mark.size}px  x{window.x} y{window.y} w{window.w}",
             fill=(255, 255, 255), font=font,
         )  # fmt: skip
         tiles.append(ZoomTile(label=label, window=shown_of(window), left=left, top=top, size=ZOOM_TILE))
+    rendered = session.previews.new_file("preview", ".jpg")
     try:
         save_jpeg(sheet, rendered)
     except OSError as e:
         rendered.unlink(missing_ok=True)
         raise render_error("render_failed", str(e)) from e
-    return tiles
+    return rendered, tiles
 
 
 def mark_rendering(rendered: Path, marks: list[Mark], shown: Rect) -> list[str]:

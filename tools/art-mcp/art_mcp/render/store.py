@@ -65,9 +65,13 @@ class ProfileStore(Protocol):
 
 
 class MemoryStore:
-    def __init__(self) -> None:
+    """``frames``: the store whose frame sizes this one shares. They are facts
+    about the files, so a scratch copy need not open every image to learn them."""
+
+    def __init__(self, frames: "ProfileStore | None" = None) -> None:
         self._working: dict[str, WorkingProfile] = {}
         self._frames: dict[FrameKey, Rect] = {}
+        self._shared = frames
 
     def get(self, image: Path) -> WorkingProfile | None:
         return self._working.get(image_key(image))
@@ -82,7 +86,10 @@ class MemoryStore:
         return list(self._working.values())
 
     def get_frame(self, key: FrameKey) -> Rect | None:
-        return self._frames.get(key)
+        return self._frames.get(key) if self._shared is None else self._shared.get_frame(key)
 
     def put_frame(self, key: FrameKey, frame: Rect) -> None:
-        self._frames[key] = frame
+        if self._shared is None:
+            self._frames[key] = frame
+        else:
+            self._shared.put_frame(key, frame)

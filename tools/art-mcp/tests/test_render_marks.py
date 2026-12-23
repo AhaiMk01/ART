@@ -339,7 +339,7 @@ async def zoomed(client, image, marks, **args):
     return result
 
 
-async def test_zoom_returns_one_sheet_with_a_tile_per_mark_and_one_full_size_render(server, backend, image):
+async def test_zoom_returns_one_sheet_with_a_tile_per_mark(server, backend, image):
     marks = [{"x": 3000, "y": 2000, "size": 40}, {"x": 100, "y": 50, "size": 20, "label": "ab"}]
     async with Client(server) as client:
         await prepare(client, image)
@@ -347,7 +347,8 @@ async def test_zoom_returns_one_sheet_with_a_tile_per_mark_and_one_full_size_ren
         assert not result.is_error, result.content
         data = snap(result)
 
-    assert len(renders(backend)) == 1  # one render for all tiles
+    # Each window by itself: together they are a small part of the frame.
+    assert [call[call.index("--crop") + 1] for call in renders(backend)] == ["2840,1840,320,320", "20,0,160,160"]
     first, second = data.data["tiles"]
     assert first["label"] == "1" and second["label"] == "ab"
     assert first["window"] == {"x": 2840, "y": 1840, "w": 320, "h": 320}  # 8 x 40, centred
@@ -357,6 +358,23 @@ async def test_zoom_returns_one_sheet_with_a_tile_per_mark_and_one_full_size_ren
     # the first mark's square is 40 frame px = 40 tile px at one frame pixel per tile pixel: boxed in the tile
     tile = data.picture.crop((first["left"], first["top"], first["left"] + 320, first["top"] + 320))
     assert_boxed(tile, (140, 180, 140, 180))
+
+
+@pytest.mark.parametrize("why", ["a tool that looks around", "windows larger than the frame"])
+async def test_zoom_cuts_its_tiles_from_one_render_of_the_frame(server, backend, image, why):
+    marks = [{"x": 3000, "y": 2000, "size": 40}, {"x": 100, "y": 50, "size": 20}]
+    if why == "windows larger than the frame":
+        marks = [{"x": 1000 + n, "y": 1000, "size": 256} for n in range(20)]
+    async with Client(server) as client:
+        await prepare(client, image)
+        if why == "a tool that looks around":
+            adjustments = {"local_contrast": {"enabled": True}}
+            result = await client.call_tool("edit_profile", {"path": str(image), "adjustments": adjustments})
+            assert not result.is_error, result.content
+        data = snap(await zoomed(client, image, marks))
+
+    ((*_, area),) = renders(backend)
+    assert area.startswith("0,0,") and len(data.data["tiles"]) == len(marks)
 
 
 async def test_zoom_tiles_wrap_into_rows_of_four(server, image):
