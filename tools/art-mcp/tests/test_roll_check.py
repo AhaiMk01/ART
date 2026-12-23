@@ -117,6 +117,59 @@ def test_a_roll_of_more_frames_than_a_sheet_holds_gets_more_sheets(check, roll, 
     assert code == 0 and [path.rsplit("/", 1)[1] for path in out["sheets"]] == [f"picks-{i}.jpg" for i in (1, 2, 3)]
 
 
+# ---- squares ----
+
+
+def test_every_square_is_shown_enlarged_with_its_density(check, roll, picks, tmp_path):
+    code, out = check("squares", roll, picks, "--out", tmp_path / "s")
+    assert code == 0 and out["failed"] == [] and out["without_squares"] == ["02.tif"]
+    first, *_, last = out["squares"]
+    # The fake samples (x, y, size) of a square of 32 at 400, 200.
+    assert first == {
+        "name": "01.tif", "label": "M1", "basis": "material", "object": "wall",
+        "d": round(-math.log10(200 / 65535), 3), "r": round(1000 * math.log10(200 / 400)),
+        "b": round(1000 * math.log10(200 / 32)), "sd": 0,
+    }  # fmt: skip
+    assert (last["label"], last["object"], last["r"]) == ("U1", "sign", 0)
+    (sheet,) = out["sheets"]
+    with Image.open(sheet) as image:
+        assert image.width == roll_check.PAD + 4 * (roll_check.ZOOM_TILE + roll_check.PAD)
+    assert check("squares", roll, picks, "--out", tmp_path / "s")[1]["code"] == "exists"
+
+
+def test_a_square_in_the_cropped_away_part_is_shown_too(check, roll, tmp_path):
+    profile = keyfile.loads(DEFAULT_PROFILE)
+    profile.setdefault("Crop", {}).update({"Enabled": "true", "X": "600", "Y": "400", "W": "300", "H": "200"})
+    (roll / "01.tif.arp").write_text(keyfile.dumps(profile))
+    frames = {"01.tif": {"light": "daylight", "squares": [square(100, 100)]}}
+    code, out = check("squares", roll, write(tmp_path / "p.json", {"frames": frames}), "--out", tmp_path / "s")
+    assert code == 0 and len(out["squares"]) == 1
+
+
+def test_a_frame_that_fails_keeps_its_place_on_the_sheet(check, roll, backend, tmp_path):
+    backend.spots_fail_x = 400
+    frames = {"01.tif": {"light": "daylight", "squares": [square(400, 200), square(100, 200)]},
+              "02.tif": {"light": "daylight", "squares": [square(100, 200)]}}  # fmt: skip
+    code, out = check("squares", roll, write(tmp_path / "p.json", {"frames": frames}), "--out", tmp_path / "s")
+    assert code == 1 and [f["name"] for f in out["failed"]] == ["01.tif"]
+    assert [row["name"] for row in out["squares"]] == ["02.tif"]
+    with Image.open(out["sheets"][0]) as image:
+        assert image.width == roll_check.PAD + 3 * (roll_check.ZOOM_TILE + roll_check.PAD)
+
+
+def test_picks_without_squares_have_nothing_to_enlarge(check, roll, tmp_path):
+    frames = {"01.tif": {"light": "night", "searches": 2, "squares": []}}
+    code, out = check("squares", roll, write(tmp_path / "p.json", {"frames": frames}), "--out", tmp_path / "s")
+    assert code == 2 and "no squares" in out["error"]
+
+
+def test_density_and_its_spread():
+    assert roll_check.density_row([65535.0, 6553.5, 655.35], [0.0, 65.535, 0.0]) == {
+        "d": 1.0, "r": -1000, "b": 1000, "sd": 4,
+    }  # fmt: skip
+    assert roll_check.density_row([10.0, 0.0, 10.0], [0.0, 0.0, 0.0])["d"] is None
+
+
 # ---- neutrals ----
 
 

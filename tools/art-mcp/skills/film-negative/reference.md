@@ -1021,12 +1021,15 @@ Steps:
    and stand), then content, light, contamination, and candidate areas.
 2. Place squares on every candidate area (>=10 per frame on >=4 objects across
    bands where available; doubtful ones become `uncertain`).
-3. Zoom check (`render_preview`, `marks`, `zoom: true`); move squares touching
-   edges or foreign material.
-4. Sample (`sample_spots`, `stage: "source"`), re-sampling after moves. Check
-   within-frame `D = -log10(avg/65535)`: sd <= ~2× peers, blacks not >0.08 D_G
-   diluted, one material within ~15 mD, different materials at similar D_G
-   within ~25 mD.
+3. Write the frame's picks file (step 5) and run `roll_check.py squares` on it:
+   every square enlarged, with its green density `d`, red and blue against it
+   (`r`, `b`) and its spread `sd`. Move squares touching edges or foreign
+   material, and run it again after moves, into a new `--out` folder.
+4. Compare those numbers within the frame: sd <= ~2× peers, blacks not >0.08 D_G
+   diluted, `r` and `b` of one material within ~15 mD, of different materials at
+   similar `d` within ~25 mD. `material` squares that part further than that
+   cannot all be neutral in one light: compare them side by side and make the
+   doubtful ones `uncertain`.
 5. Record per square: material, `object_id`, x, y, size, basis (`material`,
    `uniform_surface`, `uncertain`, or `C`) and reason, and per frame `up`, its
    light and `searches`, in one JSON file per frame (format in `collect_picks.py`,

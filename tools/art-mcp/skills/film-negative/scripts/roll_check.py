@@ -1,6 +1,7 @@
-r"""Lay out for a look what a roll has to be checked for: its picks, its neutrals, its edges.
+r"""Lay out for a look what a roll has to be checked for: its picks, its squares, its neutrals, its edges.
 
     uv run --no-sync python skills/film-negative/scripts/roll_check.py picks roll/ picks.json --out work/check
+    uv run --no-sync python skills/film-negative/scripts/roll_check.py squares roll/ picks/ --out work/check
     uv run --no-sync python skills/film-negative/scripts/roll_check.py neutrals roll/ picks.json --fit fit.json
     uv run --no-sync python skills/film-negative/scripts/roll_check.py edges out/ --out work/check
 
@@ -12,6 +13,15 @@ marked, on sheets of `--columns` by as many. The frames look as their profiles
 make them, so have a positive view in the profiles, a temporary one or the fit.
 Look whether each square lies on the material it is said to be, in one light. A
 frame without squares is there too: look for the neutral that was missed.
+
+`squares`, while picking and before the fit: every square enlarged with what is
+around it, and what it measures. Look whether it lies clear of edges, scratches,
+texture and other material. `d` is the density of its green light at the source
+stage, `r` and `b` how far red and blue lie from it, and `sd` how much green
+varies inside the square, all three in thousandths of a density. The film's mask
+and the scene's light are in `r` and `b`, so compare them within one frame only,
+between squares of similar `d`. Give `--space` as for collect_picks.py. It takes
+the files as a picker writes them, so give one frame's file to check that frame.
 
 `neutrals`, after the fit was applied: what each `material` object reads at the
 converted stage. `r` and `b` are red and blue against green in thousandths of a
@@ -28,7 +38,8 @@ pixels are drawn enlarged across the edge, so that a rim of a few pixels shows,
 and shortened along it. Look for rebate, holder, holes and rounded corners inside
 the crop. A crop off by more than the depth is seen on a contact sheet.
 
-Sheets are written to `--out`, a folder, as `picks-1.jpg`, `edges-1.jpg` and on.
+Sheets are written to `--out`, a folder, as `picks-1.jpg`, `squares-1.jpg`,
+`edges-1.jpg` and on.
 They are no larger than a viewer keeps, so read them whole.
 
 It runs on art-mcp's own modules, so use that project's environment, from
@@ -56,13 +67,14 @@ from art_mcp.contactsheet import BACKGROUND, HEADER_HEIGHT, LABEL_HEIGHT, PAD, C
 from art_mcp.marks import MAX_LABEL, Mark
 from art_mcp.render import preview_ops, profile_ops, sampling_ops
 from art_mcp.render.errors import RenderError
-from art_mcp.render.preview_ops import MAX_PREVIEW_SIZE
+from art_mcp.render.preview_ops import MAX_PREVIEW_SIZE, ZOOM_TILE
 from art_mcp.render.session import RenderSession
-from art_mcp.sampling import Spot
+from art_mcp.sampling import SPACES, Spot
 from art_mcp.schema import EditItem
 
 PROG = "roll_check.py"
 PICKS_TITLE = "NEUTRAL PICKS: M material, S uniform surface, U uncertain, C light only. Is each on its material?"
+SQUARES_TITLE = "SQUARES, enlarged. Is each clear of edges, marks, texture and other material?"
 EDGES_TITLE = "EDGES, outer edge up: top | bottom | left | right. Is there anything but picture?"
 LETTERS = {"material": "M", "uniform_surface": "S", "uncertain": "U", "C": "C"}
 PICTURES = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
@@ -82,19 +94,23 @@ def parser() -> Parser:
     p = Parser(prog=PROG, description=__doc__.split("\n\n")[0], allow_abbrev=False)
     commands = p.add_subparsers(dest="check", required=True, metavar="CHECK")
     picks = commands.add_parser("picks", help="sheets of the frames with their squares marked", allow_abbrev=False)
+    squares = commands.add_parser("squares", help="every square enlarged, and its density", allow_abbrev=False)
     neutrals = commands.add_parser("neutrals", help="the material squares as converted", allow_abbrev=False)
-    for q in (picks, neutrals):
+    for q in (picks, squares, neutrals):
         q.add_argument("roll", type=Path, metavar="ROLL", help="the folder of the roll's images")
         q.add_argument("picks", nargs="+", type=Path, metavar="PICKS", help="picks files, or a folder of them (*.json)")
         q.add_argument("--art-dir", metavar="FOLDER", help="ART's folder (default ART_DIR, PATH, newest install)")
         q.add_argument("--socket", metavar="PATH", help="ART-cli --server socket (default ART_SERVER_SOCKET)")
         q.add_argument("--timeout", type=float, metavar="SECONDS", help="per ART call")
     picks.add_argument("--columns", type=int, default=3, metavar="N", help="frames across and down (default 3)")
+    squares.add_argument(
+        "--space", choices=SPACES, default="working", help="the fit's processing space (default working)"
+    )
     neutrals.add_argument("--fit", type=Path, metavar="FILE", help="the fit's --json: what it left at each object")
     edges = commands.add_parser("edges", help="sheets of the exported pictures' four sides", allow_abbrev=False)
     edges.add_argument("pictures", nargs="+", type=Path, metavar="PATH", help="exported files, or a folder of them")
     edges.add_argument("--depth", type=int, default=50, metavar="PX", help="how far in a strip goes (default 50)")
-    for q in (picks, edges):
+    for q in (picks, squares, edges):
         q.add_argument("--out", type=Path, required=True, metavar="FOLDER", help="the folder for the sheets")
     return p
 
@@ -139,6 +155,16 @@ def save_sheets(
 # ---- picks ----
 
 
+def open_whole(ctx: Context, paths: list[str]) -> tuple[RenderSession, dict[str, str]]:
+    """In-memory copies of the images' profiles with the crop off, and the images that failed."""
+    scratch, failed = scratch_copy(ctx.session(), paths)
+    whole = [EditItem(path=path, adjustments={"crop": {"enabled": False}}) for path in paths if path not in failed]
+    if whole:
+        edits = profile_ops.edit_profile(scratch, items=whole)
+        failed |= {item.path: item.error for item in edits.items if item.error}
+    return scratch, failed
+
+
 def marks_of(squares: list[Square]) -> list[Mark]:
     """Each square as a mark with its own label, or its basis and number when it has none that fits."""
     marks, count = [], Counter()
@@ -164,12 +190,7 @@ def check_picks(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     picks = read_picks(a.picks)
     images = roll_images(a.roll, picks)
     names = [name for name in images if name in picks]
-    scratch, failed = scratch_copy(ctx.session(), [images[name] for name in names])
-    opened = [images[name] for name in names if images[name] not in failed]
-    if opened:
-        whole = [EditItem(path=path, adjustments={"crop": {"enabled": False}}) for path in opened]
-        edits = profile_ops.edit_profile(scratch, items=whole)
-        failed |= {item.path: item.error for item in edits.items if item.error}
+    scratch, failed = open_whole(ctx, [images[name] for name in names])
     across = (MAX_PREVIEW_SIZE - PAD) // a.columns - PAD
     down = (MAX_PREVIEW_SIZE - PAD - HEADER_HEIGHT) // a.columns - PAD - LABEL_HEIGHT
     size = min(across, down)
@@ -195,6 +216,65 @@ def check_picks(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         "frames": len(names),
         "without_squares": [name for name in names if not picks[name].squares],
         "without_picks": [name for name in images if name not in picks],
+        "failed": [{"name": Path(path).name, "error": error} for path, error in failed.items()],
+    }
+
+
+# ---- squares ----
+
+
+def density_row(avg: list[float], sd: list[float]) -> dict[str, Any]:
+    """Green's density, red and blue against it and green's spread, the last three in thousandths."""
+    if min(avg) <= 0:
+        return {"d": None, "r": None, "b": None, "sd": None}
+    red, green, blue = (-math.log10(value / WHITE) for value in avg)
+    spread = 1000 * sd[1] / avg[1] / math.log(10)
+    return {"d": round(green, 3), "r": round(1000 * (red - green)), "b": round(1000 * (blue - green)),
+            "sd": round(spread)}  # fmt: skip
+
+
+def check_squares(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
+    check_out(a.out, "squares")
+    picks = read_picks(a.picks)
+    images = roll_images(a.roll, picks)
+    names = [name for name in images if name in picks and picks[name].squares]
+    if not names:
+        raise UsageError("the picks have no squares")
+    scratch, failed = open_whole(ctx, [images[name] for name in names])
+
+    def look(name: str) -> tuple[list[Cell], list[dict[str, Any]]]:
+        path, squares = images[name], picks[name].squares
+        marks = marks_of(squares)
+        labels = [f"{Path(name).stem}  {m.label}  {q.object_id}" for m, q in zip(marks, squares, strict=True)]
+        if path not in failed:
+            try:
+                spots = [Spot(x=q.x, y=q.y, size=q.size) for q in squares]
+                samples = sampling_ops.sample_spots(scratch, path, spots, space=a.space, stage="source").spots
+                done = preview_ops.render_preview(scratch, path, marks=marks, zoom=True)
+                sheet = load_preview(done.path)
+                cells, rows = [], []
+                for label, tile, mark, square, sample in zip(labels, done.tiles, marks, squares, samples, strict=True):
+                    box = (tile.left, tile.top, tile.left + tile.size, tile.top + tile.size)
+                    cells.append(Cell(label, sheet.crop(box)))
+                    row = {"name": name, "label": mark.label, "basis": square.basis, "object": square.object_id}
+                    rows.append(row | density_row(sample.avg, sample.sd))
+                return cells, rows
+            except RenderError as e:
+                failed[path] = str(e)
+        return [Cell(label, None, failed[path]) for label in labels], []
+
+    looks = profile_ops.run_in_pool(scratch, names, look, progress("zoom") if len(names) > 1 else None)
+    columns = (MAX_PREVIEW_SIZE - PAD) // (ZOOM_TILE + PAD)
+    down = (MAX_PREVIEW_SIZE - PAD - HEADER_HEIGHT) // (ZOOM_TILE + LABEL_HEIGHT + PAD)
+    sheets = save_sheets(
+        [cell for cells, _ in looks for cell in cells], columns * down, a.out, "squares",
+        lambda page: compose(page, columns, ZOOM_TILE, SQUARES_TITLE),
+    )  # fmt: skip
+    return {
+        "sheets": sheets,
+        "unit": "d: density of green; r, b (red and blue against it) and sd in thousandths; null: no light",
+        "squares": [row for _, rows in looks for row in rows],
+        "without_squares": [name for name in images if name in picks and not picks[name].squares],
         "failed": [{"name": Path(path).name, "error": error} for path, error in failed.items()],
     }
 
@@ -355,7 +435,7 @@ def check_edges(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
 
 # ---- the command ----
 
-CHECKS = {"picks": check_picks, "neutrals": check_neutrals, "edges": check_edges}
+CHECKS = {"picks": check_picks, "squares": check_squares, "neutrals": check_neutrals, "edges": check_edges}
 
 
 def main(argv: list[str] | None = None, session_factory: Callable[[Context], RenderSession] | None = None) -> int:
