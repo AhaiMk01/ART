@@ -51,6 +51,8 @@ subject lit by direct sun, known by its shadows, not by its colour. The
 `material` neutrals of those frames give the film's offset in the light it is
 made for (`sun_offset`). A frame without neutrals takes that, which is no evidence
 about its own light; with no such frame in the roll its offset is unknown.
+With --base, a frame whose neutrals all lie so close to the base that they tell
+its light worse than the sun offset does takes it too (`FilmBase.tells_light`).
 --keep-light: every frame takes the sun offset, so all scene light keeps its
 colour.
 
@@ -117,6 +119,12 @@ FLARE_CAVEAT = (
 
 SUN = "sun"
 """The `light` of a frame whose subject is lit by direct sun."""
+NEUTRAL_SD = {0: 0.008, 2: 0.013}
+"""How far, in D of red and blue, one well exposed neutral lies from the others of its frame: measured on 8 pick
+sets of 5 rolls. Closer to the base it means `light_error` times as much."""
+SUN_SD = {0: 0.030, 2: 0.047}
+"""How far the sun offset lies from what a frame in any other light gets from its own well exposed neutrals: measured
+on the same rolls. A frame's own offset has to be better than this to be worth having."""
 
 
 class FitError(ValueError):
@@ -261,6 +269,12 @@ class FilmBase:
             return straight, 1.0, error
         bend = toe_drop(own, self.toe) - toe_drop(green, self.toe)
         return straight + k * bend / self.decades, error, error
+
+    def tells_light(self, r, slopes) -> bool:
+        """Whether a neutral says more about its frame's light than the sun offset, a guess, does."""
+        return self.shows_light(r) and all(
+            NEUTRAL_SD[c] * self.read(r, c, slopes[c])[2] < SUN_SD[c] for c in RB
+        )
 
 
 def light_error(decades, p=1.0):
@@ -575,11 +589,12 @@ def bootstrap_basis_diff(mat_rows, surf_rows, c, inf_mat_count, inf_surf_count, 
     return dict(lo=float(lo), hi=float(hi), valid_frac=valid_frac, reason=None)
 
 
-def sun_offset(fits, meta, mat):
+def sun_offset(fits, meta, mat, near_base=()):
     """Step 6: the film's offset in direct sun, from the `material` neutrals of the frames lit by it, or None.
 
-    Each frame counts by its own error and by how much the frames differ, pooled over R and B."""
-    neutral = {r["frame"] for r in mat}
+    Each frame counts by its own error and by how much the frames differ, pooled over R and B. The frames
+    ``near_base`` do not count."""
+    neutral = {r["frame"] for r in mat} - set(near_base)
     frames = sorted(f for f, m in meta.items() if m["light"] == SUN and f in neutral)
     if not frames:
         return None
@@ -602,25 +617,31 @@ def sun_offset(fits, meta, mat):
     return out
 
 
-def settle(fits, meta, sun, keep_light=False):
+def settle(fits, meta, sun, keep_light=False, near_base=()):
     """Step 6: each frame's final offset: its own neutrals', or without any the film's in direct sun.
 
-    With ``keep_light`` every frame takes the latter, and its scene light then shows as recorded."""
+    A frame ``near_base`` has neutrals that tell its light worse than the sun offset does, and takes that where
+    there is one. With ``keep_light`` every frame takes the latter, and its scene light then shows as recorded."""
     out = {}
     for f, m in meta.items():
         o = out[f] = dict(light=m["light"])
         fitted = f in fits[0]["offs"]
+        dim = f in near_base
         if fitted:
             for c in RB:
                 o[NAME[c]] = dict(fit=fits[c]["offs"][f], se=fits[c]["se"][f], final=fits[c]["offs"][f])
-            if sun:
+            if sun and not dim:
                 o["from_sun"] = [fits[c]["offs"][f] - sun[NAME[c]]["offset"] for c in RB]
         if keep_light:
             o.update(as_recorded=True, note="scene light as recorded: the sun offset")
+        elif dim:
+            o["near_base"] = True
+            o["note"] = "neutrals too close to the film base to tell its light: " + (
+                "the sun offset, no evidence of this frame's light" if sun else "no basis for its colour")
         elif not fitted:
             o["note"] = ("no neutrals: the sun offset, no evidence of this frame's light" if sun
                          else "no neutrals: offset unknown")
-        if sun and (keep_light or not fitted):
+        if sun and (keep_light or dim or not fitted):
             for c in RB:
                 o.setdefault(NAME[c], {})["final"] = sun[NAME[c]]["offset"]
     return out
@@ -725,12 +746,13 @@ def fit_roll(
         return RollFit(k=None, offsets=dict.fromkeys(meta), search_again=again, report=report)
 
     lone = fit_uncertain_only(mat, unc, fits, report, say)
-    sun = report["sun_offset"] = sun_offset(fits, meta, mat)
+    near_base = near_base_frames(mat, unc, lone, fits)
+    sun = report["sun_offset"] = sun_offset(fits, meta, mat, near_base)
     if keep_light and not sun:
         raise FitError(f'--keep-light: no frame with "light": "{SUN}" has material rows to take the sun offset from')
     say_sun(sun, say)
-    final = settle(fits, meta, sun, keep_light)
-    report_offsets(mat, unc, lone, checked, base, meta, fits, final, report, say)
+    final = settle(fits, meta, sun, keep_light, near_base)
+    report_offsets(mat, unc, lone, checked, meta, fits, final, report, say)
     report_material(mat, fits, final, report, say)
     if surf:
         report_surfaces(surf, fits, report, say)
@@ -1041,6 +1063,15 @@ def fit_uncertain_only(mat, unc, fits, report, say):
     return lone
 
 
+def near_base_frames(mat, unc, lone, fits):
+    """The frames with neutrals none of which tells their light (`FilmBase.tells_light`)."""
+    slopes = {c: fits[c]["k"] for c in RB}
+    told = {}
+    for r in mat + [u for u in unc if u["frame"] in lone]:
+        told[r["frame"]] = told.get(r["frame"], False) or "base" not in r or r["base"].tells_light(r, slopes)
+    return {f for f, tells in told.items() if not tells}
+
+
 def closest(row, mat):
     """The material row of the same frame closest in density, or None."""
     same = [m for m in mat if m["frame"] == row["frame"]]
@@ -1075,21 +1106,19 @@ def say_sun(sun, say):
     say(f"sun offset (mD): {text} ({len(sun['frames'])} frame(s): {', '.join(sun['frames'])})")
 
 
-def report_offsets(mat, unc, lone, checked, base, meta, fits, final, report, say):
+def report_offsets(mat, unc, lone, checked, meta, fits, final, report, say):
     say("\nframe | light | offset R, B (mD) | error R, B | from the sun offset R, B | final R, B | note")
     for fr in sorted(meta):
         o = final[fr]
         notes = [o.get("note", "")]
         if fr in fits[0]["offs"]:
             objs = [r for r in (unc if fr in lone else mat) if r["frame"] == fr]
-            if len(objs) == 1:
+            if len(objs) == 1 and "near_base" not in o:
                 notes.append("weak: one object sets its offset")
             if not mat or fr in lone:
                 notes.append("weak: uncertain rows only")
             elif checked and objs and min(r["D"][1] for r in objs) > checked[1]:
                 notes.append("weak: neutrals only above the checked D_G range")
-            if base and not any(base.shows_light(r) for r in objs):
-                notes.append("no basis for its colour: neutrals at the film base only, which shows no light")
         notes = [n for n in notes if n]
         if "R" in o:
             own = "fit" in o["R"]

@@ -99,7 +99,7 @@ The fit is done when every frame has a picks entry, an unset slope has passed th
 
 Separate the shared conversion from each scene's exposure and light. Without instructions on coloured scene light (tungsten, sodium, dusk), apply one stated rule to the whole roll: neutralize each frame's own neutrals (the fitted offset), or give every frame the film's offset in direct sun so the light shows as recorded (`pooled_fit.py --keep-light`).
 
-Frames of a roll share the film and the capture, not the light: never lend one frame's light to another. A frame without neutrals takes the sun offset as a default under either rule; report it as such, and where the picture shows warm lamps or mixed light, say that its colour may be off. When the roll has no sun frame with a `material` neutral either, its offset is unknown: search again and report it, do not fill it in.
+Frames of a roll share the film and the capture, not the light: never lend one frame's light to another. A frame without neutrals, or with none but black ones close to the film base, takes the sun offset as a default under either rule; report it as such, and where the picture shows warm lamps or mixed light, say that its colour may be off. When the roll has no sun frame with a `material` neutral either, its offset is unknown: search again and report it, do not fill it in.
 
 Finish in one of two ways, the same for the roll, and set the exposure last, because the finish shapes how bright a picture looks:
 

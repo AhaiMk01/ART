@@ -229,7 +229,7 @@ def score_holdouts(result, target_path, targets):
             row.update(status="no_offset")
         else:
             row.update(status="scored", D_G=float(density[1]),
-                       offset_source="frame" if "fit" in fitted["R"] else "sun",
+                       offset_source="frame" if "fit" in fitted["R"] and not fitted.get("near_base") else "sun",
                        residual_mD=[1000 * float(density[i] - slopes[ch] * density[1]
                                                   - fitted[ch]["final"])
                                     for i, ch in ((0, "R"), (2, "B"))])
@@ -254,7 +254,7 @@ def fit_diagnostics(result, picks):
         frame_stats[frame] = {
             "status": ("scene_light_as_recorded" if data.get("as_recorded") else
                        "no_offset" if "R" not in data else
-                       "frame_offset" if "fit" in data["R"] else "sun_offset"),
+                       "frame_offset" if "fit" in data["R"] and not data.get("near_base") else "sun_offset"),
             "notes": data.get("notes", []),
             "offset": {ch: data[ch] for ch in "RB" if ch in data},
             "offset_from_sun_D": data.get("from_sun"),

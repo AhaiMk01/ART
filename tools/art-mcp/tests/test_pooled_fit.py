@@ -801,11 +801,63 @@ def test_reading_through_the_toe_leaves_dense_neutrals_alone():
 def test_a_neutral_no_denser_than_its_error_above_the_base_is_no_evidence_of_light():
     rows = neutrals(BASE_D + 0.002) + neutrals(toed(1.2), frame="b")
     fit = fit_neutrals(rows, 2.5)
-    note = "no basis for its colour: neutrals at the film base only, which shows no light"
+    note = "neutrals too close to the film base to tell its light: no basis for its colour"
     assert [f for f, told in fit.report["frames"].items() if note in told["notes"]] == ["a"]
     # not blown up by a toe that has nothing to undo there: the base's own colour, with its error in light
     assert fit.offsets["a"][1] == pytest.approx(BASE_D[2] - 1.1 * BASE_D[1], abs=0.001)
     assert fit.report["frames"]["a"]["B"]["se"] > 0.1
+
+
+def above_base(green, wrong=0.0):
+    """A neutral ``green`` D above the base in green, seen through the toe, its blue off by ``wrong`` D."""
+    low, high = -1.0, 2.0
+    for _ in range(60):
+        middle = (low + high) / 2
+        low, high = (low, middle) if toed(middle)[1] - BASE_D[1] > green else (middle, high)
+    return toed(low) + np.array([0.0, 0.0, wrong])
+
+
+def fit_beside_the_sun(rows, sun=True):
+    """Fit ``rows`` in a roll with a well exposed frame in direct sun, whose light is another than theirs."""
+    bright = neutrals([0.8 * 1.2 + 0.1, 1.2, 1.1 * 1.2 + 0.2], frame="s")
+    meta = {f: dict(light="stage", s=1.0, searches=1) for f in {r["frame"] for r in rows}}
+    meta["s"] = dict(light="sun" if sun else "lamp", s=1.0, searches=1)
+    evidence = dict(material=rows + bright, uniform_surface=[], uncertain=[], C=[])
+    return pf.fit_roll(evidence, meta, slopes=SLOPES, base=pf.FilmBase(BASE_D, DECADES, 2.5))
+
+
+def test_a_frame_whose_neutrals_are_all_near_the_base_takes_the_sun_offset():
+    fit = fit_beside_the_sun(neutrals(above_base(0.02, wrong=0.08)))
+    frame = fit.report["frames"]["a"]
+    assert fit.offsets["a"] == fit.offsets["s"] == pytest.approx((0.1, 0.2), abs=1e-3)
+    assert frame["near_base"] is True and "from_sun" not in frame
+    assert frame["B"]["fit"] != frame["B"]["final"]  # what the neutral said is still reported
+    assert frame["notes"] == [
+        "neutrals too close to the film base to tell its light: the sun offset, no evidence of this frame's light"
+    ]
+
+
+def test_one_neutral_clear_of_the_base_is_enough_to_keep_a_frames_own_offset():
+    for rows in (neutrals(above_base(0.06)), neutrals(above_base(0.02), toed(1.2))):
+        fit = fit_beside_the_sun(rows)
+        assert fit.offsets["a"] == pytest.approx((OFFSETS[0], OFFSETS[2]), abs=1e-3)
+        assert "near_base" not in fit.report["frames"]["a"]
+
+
+def test_without_a_sun_offset_near_base_neutrals_keep_theirs_and_are_named():
+    fit = fit_beside_the_sun(neutrals(above_base(0.02)), sun=False)
+    assert fit.offsets["a"] == pytest.approx((OFFSETS[0], OFFSETS[2]), abs=1e-3)
+    assert "neutrals too close to the film base to tell its light: no basis for its colour" in (
+        fit.report["frames"]["a"]["notes"])
+
+
+def test_a_sun_frame_seen_only_near_the_base_does_not_give_the_sun_offset():
+    dim = neutrals(above_base(0.02), frame="t")
+    bright = neutrals([0.8 * 1.2 + 0.1, 1.2, 1.1 * 1.2 + 0.2], frame="s")
+    meta = {f: dict(light="sun", s=1.0, searches=1) for f in "st"}
+    fit = pf.fit_roll(dict(material=dim + bright, uniform_surface=[], uncertain=[], C=[]), meta, slopes=SLOPES,
+                      base=pf.FilmBase(BASE_D, DECADES, 2.5))
+    assert fit.report["sun_offset"]["frames"] == ["s"]
 
 
 def test_neutrals_at_the_base_are_named_as_showing_no_light(tmp_path):
@@ -813,6 +865,7 @@ def test_neutrals_at_the_base_are_named_as_showing_no_light(tmp_path):
     sq = [dict(material="black cloth", object_id="cloth", basis="material", avg=list(lin(base)), sd=[5.0] * 3, size=32)]
     picks = roll(tmp_path, SUN_ROLL, light=SUN_LIGHT, extra={"10": dict(light="stage", squares=sq)})
     r = run(tmp_path, picks, "--base", ",".join(str(v) for v in lin(base)))
-    note = "no basis for its colour: neutrals at the film base only, which shows no light"
+    note = "neutrals too close to the film base to tell its light: the sun offset, no evidence of this frame's light"
     assert [f for f, fr in r["frames"].items() if note in fr["notes"]] == ["10"]
+    assert r["frames"]["10"]["B"]["final"] == r["sun_offset"]["B"]["offset"]
     assert r["frames"]["10"]["B"]["se"] > 1

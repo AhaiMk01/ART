@@ -781,10 +781,8 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
    the base's colour. `error in light, times` in the report is that factor. With
    the soft toe on, a neutral's offset is the one that renders it neutral through
    that toe, not the straight line's; the residuals are read the same way. The
-   slopes are neither read nor weighted this way. A neutral no further above the
-   base than its own error shows no light. A frame with no other kind is noted
-   `no basis for its colour`: its offset is the base's colour with a large error,
-   so look for a denser neutral in it, and say so if there is none.
+   slopes are neither read nor weighted this way. Step 6 says when a neutral is
+   too close to the base to count.
 4. **Nonlinearity warning (multi-cause, NOT an automatic flare diagnosis)**:
    strictly on true slope rows (`material` + `uniform_surface`) with span >= `0.5 D_G`, sufficient
    multi-observation groups, full numerical rank (`matrix_rank(X) == ncol`), and
@@ -837,6 +835,18 @@ JSON reproducibility manifest (`basis`, `matrix`, `color_matrix`, `floor`,
      error and how much those frames differ. For the frame that takes it, it is
      a default and no evidence: under warm lamps or mixed light it can be far
      off, so say so for such a frame.
+   - A frame whose neutrals all lie too close to the film base takes it as well
+     (`near_base` in the JSON; its own `fit` is still listed). Two measured errors
+     decide it. One well exposed neutral lies 8 mD in red and 13 in blue from the
+     others of its frame, and `error in light, times` as much near the base. The
+     sun offset lies 30 and 47 mD from what a frame in other light gets from its
+     own good neutrals. Where the first passes the second in either channel, the
+     neutral tells less than the default: with the soft toe that is within about
+     35 mD of the base. On 8 pick sets of 5 rolls such neutrals were off by 59 mD
+     and the sun offset by 36; above that, the frame's own neutrals were better.
+     Such a frame is often a dark object chosen for want of another: look for a
+     denser neutral in it. Without a sun offset it keeps its own and is noted
+     `no basis for its colour`.
    - Without a sun frame that has `material` rows there is no sun offset, and a
      frame without neutrals has none: search it, or the sun frames, again.
      Never fill in a value.
