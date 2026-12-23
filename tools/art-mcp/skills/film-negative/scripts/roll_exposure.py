@@ -20,7 +20,8 @@ gets a row on the sheets in `--out`, `exposure-1.jpg` and on: the level in the
 middle, half a stop darker on the left, half a stop brighter on the right, in the
 same columns on every row. An eye settles towards the middle of what it is shown,
 so when an outer column looks right, look again with `--level` at that value.
-With `--level` nothing is measured.
+With `--level` nothing is measured. That is also how a frame that looks wrong at the
+roll's level is seen beside it: `--show` the frame, `--level` the roll's.
 
 Set the chosen level with `art-axi edit <folder> --set Exposure/Compensation=EV`.
 
@@ -54,7 +55,7 @@ from art_mcp.render.session import RenderSession
 from art_mcp.schema import EditItem
 
 PROG = "roll_exposure.py"
-TITLE = "ONE EXPOSURE FOR THE ROLL, darker | level | brighter. Which column suits the roll as a whole?"
+TITLE = "EXPOSURE, the same picture in a row: half a stop darker | the level | half a stop brighter"
 WHITE = 65535
 STEP = 0.5
 """What the measured level leaves open, in EV."""
