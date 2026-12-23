@@ -153,6 +153,7 @@ class FakeArtBackend:
         self.spots_slow_x: int | None = None
         self.print_projection_protocol: int | None = 1
         self.export_intents: list[str] = ["display", "scene_linear"]
+        self.stage_stats_file = True  # False: an ART that has no `stage-stats --file`
         self.stage_stats_stages: list[str] = ["converted", "projection_input", "projected"]
         self.drop_print_projection_on_apply: bool = False
         self.drop_print_projection_keys_on_apply: set[str] = set()
@@ -399,6 +400,7 @@ class FakeArtBackend:
                             "custom",
                         ],
                         "stage_stats_stages": list(self.stage_stats_stages),
+                        "stage_stats_file": self.stage_stats_file,
                         "export_intents": list(self.export_intents),
                     }
                 )
@@ -741,6 +743,13 @@ class FakeArtBackend:
     def _stage_stats(self, handle: _FakeSessionHandle, args: tuple[str, ...]) -> dict[str, Any]:
         if self.spots_mode == "unsupported":
             raise BackendUnsupported("unknown command: stage-stats")
+        if "--file" in args:
+            if not self.stage_stats_file:
+                raise BackendCommandError("stage-stats", "unknown option: --file")
+            at, on = args.index("--file"), args.index("--profile")
+            handle = _FakeSessionHandle(self)
+            handle.image = Path(args[at + 1])
+            handle.params = keyfile.loads(Path(args[on + 1]).read_text(encoding="utf-8"))
         if handle.image is None:
             raise BackendCommandError("stage-stats", "no image is open")
         stage = "converted"

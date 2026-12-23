@@ -112,7 +112,9 @@ read at different points without extra tools:
 - `image_stats(stage=...)`: `display` (default, everything above), `converted`,
   `projection_input`, or `projected`: `ServerCore` `stage-stats --stage <stage>
   --bins <n> --maxsize <n> [--region x0,y0,x1,y1]` (and `--preview <out.jpg>`
-  for `render_preview(stage="converted")` only) returns per channel `min`, `max`,
+  for `render_preview(stage="converted")` only; with `--file <image> --profile
+  <arp>` where `get-version` reports `stage_stats_file`, so that the image is
+  decoded once and not opened) returns per channel `min`, `max`,
   `mean`, `p01`, `p50`, `p99`, `negative_frac`, `above_one_frac`, `nonfinite`,
   underflow/overflow (`below`/`above` for `converted`; `underflow_count`/
   `overflow_count` for `projection_input`/`projected`), and (with `histogram`)

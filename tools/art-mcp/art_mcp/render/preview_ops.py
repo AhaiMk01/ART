@@ -371,14 +371,12 @@ def render_stage_view(
             ]
             if box is not None:
                 args += ["--region", ",".join(format(v, ".9g") for v in box)]
-            with session.backend.session(wp.image) as eng:
-                session.apply_profile_text(eng, wp.image, keyfile.dumps(wp.changes.profile))
-                try:
-                    reply = session.run_on(eng, "stage-stats", *args)
-                except RenderError as e:
-                    if e.code == "unsupported":
-                        raise render_error("unsupported", UNSUPPORTED_STAGE) from e
-                    raise
+            try:
+                reply = session.stage_stats(wp.image, keyfile.dumps(wp.changes.profile), args)
+            except RenderError as e:
+                if e.code == "unsupported":
+                    raise render_error("unsupported", UNSUPPORTED_STAGE) from e
+                raise
             if not rendered.is_file():
                 raise render_error("unsupported", UNSUPPORTED_STAGE)
             raw_warnings = reply.get("warnings")

@@ -581,7 +581,7 @@ async def test_render_image_stats_projection_stages(render, image, stage, expect
     assert data["projection_metrics"]["standards_sha256"] == "9" * 64
     [chart] = [c for c in result.content if c.type == "image"]
     assert Image.open(io.BytesIO(base64.b64decode(chart.data))).size == (840, 400)
-    assert backend.calls_for("stage-stats")[-1] == (
+    assert backend.calls_for("stage-stats")[-1][:-4] == (
         "--stage",
         stage,
         "--bins",
@@ -608,7 +608,8 @@ def test_axi_stats_projection_stages_single_and_batch_and_size_zero(axi, tmp_pat
     assert "stage: projection_input" in single
     assert "domain: scene_edited" in single
     assert "underflow_count,overflow_count" in single
-    assert backend.calls_for("stage-stats")[-1] == ("--stage", "projection_input", "--bins", "32", "--maxsize", "0")
+    asked = backend.calls_for("stage-stats")[-1][:-4]
+    assert asked == ("--stage", "projection_input", "--bins", "32", "--maxsize", "0")
 
     code, batch = run("stats", "--all", "--stage", "projected", "--size", "0")
     assert code == 0, batch

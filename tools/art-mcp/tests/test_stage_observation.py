@@ -6,12 +6,14 @@ test_integration_stage_observation.py."""
 import base64
 import io
 import json
+from pathlib import Path
 
 import pytest
 from mcp.client.client import Client
 from PIL import Image
 from test_sampling import image, render  # noqa: F401
 
+from art_mcp import keyfile
 from art_mcp.sampling import (
     STAGE_UNITS,
     check_stage_stats,
@@ -168,7 +170,9 @@ async def test_render_image_stats_stage_runs_stage_stats_with_bins_size_and_regi
     assert len(data["channels"]) == 3 and "hist" not in data["channels"][0]
     assert {"p01", "p50", "p99", "below", "above", "nonfinite"} <= set(data["channels"][0])
     [args] = backend.calls_for("stage-stats")
-    assert args == ("--stage", stage, "--bins", "64", "--maxsize", "500", "--region", "0.25,0.5,0.75,0.75")
+    asked, source = args[:-4], args[-4:]
+    assert asked == ("--stage", stage, "--bins", "64", "--maxsize", "500", "--region", "0.25,0.5,0.75,0.75")
+    assert source[:3] == ("--file", str(image), "--profile")
     assert "--preview" not in args
 
 
@@ -226,7 +230,41 @@ async def test_render_image_stats_stage_allows_big_bins_and_full_size(render, im
     result, backend = await stats(render, image, stage="converted", bins=1024, max_size=0)
     assert not result.is_error, result.content
     [args] = backend.calls_for("stage-stats")
-    assert args == ("--stage", "converted", "--bins", "1024", "--maxsize", "0")
+    assert args[:-4] == ("--stage", "converted", "--bins", "1024", "--maxsize", "0")
+
+
+async def test_stage_stats_are_taken_from_the_file_without_opening_it(render, image):  # noqa: F811
+    server, backend = render
+    async with Client(server) as client:
+        await client.call_tool("open_image", {"path": str(image)})
+        await client.call_tool("edit_profile", {"path": str(image), "adjustments": {"exposure": {"black": 0.1}}})
+        read = []
+
+        def on_call(verb, args, handle):
+            if verb == "stage-stats":
+                read.append(keyfile.loads(Path(args[args.index("--profile") + 1]).read_text(encoding="utf-8")))
+
+        backend.on_call = on_call
+        backend.reset_calls()
+        result = await client.call_tool("image_stats", {"path": str(image), "stage": "converted"})
+    assert not result.is_error, result.content
+    assert not backend.calls_for("open") and not backend.calls_for("apply")
+    # The working profile, unsaved edits and all, in a file that is gone afterwards.
+    assert float(read[0]["Exposure"]["Black"]) == 0.1
+    [args] = backend.calls_for("stage-stats")
+    assert not Path(args[-1]).exists()
+
+
+async def test_an_art_without_stats_of_a_file_opens_the_image(render, image):  # noqa: F811
+    server, backend = render
+    backend.stage_stats_file = False
+    async with Client(server) as client:
+        await client.call_tool("open_image", {"path": str(image)})
+        backend.reset_calls()
+        result = await client.call_tool("image_stats", {"path": str(image), "stage": "converted"})
+    assert not result.is_error, result.content
+    assert backend.calls_for("open") == [(str(image),)] and len(backend.calls_for("apply")) == 1
+    assert backend.calls_for("stage-stats") == [("--stage", "converted", "--bins", "256", "--maxsize", "1024")]
 
 
 async def test_render_image_stats_several_paths_with_a_stage(render, image, tmp_path):  # noqa: F811

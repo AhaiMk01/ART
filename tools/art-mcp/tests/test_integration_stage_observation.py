@@ -191,6 +191,14 @@ def test_libart_returns_the_documented_stage_payloads(tmp_path, scan):
             stats_payload = eng.run("stage-stats", "--stage", "converted", "--bins", "64", "--maxsize", "0")
             assert stats_payload["stage"] == "converted" and stats_payload["range"] == [-6553.5, 131070]
             assert len(stats_payload["channels"]) == 3 and len(stats_payload["channels"][0]["hist"]) == 64
+            if not eng.run("get-version").get("stage_stats_file"):
+                pytest.skip("this ART has no stage-stats --file")
+            complete = tmp_path / "complete.arp"
+            complete.write_text(eng.run("get-params")["params"], encoding="utf-8")
+        with backend.session() as eng:
+            one_go = eng.run("stage-stats", "--stage", "converted", "--bins", "64", "--maxsize", "0",
+                             "--file", str(scan), "--profile", str(complete))  # fmt: skip
+        assert one_go == stats_payload
     finally:
         backend.close()
 

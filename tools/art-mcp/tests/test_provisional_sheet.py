@@ -184,7 +184,8 @@ def test_the_steps_that_need_no_other_frame_are_done_one_frame_at_a_time(axi, ro
     assert axi("sheet", *roll, "--base-from", source)[0] == 0
     # An engine holds one image: going back to an earlier frame decodes it again.
     order = [Path(image).name[:2] for (image,) in backend.calls_for("open")]
-    assert order == ["01", "02", "03", "01", "01", "02", "02", "03", "03"]
+    # Measuring opens nothing, so each is opened once, for its picture.
+    assert order == ["01", "02", "03"]
 
 
 def test_a_frame_that_cannot_be_rendered_is_left_out_of_the_sheet_and_the_items(axi, roll, tmp_path, monkeypatch):

@@ -138,6 +138,27 @@ class RenderSession:
         finally:
             temp.unlink(missing_ok=True)
 
+    def stage_stats(self, image: Path, profile_text: str, args: list[str]) -> dict[str, Any]:
+        """``stage-stats`` with ``args`` of ``image`` rendered with ``profile_text``
+        (a complete profile). From the file in one go where ART can: opening the
+        image first computes a preview of it twice that the statistics do not use,
+        and they decode the file again themselves."""
+        with self.backend.session() as eng:
+            from_file = self.version_info(eng=eng).get("stage_stats_file") is True
+            if from_file:
+                pp = keyfile.loads(profile_text).get(PRINT_PROJECTION_GROUP, {})
+                if pp.get("Enabled") == "true":
+                    self.require_print_projection(target=pp.get("Target"), eng=eng)
+                temp = self.previews.new_file("profile", ".arp")
+                try:
+                    temp.write_text(profile_text, encoding="utf-8")
+                    return self.run_on(eng, "stage-stats", *args, "--file", str(image), "--profile", str(temp))
+                finally:
+                    temp.unlink(missing_ok=True)
+        with self.backend.session(image) as eng:
+            self.apply_profile_text(eng, image, profile_text)
+            return self.run_on(eng, "stage-stats", *args)
+
     def _apply_and_read(self, eng: ArtBackend, profile: KeyFile) -> KeyFile:
         pp = profile.get(PRINT_PROJECTION_GROUP, {})
         pp_enabled = pp.get("Enabled") == "true"
