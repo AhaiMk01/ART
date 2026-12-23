@@ -99,7 +99,7 @@ COMMANDS = {
         ),
         Command(
             "edit",
-            "Change working-profile values; prints only what changed.",
+            "Change working-profile values; prints only what changed, a long list (a curve) by its ends.",
             build_edit,
             run_edit,
             [

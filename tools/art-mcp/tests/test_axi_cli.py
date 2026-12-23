@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from fake_backend import FakeArtBackend
+from fake_backend import DEFAULT_PROFILE, FakeArtBackend
 
 from art_mcp.axi import cli, core
 from art_mcp.axi.state import DiskStore, FileImageLocks, StatePreviews
@@ -281,6 +281,75 @@ def test_edit_items_gives_each_image_its_own_edit(axi, tmp_path):
     of_a, of_b = out[out.index("image: A.ARW"):].split("image: B.ARW")
     assert "Exposure/Compensation,0,0.5" in of_a and "Exposure/Compensation,0,1.5" in of_b
     assert compensation(axi, a)[1] == "0.5" and compensation(axi, b)[1] == "1.5"
+
+
+CURVE = ";".join(str(i / 7) for i in range(28)) + ";"
+
+
+@pytest.fixture
+def curved(tmp_path):
+    """Two images whose profile has a tone curve."""
+    images = two_images(tmp_path)
+    for img in images:
+        Path(f"{img}.arp").write_text(DEFAULT_PROFILE + "\n[ToneCurve]\nEnabled=true\nCurve=0;\n", encoding="utf-8")
+    return images
+
+
+def test_edit_shows_a_long_list_by_its_ends_and_stores_it_whole(axi, curved, tmp_path):
+    a, b = curved
+    axi("open", a, b)
+    items = [
+        {"path": str(p), "raw_edits": [
+            {"group": "ToneCurve", "key": "Curve", "value": f"{first};{CURVE}"},
+            {"group": "Exposure", "key": "Compensation", "value": f"{first}.12345678901"},
+        ]}
+        for p, first in ((a, 1), (b, 2))
+    ]  # fmt: skip
+    code, out = axi("edit", "--items", items_file(tmp_path, items))
+
+    assert code == 0, out
+    assert "1;0;...;3.714286;3.857143 (29 values)" in out and "2;0;...;3.714286;3.857143 (29 values)" in out
+    assert "1.123457" in out and "1.12345678" not in out
+    assert "art-axi profile <path>" in out
+    assert f"1;{CURVE}" in axi("profile", a, "--all")[1]
+
+
+def test_lists_that_only_differ_in_the_middle_are_not_called_the_same(axi, curved, tmp_path):
+    a, b = curved
+    axi("open", a, b)
+    items = [
+        {"path": str(p), "raw_edits": [
+            {"group": "ToneCurve", "key": "Curve", "value": CURVE.replace("2.0;", f"{middle};")}]}
+        for p, middle in ((a, 2.1), (b, 2.2))
+    ]  # fmt: skip
+    code, out = axi("edit", "--items", items_file(tmp_path, items))
+
+    assert code == 0, out
+    assert "in_every_image" not in out and out.count("(28 values)") == 2
+
+
+def test_edit_full_prints_one_image_s_list_whole(axi, curved):
+    image = curved[0]
+    axi("open", image)
+    _, brief = axi("edit", image, "--set", f"ToneCurve/Curve={CURVE}")
+    axi("reset", image)
+    _, full = axi("edit", image, "--set", f"ToneCurve/Curve={CURVE}", "--full")
+
+    assert "(28 values)" in brief and "3.142857142857143" not in brief
+    assert "3.142857142857143" in full and "(28 values)" not in full
+
+
+def test_a_warning_every_image_gets_is_said_once(axi, curved, tmp_path):
+    a, b = curved
+    axi("open", a, b)
+    items = [
+        {"path": str(p), "adjustments": {"exposure": {"compensation": v}, "print_projection": {"enabled": True}}}
+        for p, v in ((a, 0.5), (b, 1.5))
+    ]
+    code, out = axi("edit", "--items", items_file(tmp_path, items))
+
+    assert code == 0, out
+    assert out.count("suppresses active competing") == 1 and "warnings_in_every_image" in out
 
 
 def test_edit_items_reads_stdin(axi, image, monkeypatch):

@@ -10,7 +10,7 @@ from typing import Any
 from art_mcp.axi import toon
 from art_mcp.axi.args import add_paths, names, raw_edit
 from art_mcp.axi.core import Context, Failure, Parser, UsageError, adjustments_arg, call, edit_count
-from art_mcp.axi.output import TRUNCATE, as_number, image_labels, progress, prune, rows, shown, truncated
+from art_mcp.axi.output import TRUNCATE, as_number, brief_rows, image_labels, progress, prune, rows, shown, truncated
 
 
 def build_profile(p: Parser) -> None:
@@ -104,7 +104,9 @@ def build_edit(p: Parser) -> None:
         help="a different edit per image, instead of PATHs, --set and --adjust: a JSON file (- for stdin) with a "
         'list of {"path", "adjustments"?, "raw_edits"?: [{"group", "key", "value"}]}',
     )  # fmt: skip
-    p.add_argument("--full", action="store_true", help="also print the groups touched (one image only)")
+    p.add_argument(
+        "--full", action="store_true", help="whole lists, every digit, and the groups touched (one image only)"
+    )
 
 
 ITEMS_EXAMPLE = """[{"path":"a.ARW","adjustments":{"exposure":{"compensation":0.5}}}, ...]"""
@@ -185,7 +187,8 @@ def run_edit(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
             out = {"edit": "no change (the values were already set)", **out}
         results.append((path, out, None))
     if len(requests) == 1:
-        return results[0][1] or {}
+        only = results[0][1] or {}
+        return only if a.full else brief_changes(only, f"art-axi profile {shown(requests[0][0])}")
     done = [out for _, out, _ in results if out is not None]
     folder, label = image_labels([path for path, _, _ in requests])
     failures = [{"image": label[path], "error": error} for path, _, error in results if error]
@@ -194,24 +197,48 @@ def run_edit(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         summary["failed"] = rows(failures, ["image", "error"])
     if done and all(out == done[0] for out in done):
         # The same change to every image: said once.
-        return {**summary, **done[0]}
+        return brief_changes({**summary, **done[0]})
     edited = [{"image": label[path], **out} for path, out, _ in results if out is not None]
-    shared = take_shared(edited)
-    if shared:
-        summary["changed_in_every_image"] = shared
-    return {**summary, "images": edited}
+    for name in ("changed", "implied", "warnings"):
+        shared = take_shared(edited, name)
+        if shared:
+            summary[f"{name}_in_every_image"] = shared
+    return brief_changes({**summary, "images": edited})
 
 
-def take_shared(images: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Take the changes every image has out of each one's `changed`, so a table says them once."""
-    tables = [image.get("changed", []) for image in images]
+def brief_changes(out: dict[str, Any], whole: str = "art-axi profile <path>") -> dict[str, Any]:
+    """An edit's or preset's result with the values of its tables of changes
+    cut to what reads across, and, if a list was cut, the command that prints it
+    ``whole``. Last of all: what is the same in every image is told by the values themselves."""
+    cut = False
+
+    def tables(fields: dict[str, Any]) -> dict[str, Any]:
+        nonlocal cut
+        done = dict(fields)
+        for name, table in fields.items():
+            if name.startswith(("changed", "implied")) and isinstance(table, list):
+                done[name], shorter = brief_rows(table)
+                cut = cut or shorter
+        return done
+
+    out = tables(out)
+    if "images" in out:
+        out["images"] = [tables(image) for image in out["images"]]
+    if cut:
+        out.setdefault("help", [f"{whole}  (whole lists)"])
+    return out
+
+
+def take_shared(images: list[dict[str, Any]], name: str) -> list[Any]:
+    """Take what every image has in its list ``name`` out of each one's, so that it is said once."""
+    tables = [image.get(name, []) for image in images]
     shared = [row for row in tables[0] if all(row in table for table in tables)] if tables else []
     for image, table in zip(images, tables, strict=True):
         own = [row for row in table if row not in shared]
         if own:
-            image["changed"] = own
+            image[name] = own
         else:
-            image.pop("changed", None)
+            image.pop(name, None)
     return shared
 
 
@@ -326,4 +353,4 @@ def run_preset(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
     if failures:
         out["failed"] = rows(failures, ["image", "error"])
     out["help"] = ["art-axi profile <path>  (the values now)", "art-axi sheet <folder>  (look at the frames)"]
-    return out
+    return brief_changes(out)

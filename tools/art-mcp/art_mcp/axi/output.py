@@ -71,6 +71,28 @@ def truncated(text: str, full: bool) -> str:
     return f"{text[:TRUNCATE]}... (truncated, {len(text)} chars total)"
 
 
+def brief(value: Any) -> Any:
+    """A stored value short enough for a table of changes: decimals as a 32-bit
+    float holds them, and of a ``;``-separated list too long to read across (a
+    curve) its first and last two values and how many there are."""
+    from art_mcp.render.sheet_changes import normalise_value
+
+    if isinstance(value, float):
+        return as_number(normalise_value(repr(value)))
+    if not isinstance(value, str) or ";" not in value:
+        return value
+    text = normalise_value(value) or ""
+    tokens = text.removesuffix(";").split(";")
+    short = f"{';'.join(tokens[:2])};...;{';'.join(tokens[-2:])} ({len(tokens)} values)"
+    return short if len(tokens) > 4 and len(short) < len(text) else text
+
+
+def brief_rows(table: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """A table of changes with each value ``brief``, and whether a list in it was cut."""
+    out = [{k: v if k == "key" else brief(v) for k, v in row.items()} for row in table]
+    return out, any(isinstance(v, str) and v.endswith(" values)") for row in out for v in row.values())
+
+
 def progress(verb: str) -> Callable[[int, int], None] | None:
     """A progress reporter on stderr, only when stderr is a terminal: an agent
     that captures both streams would read it as output."""
