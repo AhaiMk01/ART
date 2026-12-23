@@ -1015,7 +1015,8 @@ Principles:
 
 Steps:
 
-1. Render each frame at ~1600 px; note on which side of the picture the top of
+1. Render each frame at ~1600 px, in the view that `provisional_sheet.py --items`
+   put in its working profile; note on which side of the picture the top of
    the scene lies (what is ceiling or sky, what is floor, which way things hang
    and stand), then content, light, contamination, and candidate areas.
 2. Place squares on every candidate area (>=10 per frame on >=4 objects across

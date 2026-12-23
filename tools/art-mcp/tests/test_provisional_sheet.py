@@ -1,10 +1,12 @@
 import importlib.util
+import json
 import math
 import os
 from pathlib import Path
 
 import pytest
 from fake_backend import DEFAULT_PROFILE, FakeArtBackend
+from namicolor_fold import Processing, Target, fold
 from PIL import Image
 
 from art_mcp import artdir, keyfile
@@ -119,6 +121,71 @@ def test_sheet_is_rendered_from_copies_and_nothing_is_stored(axi, roll, backend,
     assert [wp.image for wp in state.all()] == [roll[2].resolve()]
     assert sidecar.read_text() == open_sidecar.read_text() == stored
     assert sorted(p.name for p in folder.iterdir()) == listing
+
+
+def test_items_put_the_view_of_the_sheet_in_the_working_profiles(axi, roll, backend, tmp_path):
+    assert axi("open", *roll)[0] == 0
+    # An exposure left in a profile has no part in the view.
+    assert axi("edit", roll[0], "--set", "Exposure/Compensation=-6")[0] == 0
+    view = tmp_path / "work" / "view.json"
+    backend.reset_calls()
+    code, out = axi("sheet", *roll, "--items", view)
+    assert code == 0 and out["items"].endswith("view.json")
+    on_sheet = list(backend.preview_profiles.values())
+    assert [p["Exposure"]["Compensation"] for p in on_sheet] == ["0"] * 3
+
+    assert axi("edit", "--items", view)[0] == 0
+    state = DiskStore(tmp_path / "axi")
+    changed = [state.get(path).changes.profile for path in roll]
+    for group in ("Film Negative", "Exposure", "Print Projection", "ToneCurve"):
+        assert sorted(str(p[group]) for p in changed) == sorted(str(p[group]) for p in on_sheet)
+    # It takes nothing from the frames: a second look at them is the same.
+    code, again = axi("sheet", *roll)
+    assert code == 0 and again["frames"] == out["frames"] and again["items"] is None
+
+    kept = view.read_text()
+    code, out = axi("sheet", *roll, "--items", view)
+    assert code == 1 and out["code"] == "exists" and view.read_text() == kept
+
+
+def test_base_from_puts_black_at_each_frames_film_base(axi, roll, tmp_path):
+    base = [10000.0, 7400.0, 5500.0]
+    # The second frame was captured at half the exposure, the third shows no base.
+    frames = {
+        "01.tif": {"base": [{"avg": base}]},
+        "02.tif": {"base": [{"avg": [v / 2 for v in base]}]},
+        "03.tif": {"base": []},
+    }
+    source = tmp_path / "frames.json"
+    source.write_text(json.dumps({"space": "working", "frames": frames}))
+    view = tmp_path / "view.json"
+    code, out = axi("sheet", *roll, "--base-from", source, "--items", view)
+    assert code == 0
+    assert [f["black"] for f in out["frames"]] == ["film base", "film base", "not set"]
+    items = [item["adjustments"] for item in json.loads(view.read_text())]
+    # The curve's first knot is the base, as this frame recorded it.
+    for item, share in ((items[0], 1), (items[1], 2)):
+        film = item["film_negative"]
+        for channel, value in zip("rgb", base, strict=True):
+            assert film[f"hd_curve_{channel}"][0][0] == pytest.approx(-math.log10(value / share / 65535))
+        assert "input_gamma" not in film and "flare" not in film  # they are the profile's own
+    assert items[2]["film_negative"]["hd_curve_g"] == []
+    assert axi("open", *roll)[0] == 0 and axi("edit", "--items", view)[0] == 0
+
+
+def test_base_from_must_be_in_the_frames_colour_space(axi, roll, tmp_path):
+    source = tmp_path / "frames.json"
+    source.write_text(json.dumps({"space": "input", "frames": {"01.tif": {"base": [{"avg": [9e3, 7e3, 5e3]}]}}}))
+    code, out = axi("sheet", roll[0], "--base-from", source)
+    assert code == 2 and "space" in out["error"]
+
+
+def test_the_fit_replaces_every_film_term_of_the_view():
+    target = Target(den_g=1.0, s_g=0.0, input_gain=0.4888)
+    fit = fold((0.8, 1.0), {"01": (0.0, 0.0)}, {"01": 1.0}, Processing(), target).frames["01"]["edit_profile"]
+    view = sheet.film_terms([0.1, 0.2, 0.3])
+    assert view.keys() <= fit["adjustments"].keys()
+    assert view["film_negative"].keys() <= fit["adjustments"]["film_negative"].keys()
 
 
 def test_a_frame_that_cannot_be_measured_is_reported_and_left_out(axi, roll):
