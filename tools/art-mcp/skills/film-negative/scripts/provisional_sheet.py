@@ -43,7 +43,6 @@ Output is TOON on stdout, as art-axi prints. Exit 0, 1 (failed) or 2 (bad usage)
 import argparse
 import json
 import math
-import shutil
 import statistics
 import sys
 from collections.abc import Callable
@@ -64,7 +63,7 @@ from art_mcp.axi.measuring import scratch_session
 from art_mcp.axi.output import progress, shown
 from art_mcp.axi.state import default_home
 from art_mcp.contactsheet import Cell, compose
-from art_mcp.render import export_ops, profile_ops, sampling_ops, sheet_ops
+from art_mcp.render import export_ops, preview_ops, profile_ops, sampling_ops, sheet_ops
 from art_mcp.render.errors import RenderError
 from art_mcp.render.session import RenderSession
 from art_mcp.schema import EditItem
@@ -269,24 +268,37 @@ def turned(picture: Image.Image, coarse: dict[str, str]) -> dict[int, Image.Imag
     return {rotate: seen[rotate] for rotate in TURNS}
 
 
-def show_turns(session: RenderSession, sheet: sheet_ops.SheetResult, columns: int, thumb: int) -> None:
-    """Replace a sheet of frames by one of each frame's four orientations."""
-    cells = []
-    with Image.open(sheet.path) as opened:
-        frames = opened.convert("RGB")
-    for frame in sheet.images:
-        if frame.box is None:
-            cells += [Cell(frame.name, None, frame.error or "")] * len(TURNS)
-            continue
-        x, y, w, h = frame.box
-        with session.image(Path(frame.path)) as wp:
-            coarse = dict(wp.changes.profile.get(GROUP, {}))
-        for rotate, picture in turned(frames.crop((x, y, x + w, y + h)), coarse).items():
-            cells.append(Cell(f"Rotate={rotate}  {frame.name}", picture))
-    grid, _ = compose(cells, columns, thumb, f"{LABEL}: which one is upright?")
-    grid.save(sheet.path, quality=90)
-    sheet.width, sheet.height = grid.size
-    sheet.warnings = [w for w in sheet.warnings if not w.startswith("the sheet is ")] + sheet_ops.size_warnings(grid)
+def look(
+    scratch: RenderSession, path: str, view: dict[str, Any], based: bool, thumb: int, failed: dict[str, str]
+) -> tuple[dict[str, Any], Image.Image, list[str]] | None:
+    """One frame in its view: the view, with the exposure its film base asks for, the picture and ART's
+    warnings. All in one go, so that the image is opened once. None when it failed."""
+    if based:
+        failed |= edit_all(scratch, [EditItem(path=path, adjustments=view)])
+        medians = {} if path in failed else measure(scratch, [path], failed, "")
+        if path not in medians:
+            return None
+        view = view | {"exposure": {"compensation": round(math.log2(MID_GREY / medians[path][1]), 2)}}
+    failed |= edit_all(scratch, [EditItem(path=path, adjustments=view)])
+    if path in failed:
+        return None
+    try:
+        done = preview_ops.render_preview(scratch, path, thumb)
+        try:
+            with Image.open(done.path) as image:
+                return view, image.convert("RGB"), done.warnings
+        finally:
+            Path(done.path).unlink(missing_ok=True)
+    except (RenderError, OSError) as e:
+        failed[path] = str(e)
+        return None
+
+
+def turns_of(scratch: RenderSession, path: str, picture: Image.Image) -> list[Cell]:
+    """The frame's four orientations, each under the `Rotate` that gives it."""
+    with scratch.image(Path(path)) as wp:
+        coarse = dict(wp.changes.profile.get(GROUP, {}))
+    return [Cell(f"Rotate={rotate}  {Path(path).name}", seen) for rotate, seen in turned(picture, coarse).items()]
 
 
 def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
@@ -297,6 +309,10 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
             raise Failure(f"{a.out} exists", "choose a new --out path", "exists")
     if a.items is not None and (a.items.exists() or a.items.is_symlink()):
         raise Failure(f"{a.items} exists", "choose a new --items path", "exists")
+    if a.thumb is not None and not sheet_ops.MIN_THUMB_SIZE <= a.thumb <= sheet_ops.MAX_THUMB_SIZE:
+        raise UsageError(f"--thumb must be {sheet_ops.MIN_THUMB_SIZE} to {sheet_ops.MAX_THUMB_SIZE}")
+    if a.columns is not None and not 1 <= a.columns <= sheet_ops.MAX_COLUMNS:
+        raise UsageError(f"--columns must be 1 to {sheet_ops.MAX_COLUMNS}")
     paths = select_paths(ctx, a)
     layout = {"thumb": sheet_ops.DEFAULT_THUMB_SIZE, "columns": None}
     if a.turns:
@@ -315,31 +331,31 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
         shifts, colour = provisional_shifts(medians)
         view = {p: film_terms(s) | VIEW for p, s in shifts.items()}
         based = {} if a.base_from is None else base_terms(scratch, list(shifts), a.base_from, colour)
-        if based:
-            failed |= edit_all(scratch, [EditItem(path=p, adjustments=terms) for p, terms in based.items()])
-            for p, rgb in measure(scratch, [p for p in based if p not in failed], failed, "base").items():
-                view[p] = based[p] | VIEW | {"exposure": {"compensation": round(math.log2(MID_GREY / rgb[1]), 2)}}
-        failed |= edit_all(scratch, [EditItem(path=p, adjustments=v) for p, v in view.items() if p not in failed])
-        shown_paths = [p for p in paths if p in shifts and p not in failed]
-        sheet = sheet_ops.contact_sheet(
-            scratch, shown_paths, label=LABEL, columns=columns, thumb_size=thumb, record=False,
-            on_progress=progress("render") if len(shown_paths) > 1 else None,
+        view |= {p: terms | VIEW for p, terms in based.items()}
+        wanted = [p for p in paths if p in view]
+        looks = profile_ops.run_in_pool(
+            scratch, wanted, lambda p: look(scratch, p, view[p], p in based, thumb, failed),
+            progress("render") if len(wanted) > 1 else None,
         )  # fmt: skip
+        seen = {p: done for p, done in zip(wanted, looks, strict=True) if done is not None}
+        if not seen:
+            first = next(iter(failed.values()), "")
+            raise Failure(f"no frame could be rendered; the first: {first}", code="render_failed")
         if a.turns:
-            show_turns(scratch, sheet, columns, thumb)
+            cells = [cell for p, (_, picture, _) in seen.items() for cell in turns_of(scratch, p, picture)]
+        else:
+            cells = [Cell(Path(p).name, picture) for p, (_, picture, _) in seen.items()]
+        columns = columns or sheet_ops.quick_columns(len(cells), thumb)
+        grid, _ = compose(cells, columns, thumb, f"{LABEL}: which one is upright?" if a.turns else LABEL)
+        path = scratch.previews.new_file("sheet", ".jpg") if a.out is None else a.out.resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sheet_ops.save_new_jpeg(path, grid)
     except RenderError as e:
         raise core.failure_from(e, None) from e
-    path = Path(sheet.path)
-    if a.out is not None:
-        try:
-            a.out.parent.mkdir(parents=True, exist_ok=True)
-            with a.out.open("xb") as target, path.open("rb") as source:
-                shutil.copyfileobj(source, target)
-        except OSError as e:
-            raise Failure(f"cannot write {a.out}: {e}", code="render_failed") from e
-        path = a.out.resolve()
+    except OSError as e:
+        raise Failure(f"cannot write the sheet: {e}", code="render_failed") from e
     if a.items is not None:
-        items = [{"path": p, "adjustments": view[p]} for p in shown_paths]
+        items = [{"path": p, "adjustments": shown_as} for p, (shown_as, _, _) in seen.items()]
         try:
             a.items.parent.mkdir(parents=True, exist_ok=True)
             with a.items.open("x", encoding="utf-8") as target:
@@ -356,14 +372,15 @@ def run(ctx: Context, a: argparse.Namespace) -> dict[str, Any]:
                 "name": Path(p).name,
                 "profile_from": origin[p],
                 "black": "film base" if p in based else "not set",
-                "exposure": view[p]["exposure"]["compensation"],
+                "exposure": shown_as["exposure"]["compensation"],
             }
-            for p in shown_paths
+            for p, (shown_as, _, _) in seen.items()
         ],
         "failed": [{"name": Path(p).name, "error": error} for p, error in failed.items()],
-        "width": sheet.width,
-        "height": sheet.height,
-        "warnings": sheet.warnings,
+        "width": grid.width,
+        "height": grid.height,
+        "warnings": sheet_ops.size_warnings(grid)
+        + [f"{Path(p).name}: {warning}" for p, (_, _, warnings) in seen.items() for warning in warnings],
     }
 
 

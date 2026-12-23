@@ -16,6 +16,7 @@ from art_mcp.backend import LibArtBackend
 from art_mcp.contactsheet import compose
 from art_mcp.preview import PreviewFolder
 from art_mcp.render import sheet_ops
+from art_mcp.render.errors import RenderError
 from art_mcp.render.session import RenderSession
 from art_mcp.schema import EditItem, RawEdit
 
@@ -171,6 +172,35 @@ def test_base_from_puts_black_at_each_frames_film_base(axi, roll, tmp_path):
         assert "input_gamma" not in film and "flare" not in film  # they are the profile's own
     assert items[2]["film_negative"]["hd_curve_g"] == []
     assert axi("open", *roll)[0] == 0 and axi("edit", "--items", view)[0] == 0
+
+
+def test_the_steps_that_need_no_other_frame_are_done_one_frame_at_a_time(axi, roll, backend, tmp_path):
+    source = tmp_path / "frames.json"
+    base = {"base": [{"avg": [10000.0, 7400.0, 5500.0]}]}
+    source.write_text(json.dumps({"space": "working", "frames": {path.name: base for path in roll}}))
+    backend.max_workers = 1
+    assert axi("open", *roll)[0] == 0 and axi("sheet", *roll, "--base-from", source)[0] == 0
+    backend.reset_calls()
+    assert axi("sheet", *roll, "--base-from", source)[0] == 0
+    # An engine holds one image: going back to an earlier frame decodes it again.
+    order = [Path(image).name[:2] for (image,) in backend.calls_for("open")]
+    assert order == ["01", "02", "03", "01", "01", "02", "02", "03", "03"]
+
+
+def test_a_frame_that_cannot_be_rendered_is_left_out_of_the_sheet_and_the_items(axi, roll, tmp_path, monkeypatch):
+    drawn = sheet.preview_ops.render_preview
+
+    def render(session, path, *args, **kw):
+        if path.endswith("02.tif"):
+            raise RenderError("render_failed", "no picture")
+        return drawn(session, path, *args, **kw)
+
+    monkeypatch.setattr(sheet.preview_ops, "render_preview", render)
+    view = tmp_path / "view.json"
+    code, out = axi("sheet", *roll, "--items", view)
+    assert code == 1 and [f["name"] for f in out["failed"]] == ["02.tif"]
+    names = [Path(item["path"]).name for item in json.loads(view.read_text())]
+    assert names == [f["name"] for f in out["frames"]] == ["01.tif", "03.tif"]
 
 
 def test_base_from_must_be_in_the_frames_colour_space(axi, roll, tmp_path):
