@@ -196,8 +196,9 @@ int StageCache::findStart(const procparams::ProcParams &params, int s0,
         // nothing changed that we can see
         return if_unchanged;
     }
-    // masks can be linked to the output of earlier tools of the same stage
-    // (the manager is reset where a stage begins)
+    // masks can be linked to the output of earlier tools of the same stage:
+    // redo the whole stage (the masks of earlier stages are kept in
+    // linked_masks_, see run())
     if (linkedMasksUsed(params)) {
         f = std::max(s0, IPF::stageBegin(IPF::stepStage(f)));
     }
@@ -250,6 +251,13 @@ bool StageCache::run(ImProcFunctions &ipf, const procparams::ProcParams &params,
     } else {
         f = findStart(params, s0, refine, s0);
     }
+    // the masks that the tools link to are collected from where STAGE_2
+    // begins (ImProcFunctions::processSteps()) by the tools that make them:
+    // if a mask is linked to that was not asked for then, they must run again
+    const int stage2 = IPF::stageBegin(Stage::STAGE_2);
+    if (f > stage2 && !linked_masks_.covers(params)) {
+        f = stage2;
+    }
     last_ = params;
     have_last_ = true;
 
@@ -261,6 +269,15 @@ bool StageCache::run(ImProcFunctions &ipf, const procparams::ProcParams &params,
         valid_[j] = false; // being recomputed
         proj_applied_[j] = false;
     }
+
+    // this cache's own store of linked masks, for this run only
+    struct UseLinkedMasks {
+        ImProcFunctions &ipf;
+        LinkedMaskManager *prev;
+        UseLinkedMasks(ImProcFunctions &i, LinkedMaskManager *m):
+            ipf(i), prev(i.setLinkedMaskManager(m)) {}
+        ~UseLinkedMasks() { ipf.setLinkedMaskManager(prev); }
+    } use_linked_masks(ipf, &linked_masks_);
 
     ImProcFunctions::StopState st;
     const Imagefloat *cur = src;
