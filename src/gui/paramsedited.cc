@@ -68,6 +68,7 @@ void ParamsEdited::set(bool v)
     flatfield = v;
     rawCA = v;
     filmSimulation = v;
+    printProjection = v;
     softlight = v;
     dehaze = v;
     grain = v;

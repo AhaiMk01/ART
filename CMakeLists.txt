@@ -127,7 +127,7 @@ if(WIN32)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,--stack,4194304")
 endif()
 
-if(APPLE)
+if(APPLE AND NOT IOS)
     if(CMAKE_CXX_COMPILER MATCHES "g\\+\\+-mp-4.[5-8]" OR CMAKE_CXX_COMPILER_ARG1 MATCHES "g\\+\\+-mp-4.[5-8]")
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /usr/lib/libstdc++.6.dylib")
         message(STATUS "CMAKE_CXX_COMPILER is MacPorts GCC.\n   CMAKE_EXE_LINKER_FLAGS: ${CMAKE_EXE_LINKER_FLAGS}")
@@ -154,11 +154,17 @@ option(ENABLE_OCIO "Use OpenColorIOv2 for LUT application" ON)
 option(ENABLE_CTL "Enable support for the ACES Color Transformation Language" OFF)
 option(ENABLE_SIMDE "Build with SIMD Everywhere support" OFF)
 option(ENABLE_LCMS_FAST_FLOAT "Enable the fast-float plugin of LCMS2 (if available)" ON)
+option(ART_BUILD_GUI "Build ART, the graphical user interface (needs GTK)" ON)
+option(ART_BUILD_CLI "Build ART-cli, the command line program and server" ON)
+option(ART_BUILD_LIBART "Build libART, the C library for the server mode" ON)
+if(NOT (ART_BUILD_GUI OR ART_BUILD_CLI OR ART_BUILD_LIBART))
+    message(FATAL_ERROR "Nothing to build: enable at least one of ART_BUILD_GUI, ART_BUILD_CLI and ART_BUILD_LIBART")
+endif()
 option(ENABLE_VULKAN "Enable the Vulkan compute backend for GPU acceleration" OFF)
 option(ART_VULKAN_EMBED_SHADERS "Embed compiled SPIR-V modules in the binary instead of installing them as data files" ON)
 
 # Set installation directories:
-if(WIN32 OR APPLE)
+if(WIN32 OR (APPLE AND NOT IOS))
     if(BUILD_BUNDLE)
         message(
             STATUS
@@ -170,14 +176,14 @@ endif()
 
 if(NOT DEFINED BUNDLE_BASE_INSTALL_DIR)
     set(BUNDLE_BASE_INSTALL_DIR "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}")
-    if(APPLE)
+    if(APPLE AND NOT IOS)
         set(BUNDLE_BASE_INSTALL_DIR "${BUNDLE_BASE_INSTALL_DIR}/ART.app")
     endif()
 endif()
 
 if(BUILD_BUNDLE)
     set(CMAKE_INSTALL_PREFIX "${BUNDLE_BASE_INSTALL_DIR}")
-    if(APPLE)
+    if(APPLE AND NOT IOS)
         set(BINDIR "Contents/MacOS")
     else()
         set(BINDIR .)
@@ -190,7 +196,7 @@ endif()
 
 if(NOT DEFINED DATADIR)
     if(BUILD_BUNDLE)
-        if(APPLE)
+        if(APPLE AND NOT IOS)
             set(DATADIR "Contents/Resources")
         else()
             set(DATADIR .)
@@ -202,7 +208,7 @@ endif()
 
 if(NOT DEFINED LIBDIR)
     if(BUILD_BUNDLE)
-        if(APPLE)
+        if(APPLE AND NOT IOS)
             set(LIBDIR "Contents/Frameworks")
         else()
             set(LIBDIR .)
@@ -223,7 +229,7 @@ endif()
 
 if(NOT DEFINED DOCDIR)
     if(BUILD_BUNDLE)
-        if(APPLE)
+        if(APPLE AND NOT IOS)
             set(DOCDIR "${DATADIR}/doc")
         else()
             set(DOCDIR "${DATADIR}/share/doc")
@@ -252,7 +258,7 @@ endif()
 if(NOT DEFINED DESKTOPDIR)
     if(UNIX)
         if(BUILD_BUNDLE)
-            if(APPLE)
+            if(APPLE AND NOT IOS)
                 set(DESKTOPDIR "${DATADIR}/applications")
             else()
                 set(DESKTOPDIR "${DATADIR}/share/applications")
@@ -266,7 +272,7 @@ endif()
 if(NOT DEFINED ICONSDIR)
     if(UNIX)
         if(BUILD_BUNDLE)
-            if(APPLE)
+            if(APPLE AND NOT IOS)
                 set(ICONSDIR "${DATADIR}/icons")
             else()
                 set(ICONSDIR "${DATADIR}/share/icons")
@@ -280,7 +286,7 @@ endif()
 if(NOT DEFINED APPDATADIR)
     if(UNIX)
         if(BUILD_BUNDLE)
-            if(APPLE)
+            if(APPLE AND NOT IOS)
                 set(APPDATADIR "${DATADIR}/metainfo")
             else()
                 set(APPDATADIR "${DATADIR}/share/metainfo")
@@ -295,7 +301,7 @@ if(DEFINED LENSFUNDBDIR AND NOT IS_ABSOLUTE "${LENSFUNDBDIR}")
     set(LENSFUNDBDIR "${DATADIR}/${LENSFUNDBDIR}")
 endif()
 
-if(APPLE)
+if(APPLE AND NOT IOS)
     if("${LOCAL_PREFIX}")
         set(LOCAL_PREFIX
             "${LOCAL_PREFIX}"
@@ -318,6 +324,8 @@ endif()
 
 # Check for libraries:
 find_package(PkgConfig)
+# GTK is only needed by the GUI (ART, ART-dialogs)
+if(ART_BUILD_GUI)
 if(WIN32)
 pkg_check_modules (GTK     REQUIRED gtk+-3.0>=3.22.24)
 pkg_check_modules (GTKMM   REQUIRED gtkmm-3.0>=3.22)
@@ -334,17 +342,21 @@ if(GTK_VERSION VERSION_GREATER "3.24.1" AND GTK_VERSION VERSION_LESS "3.24.7")
     endif()
     message(WARNING "\nWarning! You are using GTK+ version " ${GTK_VERSION} " which is " ${CERTAINTY} " have an issue where combobox menu scroll-arrows are missing when a Gtk::ComboBox list does not fit vertically on the screen. As a result, users of your build will not be able to select items in the following comboboxes: Processing Profiles, Film Simulation, and the camera and lens profiles in Profiled Lens Correction.\nIt is recommended that you either downgrade GTK+ to <= 3.24.1 or upgrade to >= 3.24.7.")
 endif()
+# cairomm is only used for drawing in the GUI (it comes with gtkmm)
+pkg_check_modules (CAIROMM REQUIRED cairomm-1.0)
+# librsvg renders the SVG icons (gui/rtscalable.cc): GUI only. The RSVG_*
+# variables stay empty otherwise, so the engine and the CLI link nothing
+pkg_check_modules (RSVG    REQUIRED librsvg-2.0>=2.40)
+endif()
 
 pkg_check_modules (GLIB2   REQUIRED glib-2.0>=2.44)
 pkg_check_modules (GLIBMM  REQUIRED glibmm-2.4>=2.44)
-pkg_check_modules (CAIROMM REQUIRED cairomm-1.0)
 pkg_check_modules (GIO     REQUIRED gio-2.0>=2.44)
 pkg_check_modules (GIOMM   REQUIRED giomm-2.4>=2.44)
 pkg_check_modules (GTHREAD REQUIRED gthread-2.0>=2.44)
 pkg_check_modules (GOBJECT REQUIRED gobject-2.0>=2.44)
 pkg_check_modules (SIGC    REQUIRED sigc++-2.0>=2.3.1)
 pkg_check_modules (LENSFUN REQUIRED lensfun>=0.2)
-pkg_check_modules (RSVG    REQUIRED librsvg-2.0>=2.40)
 
 # Require exiv2 >= 0.24 to make sure everything we need is available
 #find_package(Exiv2 0.24 REQUIRED)
@@ -400,7 +412,7 @@ endif()
 # endif()
 
 # Check for libcanberra-gtk3 (sound events on Linux):
-if(UNIX AND(NOT APPLE))
+if(ART_BUILD_GUI AND UNIX AND(NOT APPLE))
     pkg_check_modules(CANBERRA-GTK REQUIRED libcanberra-gtk3)
 endif()
 
@@ -644,7 +656,7 @@ if(ENABLE_OCIO)
 endif()
 
 if(ENABLE_CTL)
-    find_path(CTL_INCLUDE_DIR NAMES "CtlInterpeter.h" PATH_SUFFIXES "CTL")
+    find_path(CTL_INCLUDE_DIR NAMES "CtlInterpreter.h" PATH_SUFFIXES "CTL")
     pkg_check_modules(OPENEXR OpenEXR>=3)
     #find_path(_openexr_half OpenEXR/half.h)
     if(CTL_LIBRARY_DIR)
@@ -772,6 +784,12 @@ else()
 endif()
 
 
+if(ART_BUILD_GUI AND GTKMM_VERSION)
+    set(ART_GTKMM_VERSION_INFO "${GTKMM_VERSION}")
+else()
+    set(ART_GTKMM_VERSION_INFO "N/A")
+endif()
+
 # Get C++ and linker flags for the engine (the GUI's C++ flags may have fewer flags):
 set(CXX_FLAGS "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${UPPER_CMAKE_BUILD_TYPE}} ${RTENGINE_CXX_FLAGS}")
 set(LFLAGS "${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_EXE_LINKER_FLAGS_${UPPER_CMAKE_BUILD_TYPE}}")
@@ -782,7 +800,7 @@ set(ABOUT_COMMAND_WITH_ARGS ${CMAKE_COMMAND}
     -DPROC_LABEL:STRING=${PROC_LABEL}
     -DPROC_BIT_DEPTH:STRING=${PROC_BIT_DEPTH}
     -DBUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}
-    -DGTKMM_VERSION:STRING=${GTKMM_VERSION}
+    -DGTKMM_VERSION:STRING=${ART_GTKMM_VERSION_INFO}
     -DOPTION_OMP:STRING=${OPTION_OMP}
     -DLENSFUN_VERSION:STRING=${LENSFUN_VERSION}
     -DEXIV2_VERSION:STRING=${EXIV2_VERSION}
@@ -849,7 +867,7 @@ install(FILES RELEASE_NOTES.txt DESTINATION "${CREDITSDIR}" OPTIONAL)
 # The standard location for man pages in Linux is /usr/share/man
 # Use "manpath" to see the search paths for man pages on your system.
 if(BUILD_BUNDLE)
-    if(APPLE)
+    if(APPLE AND NOT IOS)
         install(FILES "${PROJECT_SOURCE_DIR}/doc/manpage/ART.1"
                 DESTINATION "${DATADIR}/man/man1")
     else()
@@ -874,7 +892,7 @@ endif()
 
 include(CheckSymbolExists)
 
-if(APPLE)
+if(APPLE AND ART_BUILD_GUI)
     set(CMAKE_REQUIRED_INCLUDES ${GTK_INCLUDE_DIRS})
     message(STATUS "Checking whether GDK supports specifying custom color spaces")
     check_symbol_exists(GDK_QUARTZ_WINDOW_SUPPORTS_COLORSPACE "gdk/gdkquartz.h" HAVE_GDK_QUARTZ_COLORSPACE)
@@ -913,5 +931,9 @@ endif()
 enable_testing()
 add_subdirectory(src/utils)
 add_subdirectory(src/engine)
+# src/gui also defines what libART embeds, so it is needed by all of them
 add_subdirectory(src/gui)
+if(ART_BUILD_LIBART)
+    add_subdirectory(src/libart)
+endif()
 add_subdirectory(data)

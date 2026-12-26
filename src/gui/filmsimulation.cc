@@ -105,7 +105,11 @@ FilmSimulation::FilmSimulation()
 
     m_clutComboBoxConn = m_clutComboBox->signal_changed().connect(
         sigc::mem_fun(*this, &FilmSimulation::onClutSelected));
-    pack_start(*m_clutComboBox);
+    Gtk::HBox *combo_box = Gtk::manage(new Gtk::HBox());
+    combo_box->pack_start(*m_clutComboBox, Gtk::PACK_EXPAND_WIDGET);
+    info_button_ = Gtk::manage(new CTLInfoButton());
+    combo_box->pack_start(*info_button_, Gtk::PACK_SHRINK, 2);
+    pack_start(*combo_box);
 
     lut_params_ = Gtk::manage(new CLUTParamsPanel());
     lut_params_->setEditIDBase(art::utils::ctlEditBase(false));
@@ -146,6 +150,7 @@ void FilmSimulation::onClutSelected()
     lut_params_->setParams(
         art::engine::CLUTApplication::get_param_descriptors(info.first));
     lut_params_->setValue({});
+    info_button_->setScript(info.first);
 
     if (listener && getEnabled()) {
         listener->panelChanged(EvFilmSimulationFilename, info.second);
@@ -219,6 +224,7 @@ void FilmSimulation::read(const art::engine::procparams::ProcParams *pp)
     lut_params_->setParams(
         art::engine::CLUTApplication::get_param_descriptors(fname));
     lut_params_->setValue(pp->filmSimulation.lut_params);
+    info_button_->setScript(fname);
 
     updateDisable(false);
     enableListener();
@@ -315,9 +321,12 @@ int ClutComboBox::ClutModel::parseDir(const std::vector<Glib::ustring> &paths)
     bool aborted = false;
 
     // append a CLUT file under the given row (empty = top level), if it is
-    // of a supported kind
+    // of a supported kind. CTL scripts whose name starts with '_' are helper
+    // modules, not film simulations: skip them unless explicitly listed in
+    // an ARTlist.txt (same rule as the Color Correction LUT list)
     const auto addFile = [&](const Glib::ustring &entry,
-                             const Gtk::TreeModel::Row &row) {
+                             const Gtk::TreeModel::Row &row,
+                             bool listed = false) {
         auto extension = getExtension(entry).casefold();
         if (extension.compare("tif") != 0 && extension.compare("png") != 0) {
 #ifdef ART_USE_OCIO
@@ -329,6 +338,12 @@ int ClutComboBox::ClutModel::parseDir(const std::vector<Glib::ustring> &paths)
 #endif // ART_USE_CTL
                     return;
         }
+#ifdef ART_USE_CTL
+        if (!listed && extension == "ctl" &&
+            Glib::path_get_basename(entry).compare(0, 1, "_") == 0) {
+            return;
+        }
+#endif // ART_USE_CTL
 
         auto label = CLUTStore::getClutDisplayName(entry);
         if (!label.ok()) {
@@ -527,7 +542,7 @@ int ClutComboBox::ClutModel::parseDir(const std::vector<Glib::ustring> &paths)
                             row = ensure_group(line.substr(0, pos));
                         }
                     }
-                    addFile(full, row);
+                    addFile(full, row, true);
                     if (aborted) {
                         m_model->clear();
                         return 0;

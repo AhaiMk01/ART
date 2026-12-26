@@ -18,7 +18,6 @@
  *  along with ART.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "alpha.h"
 #include "guidedfilter.h"
 #include "imagefloat.h"
 #include "imagesource.h"
@@ -713,19 +712,26 @@ void ImProcFunctions::removeSpots(art::engine::Imagefloat *img,
     // list of dest spots intersecting the preview's crop
     std::set<int> visibleSpots;
 
+    const bool rawFilmInput =
+        imgsrc->isRAW() && params->filmNegative.enabled &&
+        params->filmNegative.colorSpace ==
+            FilmNegativeParams::ColorSpace::INPUT;
+    const ColorTemp spotReadWB = rawFilmInput ? ColorTemp() : currWB;
+
     const auto convert = [&](Imagefloat *img) -> void {
-        bool converted = false;
-        if (params->filmNegative.colorSpace ==
-            FilmNegativeParams::ColorSpace::WORKING) {
-            converted = true;
+        if (!params->filmNegative.enabled) {
             imgsrc->convertColorSpace(img, *cmp, currWB);
-        }
-        if (params->filmNegative.enabled) {
-            auto fnp = params->filmNegative;
-            filmNegativeProcess(img, img, fnp, params->raw, imgsrc, currWB);
-        }
-        if (!converted) {
+        } else if (params->filmNegative.colorSpace ==
+                   FilmNegativeParams::ColorSpace::WORKING) {
             imgsrc->convertColorSpace(img, *cmp, currWB);
+            filmNegativeProcess(img, img, params->filmNegative, params->raw,
+                                imgsrc, currWB);
+        } else {
+            if (!imgsrc->isRAW()) {
+                imgsrc->linearizeInputTRC(img, *cmp);
+            }
+            filmNegativeProcess(img, img, params->filmNegative, params->raw,
+                                imgsrc, currWB);
         }
         if (params->denoise.enabled && dnstore &&
             std::max(img->getWidth(), img->getHeight()) > 16) {
@@ -761,7 +767,7 @@ void ImProcFunctions::removeSpots(art::engine::Imagefloat *img,
         srcSpotBox->allocImage();
         Imagefloat *srcImage = srcSpotBox->getImage();
 
-        imgsrc->getImage(currWB, tr, srcSpotBox->getImage(), spp,
+        imgsrc->getImage(spotReadWB, tr, srcSpotBox->getImage(), spp,
                          params->exposure, params->raw);
         if (cmp) {
             convert(srcImage);
@@ -775,7 +781,7 @@ void ImProcFunctions::removeSpots(art::engine::Imagefloat *img,
         *dstSpotBox /= pp.getSkip();
         dstSpotBox->allocImage();
         Imagefloat *dstImage = dstSpotBox->getImage();
-        imgsrc->getImage(currWB, tr, dstSpotBox->getImage(), spp,
+        imgsrc->getImage(spotReadWB, tr, dstSpotBox->getImage(), spp,
                          params->exposure, params->raw);
         if (cmp) {
             convert(dstImage);

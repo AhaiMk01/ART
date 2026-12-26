@@ -363,6 +363,7 @@ public:
           thumb_monitor_xform_(nullptr),
           monitor_profile_hash_("000000000000000000000000000000000")
     {
+        monitor_profile_hash_.reserve(64);
         // cmsErrorAction(LCMS_ERROR_SHOW);
 
         constexpr int N = sizeof(wpnames) / sizeof(wpnames[0]);
@@ -396,6 +397,12 @@ public:
         for (auto &p : fileProfiles) {
             if (p.second) {
                 cmsCloseProfile(p.second);
+            }
+        }
+
+        for (cmsHPROFILE p : retiredProfiles) {
+            if (p) {
+                cmsCloseProfile(p);
             }
         }
 
@@ -570,6 +577,10 @@ public:
     {
         art::utils::MyMutex::MyLock lock(mutex);
 
+        if (!name.compare(0, 5, "file:")) {
+            return ProfileContent(name.substr(5));
+        }
+
         const ContentMap::const_iterator r = fileProfileContents.find(name);
 
         return r != fileProfileContents.end() ? r->second : ProfileContent();
@@ -692,11 +703,15 @@ public:
 
     cmsHTRANSFORM getThumbnailMonitorTransform()
     {
+        art::utils::MyMutex::MyLock lock(mutex);
+        refresh_thumbnail_monitor_if_needed_unlocked();
         return thumb_monitor_xform_;
     }
 
     const std::string &getThumbnailMonitorHash() const
     {
+        art::utils::MyMutex::MyLock lock(mutex);
+        refresh_thumbnail_monitor_if_needed_unlocked();
         return monitor_profile_hash_;
     }
 
@@ -756,6 +771,24 @@ private:
         return monitor;
     }
 
+    void refresh_thumbnail_monitor_if_needed_unlocked() const
+    {
+        if (!settings) {
+            return;
+        }
+        cmsHPROFILE curMon = getActiveMonitorProfile_unlocked();
+        const bool changed =
+            !monitor_hash_initialized_ || curMon != cached_monitor_profile_ ||
+            cached_monitor_intent_ != settings->monitorIntent ||
+            cached_monitor_bpc_ != settings->monitorBPC ||
+            cached_cm_mode_ != settings->color_mgmt_mode ||
+            cached_os_monitor_profile_ != settings->os_monitor_profile;
+        if (changed) {
+            const_cast<Implementation *>(this)
+                ->update_thumbnail_monitor_transform();
+        }
+    }
+
     void update_thumbnail_monitor_transform()
     {
         if (thumb_monitor_xform_) {
@@ -764,58 +797,95 @@ private:
         thumb_monitor_xform_ = nullptr;
 
         auto monitor = getActiveMonitorProfile_unlocked();
-        if (monitor) {
-            monitor_profile_hash_ = Glib::Checksum::compute_checksum(
+        cached_monitor_profile_ = monitor;
+        if (settings) {
+            cached_monitor_intent_ = settings->monitorIntent;
+            cached_monitor_bpc_ = settings->monitorBPC;
+            cached_cm_mode_ = settings->color_mgmt_mode;
+            cached_os_monitor_profile_ = settings->os_monitor_profile;
+        }
+        monitor_hash_initialized_ = true;
+
+        if (monitor && cmsGetColorSpace(monitor) == cmsSigRgbData) {
+            std::string nextHash = Glib::Checksum::compute_checksum(
                 Glib::Checksum::CHECKSUM_MD5,
                 ProfileContent(monitor).getData());
-            switch (settings->monitorIntent) {
-            case RI_PERCEPTUAL:
-                monitor_profile_hash_.push_back('0');
-                break;
-            case RI_RELATIVE:
-                monitor_profile_hash_.push_back('1');
-                break;
-            case RI_SATURATION:
-                monitor_profile_hash_.push_back('2');
-                break;
-            case RI_ABSOLUTE:
-                monitor_profile_hash_.push_back('3');
-                break;
-            default:
-                monitor_profile_hash_.push_back('0');
-                break;
+            int modeCode = 0;
+            if (settings) {
+                switch (settings->monitorIntent) {
+                case RI_PERCEPTUAL:
+                    modeCode = 0;
+                    break;
+                case RI_RELATIVE:
+                    modeCode = 1;
+                    break;
+                case RI_SATURATION:
+                    modeCode = 2;
+                    break;
+                case RI_ABSOLUTE:
+                    modeCode = 3;
+                    break;
+                default:
+                    modeCode = 0;
+                    break;
+                }
+                if (settings->monitorBPC) {
+                    modeCode += 4;
+                }
             }
+            nextHash.push_back(static_cast<char>('0' + modeCode));
+            monitor_profile_hash_.assign(nextHash);
 
             cmsHPROFILE iprof = cmsCreateLab4Profile(nullptr);
             cmsUInt32Number flags = cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE;
-            thumb_monitor_xform_ =
-                cmsCreateTransform(iprof, TYPE_Lab_FLT, monitor, TYPE_RGB_FLT,
-                                   settings->monitorIntent, flags);
+            if (settings && settings->monitorBPC) {
+                flags |= cmsFLAGS_BLACKPOINTCOMPENSATION;
+            }
+            thumb_monitor_xform_ = cmsCreateTransform(
+                iprof, TYPE_Lab_FLT, monitor, TYPE_RGB_FLT,
+                settings ? settings->monitorIntent : RI_RELATIVE, flags);
             cmsCloseProfile(iprof);
         } else {
-            monitor_profile_hash_ = "000000000000000000000000000000000";
+            monitor_profile_hash_.assign("000000000000000000000000000000000");
         }
     }
 
     cmsHPROFILE getProfile_unlocked(const Glib::ustring &name)
     {
+        if (!name.compare(0, 5, "file:")) {
+            const ProfileContent fresh(name.substr(5));
+            const ContentMap::const_iterator cr =
+                fileProfileContents.find(name);
+            const ProfileMap::const_iterator pr = fileProfiles.find(name);
+            if (cr != fileProfileContents.end() && pr != fileProfiles.end() &&
+                cr->second.getData() == fresh.getData()) {
+                return pr->second;
+            }
+            if (pr != fileProfiles.end()) {
+                if (pr->second) {
+                    retiredProfiles.push_back(pr->second);
+                }
+                fileProfiles.erase(pr);
+            }
+            if (cr != fileProfileContents.end()) {
+                fileProfileContents.erase(cr);
+            }
+            const cmsHPROFILE profile = fresh.toProfile();
+            if (profile) {
+                fileProfiles.emplace(name, profile);
+                fileProfileContents.emplace(name, fresh);
+                return profile;
+            }
+            return nullptr;
+        }
+
         const ProfileMap::const_iterator r = fileProfiles.find(name);
 
         if (r != fileProfiles.end()) {
             return r->second;
         }
 
-        if (!name.compare(0, 5, "file:")) {
-            const ProfileContent content(name.substr(5));
-            const cmsHPROFILE profile = content.toProfile();
-
-            if (profile) {
-                fileProfiles.emplace(name, profile);
-                fileProfileContents.emplace(name, content);
-
-                return profile;
-            }
-        } else if (!loadAll) {
+        if (!loadAll) {
             // Look for a standard profile
             if (!loadProfile(name, profilesDir, &fileProfiles,
                              &fileProfileContents)) {
@@ -823,10 +893,10 @@ private:
                             &fileProfileContents);
             }
 
-            const ProfileMap::const_iterator r = fileProfiles.find(name);
+            const ProfileMap::const_iterator r2 = fileProfiles.find(name);
 
-            if (r != fileProfiles.end()) {
-                return r->second;
+            if (r2 != fileProfiles.end()) {
+                return r2->second;
             }
         }
 
@@ -1104,7 +1174,8 @@ private:
     Glib::ustring profilesDir;
     Glib::ustring userICCDir;
     mutable ProfileMap fileProfiles;
-    ContentMap fileProfileContents;
+    mutable ContentMap fileProfileContents;
+    mutable std::vector<cmsHPROFILE> retiredProfiles;
 
     // These contain standard profiles from RT. Keys are all in uppercase.
     Glib::ustring stdProfilesDir;
@@ -1122,6 +1193,14 @@ private:
 
     cmsHTRANSFORM thumb_monitor_xform_;
     std::string monitor_profile_hash_;
+    mutable cmsHPROFILE cached_monitor_profile_ = nullptr;
+    mutable RenderingIntent cached_monitor_intent_ = RI_RELATIVE;
+    mutable bool cached_monitor_bpc_ = false;
+    mutable Settings::ColorManagementMode cached_cm_mode_ =
+        Settings::ColorManagementMode::APPLICATION;
+    mutable Settings::StdMonitorProfile cached_os_monitor_profile_ =
+        Settings::StdMonitorProfile::SRGB;
+    mutable bool monitor_hash_initialized_ = false;
 };
 
 ICCStore *ICCStore::getInstance()

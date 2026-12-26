@@ -1,6 +1,8 @@
 include_directories(${EXTRA_INCDIR}
     ${EXPAT_INCLUDE_DIRS}
     ${FFTW3F_INCLUDE_DIRS}
+    ${GIO_INCLUDE_DIRS}
+    ${GIOMM_INCLUDE_DIRS}
     ${GLIB2_INCLUDE_DIRS}
     ${GLIBMM_INCLUDE_DIRS}
     ${GOBJECT_INCLUDE_DIRS}
@@ -64,7 +66,6 @@ set(RTENGINESOURCEFILES
     badpixels.cc
     CA_correct_RT.cc
     PF_correct_RT.cc
-    alpha.cc
     ahd_demosaic_RT.cc
     amaze_demosaic_RT.cc
     cJSON.c
@@ -81,6 +82,7 @@ set(RTENGINESOURCEFILES
     dcp.cc
     dcraw.cc
     dcrop.cc
+    stagecache.cc
     demosaic_algos.cc
     dfmanager.cc
     diagonalcurves.cc
@@ -121,7 +123,6 @@ set(RTENGINESOURCEFILES
     pipelineprofile.cc
     pipettebuffer.cc
     pixelshift.cc
-    previewimage.cc
     processingjob.cc
     procparams.cc
     profilestore.cc
@@ -133,6 +134,7 @@ set(RTENGINESOURCEFILES
     rt_algo.cc
     rt_polygon.cc
     rtthumbnail.cc
+    thumbfile.cc
     simpleprocess.cc
     ipspot.cc
     slicer.cc
@@ -169,12 +171,24 @@ set(RTENGINESOURCEFILES
     ipbw.cc
     ipsaturation.cc
     ipfilmsim.cc
+    ipprintprojection.cc
     iptonecurve.cc
     deconvautoradius.cc
     filmnegativeproc.cc
     canon_cr3_decoder.cc
     rawimage_gainmap.cc
     subprocess.cc
+    remote/remote_reply.cc
+    remote/command_dispatch.cc
+    remote/metadata_json.cc
+    remote/unix_socket.cc
+    remote/wire.cc
+    remote/editsession.cc
+    remote/servercore.cc
+    remote/servermode.cc
+    exporter.cc
+    eventmapper.cc
+    fastexport.cc
     bayer_bilinear_demosaic.cc
     gainmap.cc
     base64.cc
@@ -288,6 +302,8 @@ include_directories(BEFORE "${CMAKE_CURRENT_BINARY_DIR}")
 
 add_library(art_engine ${RTENGINESOURCEFILES})
 add_dependencies(art_engine UpdateInfo)
+# linked into the shared libART
+set_target_properties(art_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # It may be nice to store library version too
 if(BUILD_SHARED_LIBS)
@@ -332,5 +348,8 @@ if(VULKAN_FOUND)
     # platform bundlers cannot pick up a loader and shadow the host's own.
     target_link_libraries(art_engine ${CMAKE_DL_LIBS})
 endif()
+if(WIN32)
+    target_link_libraries(art_engine ws2_32) # remote/unix_socket.cc
+endif()
 
-install(FILES ${CAMCONSTSFILE} DESTINATION "${DATADIR}" PERMISSIONS OWNER_WRITE OWNER_READ GROUP_READ WORLD_READ)
+install(FILES ${CAMCONSTSFILE} DESTINATION "${DATADIR}" PERMISSIONS OWNER_WRITE OWNER_READ GROUP_READ WORLD_READ COMPONENT libart_data)

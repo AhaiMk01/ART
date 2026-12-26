@@ -16,6 +16,7 @@
  *  You should have received a copy of the GNU General Public License
  *  along with ART.  If not, see <http://www.gnu.org/licenses/>.
  */
+#include <giomm.h>
 #include "ffmanager.h"
 #include "../gui/options.h"
 #include "imagedata.h"
@@ -477,6 +478,7 @@ RawImage *FFManager::searchFlatField(const std::string &mak,
                                      const std::string &len, double focal,
                                      double apert, time_t t)
 {
+    art::utils::MyMutex::MyLock lock(mutex_);
     ffInfo *ff = find(mak, mod, len, focal, apert, t);
 
     if (ff) {
@@ -488,6 +490,7 @@ RawImage *FFManager::searchFlatField(const std::string &mak,
 
 RawImage *FFManager::searchFlatField(const Glib::ustring filename)
 {
+    art::utils::MyMutex::MyLock lock(mutex_);
     for (ffList_t::iterator iter = ffList.begin(); iter != ffList.end();
          ++iter) {
         if (iter->second.pathname.compare(filename) == 0) {

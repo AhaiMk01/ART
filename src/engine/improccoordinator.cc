@@ -24,6 +24,7 @@
 #include "curves.h"
 #include "iccstore.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "metadata.h"
 #include "mytime.h"
 #include "perspectivecorrection.h"
@@ -53,9 +54,9 @@ extern const Settings *settings;
 
 ImProcCoordinator::ImProcCoordinator()
     : orig_prev(nullptr), oprevi(nullptr), spotprev(nullptr),
-
+      stage0_stop_(false),
       drcomp_11_dcrop_cache(nullptr), previmg(nullptr), workimg(nullptr),
-      imgsrc(nullptr), lastAwbEqual(0.), ipf(&params, true),
+      imgsrc(nullptr), lastAwbEqual(0.), ipf(&effectiveParams, true),
       monitorIntent(RI_RELATIVE), softProof(false), gamutCheck(GAMUT_CHECK_OFF),
       sharpMask(false), scale(10), highDetailPreprocessComputed(false),
       highDetailRawComputed(false), allocated(false),
@@ -78,7 +79,7 @@ ImProcCoordinator::ImProcCoordinator()
       awbListener(nullptr), flatFieldAutoClipListener(nullptr),
       bayerAutoContrastListener(nullptr), xtransAutoContrastListener(nullptr),
       frameCountListener(nullptr), imageTypeListener(nullptr),
-      filmNegListener(nullptr), adnListener(nullptr), hListener(nullptr),
+      adnListener(nullptr), hListener(nullptr),
       autoLogListener(nullptr), autoRadiusListener(nullptr), resultValid(false),
       tweakOperator(nullptr), lastOutputProfile("BADFOOD"),
       lastOutputIntent(RI__COUNT), lastOutputBPC(false),
@@ -86,12 +87,6 @@ ImProcCoordinator::ImProcCoordinator()
       changeSinceLast(0), updaterRunning(false), destroying(false),
       highQualityComputed(false)
 {
-    for (int i = 0; i < 3; ++i) {
-        bufs_[i] = nullptr;
-    }
-    for (auto &s : pipeline_stop_) {
-        s = false;
-    }
 }
 
 void ImProcCoordinator::assign(ImageSource *imgsrc)
@@ -196,6 +191,10 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
         todo |= M_AUTOEXP;
     }
 
+    resolveEffectiveProcParams(params, effectiveParams);
+    ipf.resetPrintProjectionState();
+    ipf.setPrintProjectionAccessPolicy(
+        printStockAccessPolicy_.enforced ? &printStockAccessPolicy_ : nullptr);
     ipf.setPipetteBuffer(nullptr);
     bool stop = false;
 
@@ -390,7 +389,12 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             }
 
             // setScale(scale);
-            imgsrc->getImage(currWB, tr, orig_prev, pp, params.exposure,
+            const bool rawFilmInput =
+                imgsrc->isRAW() && params.filmNegative.enabled &&
+                params.filmNegative.colorSpace ==
+                    FilmNegativeParams::ColorSpace::INPUT;
+            const ColorTemp getImageWB = rawFilmInput ? ColorTemp() : currWB;
+            imgsrc->getImage(getImageWB, tr, orig_prev, pp, params.exposure,
                              params.raw);
             // if (todo & M_INIT) {
             //     denoiseInfoStore.pparams = params;
@@ -399,29 +403,27 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             denoiseInfoStore.valid = denoiseInfoStore.update_pparams(params);
             // }
 
-            bool converted = false;
-            if (params.filmNegative.colorSpace ==
-                FilmNegativeParams::ColorSpace::WORKING) {
-                converted = true;
+            if (!params.filmNegative.enabled) {
                 imgsrc->convertColorSpace(orig_prev, params.icm, currWB);
-            }
-            // Perform negative inversion. If needed, upgrade filmNegative
-            // params for backwards compatibility with old profiles
-            if (params.filmNegative.enabled) {
-                if (ipf.filmNegativeProcess(orig_prev, orig_prev,
-                                            params.filmNegative, params.raw,
-                                            imgsrc, currWB) &&
-                    filmNegListener) {
-                    filmNegListener->filmRefValuesChanged(
-                        params.filmNegative.refInput,
-                        params.filmNegative.refOutput);
-                }
+            } else if (params.filmNegative.colorSpace ==
+                       FilmNegativeParams::ColorSpace::WORKING) {
+                imgsrc->convertColorSpace(orig_prev, params.icm, currWB);
+                ipf.filmNegativeProcess(orig_prev, orig_prev,
+                                        params.filmNegative, params.raw, imgsrc,
+                                        currWB);
                 if (ipf.filmNegativeContractFailed()) {
                     return;
                 }
-            }
-            if (!converted) {
-                imgsrc->convertColorSpace(orig_prev, params.icm, currWB);
+            } else { // INPUT: TRC-only (non-RAW) or linear sensor RGB (RAW)
+                if (!imgsrc->isRAW()) {
+                    imgsrc->linearizeInputTRC(orig_prev, params.icm);
+                }
+                ipf.filmNegativeProcess(orig_prev, orig_prev,
+                                        params.filmNegative, params.raw, imgsrc,
+                                        currWB);
+                if (ipf.filmNegativeContractFailed()) {
+                    return;
+                }
             }
 
             if (size_t bad = orig_prev->sanitize()) {
@@ -465,10 +467,10 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
                 drcomp_11_dcrop_cache = nullptr;
             }
 
-            pipeline_stop_[0] =
+            stage0_stop_ =
                 ipf.process(ImProcFunctions::Stage::STAGE_0, oprevi);
         }
-        stop = pipeline_stop_[0];
+        stop = stage0_stop_;
 
         progress("Rotate / Distortion...", 100 * readyphase / numofphases);
         // Remove transformation if unneeded
@@ -497,7 +499,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
         }
 
         if (todo & M_AUTOEXP) {
-            if (params.toneCurve.histmatching) {
+            if (effectiveParams.toneCurve.histmatching) {
                 if (!params.toneCurve.fromHistMatching) {
                     imgsrc->getAutoMatchedToneCurve(params.icm,
                                                     params.toneCurve.curve,
@@ -511,7 +513,8 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
                 }
             }
 
-            if (params.logenc.enabled && params.logenc.autocompute) {
+            if (effectiveParams.logenc.enabled &&
+                effectiveParams.logenc.autocompute) {
                 ipf.getAutoLog(imgsrc, params.logenc);
                 if (autoLogListener) {
                     autoLogListener->logEncodingChanged(params.logenc);
@@ -529,43 +532,36 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
                     autoRadiusListener->autoDeconvRadiusChanged(r);
                 }
             }
+            resolveEffectiveProcParams(params, effectiveParams);
         }
 
         progress("Exposure curve & CIELAB conversion...",
                  100 * readyphase / numofphases);
 
         if ((todo & M_RGBCURVE) || (todo & M_CROP)) {
-            // if it's just crop we just need the histogram, no image updates
-            if (todo & M_RGBCURVE) {
-                // initialize rrm bbm ggm different from zero to avoid black
-                // screen in some cases
-                oprevi->copyTo(bufs_[0]);
-                pipeline_stop_[1] =
-                    stop ||
-                    ipf.process(ImProcFunctions::Stage::STAGE_1, bufs_[0]);
-            }
-
             // compute L channel histogram
             int x1, y1, x2, y2;
             params.crop.mapToResized(pW, pH, scale, x1, x2, y1, y2);
         }
-        stop = stop || pipeline_stop_[1];
 
         readyphase++;
 
-        if (todo & M_LUMACURVE) {
-            bufs_[0]->copyTo(bufs_[1]);
-            pipeline_stop_[2] =
-                stop || ipf.process(ImProcFunctions::Stage::STAGE_2, bufs_[1]);
+        // if it's just crop we just need the histogram, no image updates
+        stop = stages_->run(ipf, effectiveParams, todo, oprevi, stop);
+        if (ipf.printProjectionFailed()) {
+            const Glib::ustring msg = Glib::ustring::compose(
+                "Print Projection error (last valid frame kept): %1",
+                Glib::ustring(ipf.printProjectionError()));
+            progress(msg, 0);
+            if (plistener) {
+                plistener->error(msg);
+            }
+            if (orig_prev != oprevi && oprevi != spotprev) {
+                delete oprevi;
+                oprevi = nullptr;
+            }
+            return;
         }
-        stop = stop || pipeline_stop_[2];
-
-        if (todo & (M_LUMINANCE | M_COLOR)) {
-            bufs_[1]->copyTo(bufs_[2]);
-            pipeline_stop_[3] =
-                stop || ipf.process(ImProcFunctions::Stage::STAGE_3, bufs_[2]);
-        }
-        stop = stop || pipeline_stop_[3];
 
         // Update the monitor color transform if necessary
         if ((todo & M_MONITOR) ||
@@ -588,6 +584,8 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
              (todo & (M_MONITOR | M_RGBCURVE | M_LUMACURVE)) ||
              crops[i]->get_skip() == 1)) {
             crops[i]->update(todo); // may call ourselves
+        } else {
+            crops[i]->noteChange(todo);
         }
 
     if (panningRelatedChange || (todo & M_MONITOR)) {
@@ -597,20 +595,56 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             art::utils::MyMutex::MyLock prevImgLock(previmg->getMutex());
 
             try {
-                // Computing the preview image, i.e. converting from
-                // WCS->Monitor color space (soft-proofing disabled) or
-                // WCS->Printer profile->Monitor color space (soft-proofing
-                // enabled)
-                ipf.rgb2monitor(bufs_[2], previmg);
+                // Restore main preview projection-applied state (crops above
+                // share `ipf` and may have had a different state), then render
+                // monitor image while preserving last good previmg on error.
+                ipf.resetPrintProjectionState();
+                ipf.setPrintProjectionAccessPolicy(
+                    printStockAccessPolicy_.enforced ? &printStockAccessPolicy_
+                                                     : nullptr);
+                ipf.setPrintProjectionApplied(
+                    stages_->printProjectionApplied());
+                ipf.rgb2monitor(stages_->final(), previmg);
+                if (ipf.printProjectionFailed()) {
+                    const Glib::ustring msg = Glib::ustring::compose(
+                        "Print Projection error (last valid frame kept): %1",
+                        Glib::ustring(ipf.printProjectionError()));
+                    progress(msg, 0);
+                    if (plistener) {
+                        plistener->error(msg);
+                    }
+                    if (orig_prev != oprevi && oprevi != spotprev) {
+                        delete oprevi;
+                        oprevi = nullptr;
+                    }
+                    return;
+                }
 
                 // Computing the internal image for analysis, i.e. conversion
                 // from WCS->Output profile
+                Image8 *newWork =
+                    ipf.rgb2out(stages_->final(), 0, 0, pW, pH, params.icm);
+                if (!newWork || ipf.printProjectionFailed()) {
+                    delete newWork;
+                    const Glib::ustring msg = Glib::ustring::compose(
+                        "Print Projection error (last valid frame kept): %1",
+                        Glib::ustring(ipf.printProjectionError()));
+                    progress(msg, 0);
+                    if (plistener) {
+                        plistener->error(msg);
+                    }
+                    if (orig_prev != oprevi && oprevi != spotprev) {
+                        delete oprevi;
+                        oprevi = nullptr;
+                    }
+                    return;
+                }
                 delete workimg;
-                workimg = ipf.rgb2out(bufs_[2], 0, 0, pW, pH, params.icm);
+                workimg = newWork;
 
-                /* Worker -> GUI handoff barrier.  bufs_[2] is read after this
+                /* Worker -> GUI handoff barrier.  the final image is read after this
                  * point by the scope panels (updateLRGBHistograms below, and
-                 * updateWaveforms, via bufs_[2]->getLab), which also run from
+                 * updateWaveforms, via final()->getLab), which also run from
                  * the GTK thread through requestUpdateHistogram() et al.
                  * without holding mProcessing.  Publishing it CPU-resident here,
                  * while the lock IS held, keeps those readers off the residency
@@ -618,7 +652,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
                  * branch instead of a device download inside an OpenMP region.
                  *
                  * Free: the two conversions above have already forced it. */
-                bufs_[2]->syncCpu();
+                stages_->final()->syncCpu();
             } catch (char *str) {
                 progress("Error converting file...", 0);
                 return;
@@ -733,12 +767,7 @@ void ImProcCoordinator::freeAll()
         oprevi = nullptr;
         delete orig_prev;
         orig_prev = nullptr;
-        for (int i = 3; i > 0; --i) {
-            if (bufs_[i - 1]) {
-                delete bufs_[i - 1];
-                bufs_[i - 1] = nullptr;
-            }
-        }
+        stages_.reset();
 
         if (imageListener) {
             imageListener->delImage(previmg);
@@ -795,9 +824,8 @@ void ImProcCoordinator::setScale(int prevscale)
 
         orig_prev = new Imagefloat(pW, pH);
         oprevi = orig_prev;
-        for (int i = 0; i < 3; ++i) {
-            bufs_[i] = new Imagefloat(pW, pH);
-        }
+        stages_.reset(new StageCache());
+        stages_->allocate(pW, pH);
         previmg = new Image8(pW, pH);
         workimg = new Image8(pW, pH);
 
@@ -813,9 +841,7 @@ void ImProcCoordinator::setScale(int prevscale)
     if (oprevi && oprevi != orig_prev) {
         oprevi->assignColorSpace(params.icm.workingProfile);
     }
-    for (int i = 0; i < 3; ++i) {
-        bufs_[i]->assignColorSpace(params.icm.workingProfile);
-    }
+    stages_->assignColorSpace(params.icm.workingProfile);
 
     if (!sizeListeners.empty())
         for (size_t i = 0; i < sizeListeners.size(); i++) {
@@ -859,7 +885,7 @@ bool ImProcCoordinator::updateLRGBHistograms()
             for (int i = y1; i < y2; i++)
                 for (int j = x1; j < x2; j++) {
                     float L, a, b;
-                    bufs_[2]->getLab(i, j, L, a, b);
+                    stages_->final()->getLab(i, j, L, a, b);
                     histChroma[(int)(sqrtf(SQR(a) + SQR(b)) /
                                      188.f)]++; // 188 = 48000/256
                     histLuma[(int)(L / 128.f)]++;
@@ -1186,7 +1212,7 @@ bool ImProcCoordinator::updateWaveforms()
             waveformGreen[workimg->data[ofs++]][j]++;
             waveformBlue[workimg->data[ofs++]][j]++;
             float L, a, b;
-            bufs_[2]->getLab(i, j, L, a, b);
+            stages_->final()->getLab(i, j, L, a, b);
             waveformLuma[LIM<int>(L * luma_factor + 0.5, 0, 255)][j]++;
         }
     }
@@ -1248,14 +1274,22 @@ void ImProcCoordinator::getCamWB(ColorTemp &out)
 
 void ImProcCoordinator::getSpotWB(int x, int y, int rect, ColorTemp &out)
 {
+    getSpotWBRect(x - rect, y - rect, 2 * rect + 1, 2 * rect + 1, out);
+}
+
+
+void ImProcCoordinator::getSpotWBRect(int x, int y, int w, int h,
+                                      ColorTemp &out)
+{
     ColorTemp ret;
 
     {
         art::utils::MyMutex::MyLock lock(mProcessing);
         std::vector<Coord2D> points, red, green, blue;
+        points.reserve(size_t(std::max(w, 0)) * size_t(std::max(h, 0)));
 
-        for (int i = y - rect; i <= y + rect; i++)
-            for (int j = x - rect; j <= x + rect; j++) {
+        for (int i = y; i < y + h; i++)
+            for (int j = x; j < x + w; j++) {
                 points.push_back(Coord2D(j, i));
             }
 
@@ -1639,6 +1673,11 @@ void ImProcCoordinator::endUpdateParams(ProcEvent change)
 
 int ImProcCoordinator::update_change_flags(const ProcParams &pp, int flags)
 {
+    if (params.printProjection.enabled && !pp.printProjection.enabled &&
+        (pp.toneCurve.histmatching ||
+         (pp.logenc.enabled && pp.logenc.autocompute))) {
+        flags |= M_AUTOEXP;
+    }
     if (flags & (LINKEDMASK & ~LINKEDMASK_FIRST)) {
         for (auto p : pp.get_maskable()) {
             for (auto &m : p->get_masks()) {

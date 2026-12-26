@@ -8,6 +8,11 @@ ABOUT_TAB_LICENSE;License
 ABOUT_TAB_RELEASENOTES;Release Notes
 ABOUT_TAB_SPLASH;Splash
 ADJUSTER_RESET_TO_DEFAULT;<b>Click</b> - reset to default value.\n<b>%mouse_primary%</b>+<b>click</b> - reset to last saved value.
+CTLSCRIPT_INFO_AUTHOR;Author
+CTLSCRIPT_INFO_DESCRIPTION;Description
+CTLSCRIPT_INFO_LICENSE;License
+CTLSCRIPT_INFO_NA;N/A
+CTLSCRIPT_INFO_TOOLTIP;Show information about the script
 CTL_SIGMOID;Sigmoid tone mapper
 CTL_SIGMOID_BASE_PRIMARIES;Base primaries
 CTL_SIGMOID_INSET;Attenuation
@@ -15,6 +20,25 @@ CTL_SIGMOID_PURITY;Recover purity
 CTL_SIGMOID_ROTATION;Rotation
 CTL_SIGMOID_SKEW;Skew
 CTL_SIGMOID_USE_PRIMARIES;Use custom primaries
+CTL_SPEKTRAFILM_AUTO_ADJUST;Auto adjust
+CTL_SPEKTRAFILM_DIR_COUPLERS_AMOUNT;DIR couplers amount
+CTL_SPEKTRAFILM_EXPOSURE;Exposure
+CTL_SPEKTRAFILM_EXPOSURE_COMPENSATION_EV;Exposure compensation (Ev)
+CTL_SPEKTRAFILM_FILM_GAMMA;Film gamma factor
+CTL_SPEKTRAFILM_FILM_STOCK;Film stock
+CTL_SPEKTRAFILM_GAMUT_COMPRESSION;Gamut compression
+CTL_SPEKTRAFILM_INPUT_GAIN;Input gain (Ev)
+CTL_SPEKTRAFILM_M_FILTER;M filter (magenta/green)
+CTL_SPEKTRAFILM_NONE;None
+CTL_SPEKTRAFILM_OFF;Off
+CTL_SPEKTRAFILM_OUTPUT_BLACK_OFFSET;Output black offset
+CTL_SPEKTRAFILM_PREFLASH;Preflash
+CTL_SPEKTRAFILM_PRINT_EXPOSURE;Print exposure
+CTL_SPEKTRAFILM_PRINT_FILTER_SHIFT;Print filter shift
+CTL_SPEKTRAFILM_PRINT_GAMMA;Print gamma factor
+CTL_SPEKTRAFILM_PRINT_PAPER;Print paper
+CTL_SPEKTRAFILM_LABEL;Spektrafilm
+CTL_SPEKTRAFILM_Y_FILTER;Y filter (yellow/blue)
 CURVEEDITOR_AXIS_IN;I:
 CURVEEDITOR_AXIS_LEFT_TAN;LT:
 CURVEEDITOR_AXIS_OUT;O:
@@ -618,9 +642,15 @@ HISTORY_MSG_FILMNEGATIVE_ENABLED;Film Negative
 HISTORY_MSG_FILMNEGATIVE_FILMBASE;Film base color
 HISTORY_MSG_FILMNEGATIVE_VALUES;Film negative values
 HISTORY_MSG_FILMNEGATIVE_REF_SPOT;FN - Reference input
+HISTORY_MSG_FILMNEGATIVE_COLORSPACE;Film Negative - Inversion color space
+HISTORY_MSG_FILMNEGATIVE_FILMTYPE;Film Negative - Film type
+HISTORY_MSG_FILMNEGATIVE_BLACKMODE;Film Negative - Black mode
+HISTORY_MSG_FILMNEGATIVE_FITBASE;Film Negative - Base fit
 HISTORY_MSG_FILMNEGATIVE_METHOD;Film Negative - Method
 HISTORY_MSG_FILMNEGATIVE_DENSITY;Film Negative - Density parameters
-HISTORY_MSG_FILMNEGATIVE_CINEON;Film Negative - Cineon export
+HISTORY_MSG_FILMNEGATIVE_CINEON;Film Negative - Cineon reference white
+HISTORY_MSG_FILMNEGATIVE_COLOR_MATRIX;Film Negative - Color matrix
+HISTORY_MSG_FILMNEGATIVE_CALIBRATION_NOTE;Film Negative - Calibration note
 HISTORY_MSG_FILMNEGATIVE_FLARE;Film Negative - Flare
 HISTORY_MSG_FILMSIMULATION_AFTER_TONE_CURVE;Film Simulation - After tone curve
 HISTORY_MSG_FILMSIMULATION_CLUT_PARAMS;Film Simulation - LUT parameters
@@ -1036,13 +1066,6 @@ PREFERENCES_ADJUSTER_DELAY_TOOLTIP;How long (in ms) to wait after a slider stops
 PREFERENCES_ADJUSTER_MAX_DELAY;Delay for slow tools (ms)
 PREFERENCES_ADJUSTER_MIN_DELAY;Delay for most tools (ms)
 PREFERENCES_ADJUSTER_FORCE_LINEAR;Force linear scale in adjuster sliders
-PREFERENCES_AI_ALLOW;Allow AI assistants to control the editor
-PREFERENCES_AI_ALLOW_TOOLTIP;Lets an AI assistant on this computer (for example Claude, through ART's MCP server) read and change the images open in the editor, through a token-protected local connection. Leave off unless you use one.
-PREFERENCES_AI_ASSISTANTS;AI Assistants
-PREFERENCES_AI_STATUS_ACTIVE;Active (this computer only, port %1)
-PREFERENCES_AI_STATUS_ACTIVE_FLAG;Active for this run (--live-control)
-PREFERENCES_AI_STATUS_FAILED;Could not start
-PREFERENCES_AI_STATUS_OFF;Off
 PREFERENCES_APPEARANCE;Appearance
 PREFERENCES_APPEARANCE_COLORPICKERFONT;Color picker font
 PREFERENCES_APPEARANCE_CROPMASKCOLOR;Crop mask color
@@ -1630,6 +1653,8 @@ TP_FILMNEGATIVE_INPUT_GAMMA;Scanner gamma
 TP_FILMNEGATIVE_ERR_UNKNOWN_ENUM;Film Negative: unknown %1 '%2'. Left unchanged
 TP_FILMNEGATIVE_ERR_INPUT_GAMMA_RAW;Film Negative: RAW input is already linear (InputGamma=%1). The override was not applied and the scan was not inverted
 TP_FILMNEGATIVE_ERR_INPUT_GAMMA_PROFILED;Film Negative: this input is already profile-linearized (InputGamma=%1). Set InputGamma to 1, or set the input profile to "(none)" for an unprofiled scan. The override was not applied and the scan was not inverted
+TP_FILMNEGATIVE_ERR_UNSUPPORTED_INPUT_TRC;Film Negative: the active input ICC profile has no separable RGB transfer curves (e.g. LUT-only or non-RGB) and cannot be linearized in Input color space. Switch Inversion color space to Working color space, choose a matrix/TRC input profile, or set InputProfile=(none) with an explicit InputGamma
+TP_FILMNEGATIVE_ERR_OCIO_INPUT_SPACE;Film Negative: OpenColorIO input profiles require Working color space and cannot be linearized in Input color space. Switch Inversion color space to Working color space
 TP_FILMNEGATIVE_ERR_MATRIX_NONFINITE;Film Negative: custom density matrix has a non-finite coefficient. Enter finite coefficients or select Identity
 TP_FILMNEGATIVE_ERR_MATRIX_BASIS_EMPTY;Film Negative: a non-identity density matrix has no MatrixBasis. Select Identity or rebind the matrix. The conversion was not applied
 TP_FILMNEGATIVE_ERR_MATRIX_BASIS_VERSION;Film Negative: MatrixBasis is not version 1 JSON. Select Identity or rebind the matrix to the current processing space and profile
@@ -1645,14 +1670,15 @@ TP_FILMNEGATIVE_MATRIX_STATUS_M;Status M reference
 TP_FILMNEGATIVE_MATRIX_CUSTOM;Custom
 TP_FILMNEGATIVE_MATRIX_CUSTOM_NOTE;Custom matrix coefficients are editable (row-major, nine semicolon-separated values). Identity and Status M reference coefficients are read-only.
 TP_FILMNEGATIVE_MATRIX_INVALID;Invalid matrix: enter nine finite numbers, each between -10 and 10.
+TP_FILMNEGATIVE_COLOR_MATRIX_INVALID;Invalid color matrix: enter nine finite numbers, each between -100 and 100.
 TP_FILMNEGATIVE_CALIBRATION_NOTE;Calibration note:
-TP_FILMNEGATIVE_MATRIX_PRESET_TOOLTIP;Optional digital mask in log-transmission density, for Density and NamiColor. In NamiColor it acts before per-channel alignment, centered at the fixed nominal density reference p=0.7 (not film-base Dmin). Identity leaves the rendering unchanged. Status M is an empirical DiVERE reference, not measured calibration of this scan or a universal correction. A non-identity matrix is bound to the processing space/profile, input transfer and source. Changing that basis requires explicitly re-selecting the preset, or choosing Identity. The selected mask remains active when switching between Density and NamiColor; switching methods does not rebind it.
+TP_FILMNEGATIVE_MATRIX_PRESET_TOOLTIP;Optional digital mask in log-transmission density, acting before per-channel NamiColor alignment and centered at the fixed nominal density reference p=0.7 (not film-base Dmin). Identity leaves the rendering unchanged. Status M is an empirical DiVERE reference, not measured calibration of this scan or a universal correction. A non-identity matrix is bound to the processing space/profile, input transfer and source. Changing that basis requires explicitly re-selecting the preset, or choosing Identity.
 HISTORY_MSG_FILMNEGATIVE_MATRIX;Film Negative - Density matrix
 TP_FILMNEGATIVE_PICK;Pick neutral spots
 TP_FILMNEGATIVE_RED;Red ratio
 TP_FILMNEGATIVE_COLORSPACE;Inversion color space:
 TP_FILMNEGATIVE_COLORSPACE_INPUT;Input color space
-TP_FILMNEGATIVE_COLORSPACE_TOOLTIP;Select the color space used to perform the negative inversion:\n<b>Input color space</b> : perform inversion before the input profile is applied, as in the previous versions of RT.\n<b>Working color space</b> : perform inversion after input profile, using the currently selected working profile.
+TP_FILMNEGATIVE_COLORSPACE_TOOLTIP;Select the color space used to perform the negative inversion:\n<b>Input color space</b> : invert directly in linearized input/sensor RGB (TRC-linearized for profiled scans, un-WB'd linear sensor RGB for RAW) without applying the input color matrix.\n<b>Working color space</b> : convert through the input profile into the working color space first, then invert.
 TP_FILMNEGATIVE_COLORSPACE_WORKING;Working color space
 TP_FILMNEGATIVE_OUT_LEVEL;Output level
 TP_FILMNEGATIVE_REF_LABEL;Input RGB: %1
@@ -2163,12 +2189,66 @@ TP_FILMNEGATIVE_NAMI_SHIFT_G;NamiColor green shift
 TP_FILMNEGATIVE_NAMI_SHIFT_B;NamiColor blue shift
 TP_FILMNEGATIVE_NAMI_FIT_OFF;NamiColor base fit: off
 TP_FILMNEGATIVE_NAMI_FIT_ON;NamiColor base fit: on
-TP_FILMNEGATIVE_NAMI_FIT_TOOLTIP;When on, the normalized film base is anchored to Cineon code 95 (linear 0 after decoding) and the top end keeps code 1023. Profiles saved before this behaviour keep their original 93/1023 lift (NamiColorFitBaseAnchor=legacy in the sidecar) so they render identically.
+TP_FILMNEGATIVE_NAMI_FIT_TOOLTIP;When on, the normalized film base is anchored to Cineon code 95 (black in Cineon channel and neutral luminance black modes; positive floor in Open linear mode) and the top end keeps code 1023. Profiles saved before this behaviour keep their original 93/1023 lift (NamiColorFitBaseAnchor=legacy in the sidecar) so they render identically.
 TP_FILMNEGATIVE_FLARE_R;Flare red
 TP_FILMNEGATIVE_FLARE_G;Flare green
 TP_FILMNEGATIVE_FLARE_B;Flare blue
 TP_FILMNEGATIVE_FLARE_TOOLTIP;Veiling light, as a fraction of full-scale transmission, subtracted before the density log. Measure the light that reached the sensor through opaque areas: sample a fully opaque holder or a blocked, unexposed area. Do NOT use the film base or rebate.
 TP_FILMNEGATIVE_ERR_FLARE;Film Negative: flare must be finite and between 0 and 0.5 for every channel. The conversion was not applied
 TP_FILMNEGATIVE_WARN_MANUAL_VIGNETTING;Vignetting Correction acts on the inverted positive; for negatives use a lens profile or flat-field (raw) instead
-TP_FILMNEGATIVE_WARN_DENSITY_REMOVED;Film Negative: the Density method was removed. This profile is shown with the power law instead
-TP_FILMNEGATIVE_ERR_NAMICOLOR_PARAMS;NamiColor requires finite parameters, positive channel denominators and a positive finite reference white.
+TP_FILMNEGATIVE_WARN_DENSITY_REMOVED;Film Negative: the legacy Density method was removed; this profile uses NamiColor instead
+TP_FILMNEGATIVE_ERR_NAMICOLOR_PARAMS;NamiColor requires finite parameters, positive channel denominators, positive transmission floor, positive input gain (for negatives), valid H&D curves, and a positive finite reference white.
+TP_FILMNEGATIVE_BLACKMODE;Black mode:
+TP_FILMNEGATIVE_BLACKMODE_OPEN_LINEAR;Open linear
+TP_FILMNEGATIVE_BLACKMODE_LUMINANCE_BLACK;Luminance black
+TP_FILMNEGATIVE_BLACKMODE_CINEON_CHANNEL;Cineon channel
+TP_FILMNEGATIVE_COLOR_MATRIX;Color matrix (3x3):
+TP_FILMNEGATIVE_COLOR_MATRIX_TOOLTIP;Linear scene-referred 3x3 colorimetric matrix (row-major, nine semicolon-separated values) applied after exponential exposure recovery to map film RGB into working space.
+
+PARTIALPASTE_PRINTPROJECTION;Print Projection
+TP_PRINTPROJECTION_LABEL;Print Projection
+TP_PRINTPROJECTION_TARGET;Target
+TP_PRINTPROJECTION_TARGET_AGX;AgX Neutral (ART v1)
+TP_PRINTPROJECTION_TARGET_2383;Kodak 2383 (Derived)
+TP_PRINTPROJECTION_TARGET_2393;Kodak 2393 (Derived)
+TP_PRINTPROJECTION_TARGET_ENDURA;Kodak Endura Premier (Derived)
+TP_PRINTPROJECTION_TARGET_FUJI_CA2;Fuji Crystal Archive Type II (Derived)
+TP_PRINTPROJECTION_TARGET_PORTRA_ENDURA;Kodak Portra Endura (Derived)
+TP_PRINTPROJECTION_TARGET_SUPRA_ENDURA;Kodak Supra Endura (Derived)
+TP_PRINTPROJECTION_TARGET_ULTRA_ENDURA;Kodak Ultra Endura (Derived)
+TP_PRINTPROJECTION_TARGET_EKTACOLOR_EDGE;Kodak Ektacolor Edge (Derived)
+TP_PRINTPROJECTION_TARGET_CUSTOM;Custom JSON...
+TP_PRINTPROJECTION_VIEW;Viewing light
+TP_PRINTPROJECTION_VIEW_STOCK;Stock default
+TP_PRINTPROJECTION_VIEW_FIXED;Fixed
+TP_PRINTPROJECTION_VIEW_XENON;Xenon
+TP_PRINTPROJECTION_VIEW_D50;D50
+TP_PRINTPROJECTION_VIEW_D65;D65
+TP_PRINTPROJECTION_VIEW_EMBEDDED;Embedded
+TP_PRINTPROJECTION_CUSTOM_STOCK;Stock file
+TP_PRINTPROJECTION_EXPOSURE;Print Exposure EV (+ darkens)
+TP_PRINTPROJECTION_LIGHTS_R;Printer Light Red (pts)
+TP_PRINTPROJECTION_LIGHTS_G;Printer Light Green (pts)
+TP_PRINTPROJECTION_LIGHTS_B;Printer Light Blue (pts)
+TP_PRINTPROJECTION_PREFLASH;Preflash (%)
+TP_PRINTPROJECTION_GAMMA;Print Gamma
+TP_PRINTPROJECTION_FLARE;Viewing Flare (%)
+TP_PRINTPROJECTION_INFO_AGX;Neutral open-domain Rec.2020 AgX v1 (print sliders ignored)
+TP_PRINTPROJECTION_INFO_NO_CUSTOM;Select a validated art.print-stock v1 JSON file
+TP_PRINTPROJECTION_INFO_CUSTOM_DORMANT;Custom stock (enable Print Projection to validate): %1
+TP_PRINTPROJECTION_INFO_CREDITS;Derived approximation from Spektrafilm (CC BY-SA 4.0) with Kinoton 75P Xenon SPD via Colour (BSD-3-Clause).
+TP_PRINTPROJECTION_DIGEST_MATCH;SHA-256 verified
+TP_PRINTPROJECTION_DIGEST_MISMATCH;SHA-256 mismatch (pinned %1, actual %2)
+TP_PRINTPROJECTION_TOOLTIP;Stage 3 Print Projection. Built-in spectral stocks are derived approximations from Spektrafilm (CC BY-SA 4.0) with Kinoton 75P Xenon projector SPD via Colour (BSD-3-Clause).
+TP_PRINTPROJECTION_BYPASS_NOTICE;Suppressed while Print Projection is active: %1
+HISTORY_MSG_PRINTPROJECTION_ENABLED;Print Projection - Enabled
+HISTORY_MSG_PRINTPROJECTION_TARGET;Print Projection - Target
+HISTORY_MSG_PRINTPROJECTION_VIEW;Print Projection - View
+HISTORY_MSG_PRINTPROJECTION_STOCK;Print Projection - Custom Stock
+HISTORY_MSG_PRINTPROJECTION_EXPOSURE;Print Projection - Print Exposure EV
+HISTORY_MSG_PRINTPROJECTION_LIGHTS_R;Print Projection - Red Light
+HISTORY_MSG_PRINTPROJECTION_LIGHTS_G;Print Projection - Green Light
+HISTORY_MSG_PRINTPROJECTION_LIGHTS_B;Print Projection - Blue Light
+HISTORY_MSG_PRINTPROJECTION_PREFLASH;Print Projection - Preflash
+HISTORY_MSG_PRINTPROJECTION_GAMMA;Print Projection - Print Gamma
+HISTORY_MSG_PRINTPROJECTION_FLARE;Print Projection - Viewing Flare

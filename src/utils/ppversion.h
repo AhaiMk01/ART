@@ -26,80 +26,14 @@ namespace art { namespace utils {
 
 // This number has to be incremented whenever the ARP file format is modified or
 // the behaviour of a tool changes
-#define PPVERSION 1064
+#define PPVERSION 1047
 
 /*
   Log of version changes
-  1064  2026-10-23
-        film negative: the Density method is removed, with DensityGamma,
-        DensityDmax, RGBGains, ChannelGamma, OutputBlackOffset and the
-        film-base picker. Method=density loads as power_law and warns; the
-        old keys are ignored. NamiColor's integer form 2 still loads
-  1063  2026-10-23
-        upstream 1047: adjusted coarseness coefficient for Grain ISO and
-        Smoothing in NOISE mode (renumbered: fork versions 1046-1061 predate
-        it)
-  1062  2026-10-23
-        upstream 1046: renamed FattalToneMapping to DynamicRangeCompression
-        (renumbered; the group is looked up by name, so upstream 1046/1047
-        sidecars still load)
-  1061  2026-10-12
-        film negative: the print LUT (CineonLUT* keys, LegacyInputLUT), the
-        paper target (PaperCurve, PaperBasis) and the Cineon TIFF export
-        (TargetMode, CineonPrimaries) are removed. Old keys are ignored, so
-        such sidecars render and export the linear positive. PreserveRange
-        is removed too: Exposure clamps NamiColor's negative RGB at zero, as
-        for every other source. DenoiseBeforeInversion is removed: Denoise
-        runs on the inverted positive again, as before 1059
-  1060  2026-10-11
-        film negative: TransmissionFloor, the lowest transmission taken
-        before the log in Density and NamiColor (new profiles 1/65535;
-        sidecars before 1060 keep 1e-10)
-  1059  2026-10-10
-        film negative: DenoiseBeforeInversion (new profiles denoise the
-        camera-linear negative before the film conversion; sidecars before
-        1059 keep denoising the inverted positive) and Flare, a per-channel
-        veiling-light transmission subtracted before the log (absent = 0)
-  1058  2026-10-09
-        film negative: CineonReferenceWhite defaults to 0.9 (code 685 = 90%
-        diffuse white); NamiColor FitBase anchors the film base to code 95
-        (saved NamiColorFitBaseAnchor=legacy|code95). Older profiles without
-        the keys load W = 1.0 and the legacy 93/1023 lift
-  1057  2026-10-09
-        film negative: preserve NamiColor exposure and print-LUT RGB range;
-        reject clipped integer Cineon handoffs; old profiles retain zero floors
-  1056  2026-10-09
-        film negative: print LUT after scene grading by default; older LUT
-        profiles retain their pre-grading and input-domain rendering order
-  1055  2026-10-07
-        film negative: optional NamiColor density-domain digital mask before
-        channel alignment; older NamiColor profiles retain identity rendering
-  1054  2026-10-09
-        film negative: NamiColor conversion and selectable print LUT input
-        transfer; print LUT applied after conversion to working primaries
-  1053  2026-10-07
-        film negative: LUT hash recorded by the panel, black offset after
-        a print LUT, wrong-length arrays fail load, disabled Cineon target
-        does not encode
-  1052  2026-10-07
-        film negative: basis binding includes input gamma and source id;
-        a missing or mismatched binding, unknown identifier, or changed
-        Cineon LUT fails the render instead of continuing
-  1051  2026-10-07
-        film negative: Method, FilmType, MatrixPreset and TargetMode stored as
-        text ids. Integer sidecars still load. Unknown tokens are not substituted
-  1050  2026-10-07
-        film negative: managed Cineon print LUT (#54)
-  1049  2026-10-07
-        film negative: row-major density matrix, basis binding, calibration note
-  1048  2026-10-07
-        film negative: paper target mode and reference print curves
-  1047  2026-10-07
-        film negative: Cineon target, primaries and reference white
-        film negative: output black offset subtracted in normalized linear
-        film negative: InputGamma scanner source-transfer override (#48)
-  1046  2026-10-07
-        film negative: core density inversion engine and parameters
+  1047  2026-10-22
+        adjuted coarseness coefficient for Smoothing in NOISE mode
+  1046  2026-10-17
+        renamed FattalToneMapping to DynamicRangeCompression
   1045  2026-05-25
         improve feathering formula for external masks
   1044  2025-11-11

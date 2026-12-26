@@ -21,13 +21,17 @@
 #include "editorpanel.h"
 #include "maskspanel.h"
 
+#include <cmath>
 #include <iostream>
+#include <mutex>
 
 #include "../engine/iccstore.h"
 #include "../engine/imagesource.h"
 #include "../engine/imgiomanager.h"
 #include "../engine/improccoordinator.h"
 #include "../engine/processingjob.h"
+#include "../engine/remote/metadata_json.h"
+#include "../engine/threadpool.h"
 #include "fastexport.h"
 #include "guiutils.h"
 #include "shortcutsmanager.h"
@@ -1135,6 +1139,323 @@ void EditorPanel::on_realize()
     tpc->updateToolState();
 }
 
+bool EditorPanel::applyProfile(const PartialProfile &pp,
+                               const Glib::ustring &descr)
+{
+    if (!isReadyForRemote()) {
+        return false;
+    }
+    tpc->profileChange(&pp, art::engine::EvProfileChanged, descr);
+    return true;
+}
+
+
+bool EditorPanel::getFullSize(int &w, int &h)
+{
+    if (!ipc) {
+        return false;
+    }
+    w = ipc->getFullWidth();
+    h = ipc->getFullHeight();
+    return true;
+}
+
+
+bool EditorPanel::getSpotWB(int x, int y, int w, int h,
+                            art::engine::ColorTemp &out)
+{
+    if (!ipc) {
+        return false;
+    }
+    ipc->getSpotWBRect(x, y, w, h, out);
+    return true;
+}
+
+
+bool EditorPanel::getCurrentParams(ProcParams &pp)
+{
+    if (!ipc) {
+        return false;
+    }
+    ipc->getParams(&pp);
+    return true;
+}
+
+std::unique_ptr<art::engine::procparams::PartialProfile>
+EditorPanel::getDefaultProfile()
+{
+    if (!ipc || !openThm) {
+        return nullptr;
+    }
+    return options.loadDefaultProfile(openThm->getType() == FT_Raw,
+                                      ipc->getInitialImage()->getMetaData());
+}
+
+
+bool EditorPanel::getMetadata(int makernotes, bool edits,
+                              art::engine::remote::json::Value &out,
+                              Glib::ustring &err)
+{
+    if (!ipc || !openThm) {
+        err = "no image ready in the editor";
+        return false;
+    }
+    art::engine::procparams::ProcParams params;
+    ipc->getParams(&params);
+    try {
+        out = art::engine::remote::metadataToJson(
+            fname, ipc->getInitialImage()->getMetaData(), params, edits,
+            makernotes < 0 ? options.show_exiftool_makernotes : makernotes > 0);
+    } catch (std::exception &e) {
+        err = e.what();
+        return false;
+    }
+    return true;
+}
+
+
+bool EditorPanel::queueExport(const Glib::ustring &outfile,
+                              const SaveFormat &sf, bool fast_export,
+                              Glib::ustring &err, int fast_size,
+                              const art::engine::procparams::PartialProfile *overrides)
+{
+    if (!ipc || !openThm) {
+        err = "no image ready in the editor";
+        return false;
+    }
+    BatchQueueEntry *bqe = createBatchQueueEntry(fast_export, false, overrides, fast_size);
+    bqe->outFileName = outfile;
+    bqe->saveFormat = sf;
+    bqe->forceFormatOpts = true;
+    parent->addBatchQueueJob(bqe, false);
+    return true;
+}
+
+
+bool EditorPanel::getInfoText(Glib::ustring &out)
+{
+    if (!ipc || !openThm) {
+        return false;
+    }
+    auto md = ipc->getInitialImage()->getMetaData();
+    auto *imgsrc = ipc->getInitialImage()->getImageSource();
+    if (!imgsrc) {
+        return false;
+    }
+    int sw = 0, sh = 0;
+    imgsrc->getFullSize(sw, sh);
+    ProcParams params;
+    ipc->getParams(&params);
+    out = Glib::ustring::compose("file: %1\n", fname);
+    out += Glib::ustring::compose("is_raw: %1\n",
+                                  openThm->getType() == FT_Raw ? "true" : "false");
+    out += Glib::ustring::compose("embedded_icc: %1\n",
+                                  imgsrc->hasEmbeddedICC() ? "true" : "false");
+    out += Glib::ustring::compose("resolved_input_trc: %1\n",
+                                  imgsrc->getResolvedInputTRC(params.icm));
+    out += Glib::ustring::compose("source_width: %1\nsource_height: %2\n", sw, sh);
+    out += Glib::ustring::compose("full_width: %1\nfull_height: %2\n",
+                                  ipc->getFullWidth(), ipc->getFullHeight());
+    if (md) {
+        out += Glib::ustring::compose("make: %1\nmodel: %2\nlens: %3\n",
+                                      md->getMake(), md->getModel(),
+                                      md->getLens());
+        out += Glib::ustring::compose(
+            "iso: %1\nf_number: %2\nfocal_length_mm: %3\nshutter_s: %4\n"
+            "exposure_compensation: %5\norientation: %6\n",
+            md->getISOSpeed(), md->getFNumber(), md->getFocalLen(),
+            md->getShutterSpeed(), md->getExpComp(), md->getOrientation());
+    }
+    return true;
+}
+
+bool EditorPanel::getParamsText(Glib::ustring &out)
+{
+    if (!ipc) {
+        return false;
+    }
+    ProcParams pp;
+    ipc->getParams(&pp);
+    art::engine::procparams::KeyFile kf;
+    if (pp.save(nullptr, kf, nullptr, "") != 0) {
+        return false;
+    }
+    out = kf.to_data();
+    return true;
+}
+
+
+namespace {
+
+class RemotePreview: public art::engine::DetailedCropListener {
+public:
+    RemotePreview(int cx, int cy, int cw, int ch, int skip):
+        cx_(cx), cy_(cy), cw_(cw), ch_(ch), skip_(skip), ready_(false),
+        w_(0), h_(0)
+    {
+    }
+
+    void getWindow(int &cx, int &cy, int &cw, int &ch, int &skip) override
+    {
+        cx = cx_;
+        cy = cy_;
+        cw = cw_;
+        ch = ch_;
+        skip = skip_;
+    }
+
+    void setDetailedCrop(art::engine::IImage8 *img,
+                         art::engine::IImage8 *imgtrue,
+                         const ColorManagementParams &cmp,
+                         const CropParams &cp, int cx, int cy, int cw, int ch,
+                         int skip) override
+    {
+        // called from a worker thread: copy the (non-shared) data
+        if (cx != cx_ || cy != cy_ || cw != cw_ || ch != ch_ ||
+            skip != skip_ || !imgtrue) {
+            return;
+        }
+        std::lock_guard<std::mutex> lck(mtx_);
+        w_ = imgtrue->getWidth();
+        h_ = imgtrue->getHeight();
+        data_.assign(imgtrue->getData(), imgtrue->getData() + 3 * w_ * h_);
+        ready_ = true;
+    }
+
+    bool take(std::vector<guint8> &data, int &w, int &h)
+    {
+        std::lock_guard<std::mutex> lck(mtx_);
+        if (!ready_) {
+            return false;
+        }
+        data.swap(data_);
+        w = w_;
+        h = h_;
+        return true;
+    }
+
+private:
+    int cx_, cy_, cw_, ch_, skip_;
+    std::mutex mtx_;
+    bool ready_;
+    int w_, h_;
+    std::vector<guint8> data_;
+};
+
+struct RemotePreviewJob {
+    std::shared_ptr<art::engine::StagedImageProcessor> ipc;
+    art::engine::DetailedCrop *crop;
+    std::unique_ptr<RemotePreview> listener;
+    Glib::ustring outfile;
+    double scale;
+    int skip;
+    int cw, ch;
+    int ticks;
+    std::function<void(bool, const Glib::ustring &, int, int)> done;
+
+    ~RemotePreviewJob()
+    {
+        crop->setListener(nullptr);
+        crop->destroy();
+    }
+};
+
+} // namespace
+
+
+void EditorPanel::renderPreview(
+    const Glib::ustring &outfile, double scale, int cx, int cy, int cw,
+    int ch, std::function<void(bool, const Glib::ustring &, int, int)> done)
+{
+    if (!isReadyForRemote()) {
+        done(false, "no image ready in the editor", 0, 0);
+        return;
+    }
+    const int fw = ipc->getFullWidth();
+    const int fh = ipc->getFullHeight();
+    if (cw <= 0 || ch <= 0) {
+        cx = cy = 0;
+        cw = fw;
+        ch = fh;
+    }
+    if (cx < 0 || cy < 0 || cx + cw > fw || cy + ch > fh) {
+        done(false, Glib::ustring::compose(
+                        "crop out of bounds (full image is %1x%2)", fw, fh), 0, 0);
+        return;
+    }
+    if (!(scale > 0)) {
+        done(false, "invalid scale", 0, 0);
+        return;
+    }
+
+    // the engine can only downscale by an integer factor: use the largest one
+    // not exceeding 1/scale, and resample the result to the exact size
+    const int skip = scale >= 1.0 ? 1 : std::max(1, int(std::floor(1.0 / scale)));
+
+    auto job = new RemotePreviewJob();
+    job->ipc = ipc; // keep the processor alive
+    job->crop = ipc->createCrop(nullptr, true);
+    job->crop->setSRGBOutput(true); // the preview is always sRGB
+    job->listener.reset(new RemotePreview(cx, cy, cw, ch, skip));
+    job->outfile = outfile;
+    job->scale = scale;
+    job->skip = skip;
+    job->cw = cw;
+    job->ch = ch;
+    job->ticks = 0;
+    job->done = std::move(done);
+
+    job->crop->setListener(job->listener.get());
+    if (job->crop->tryUpdate()) {
+        auto crop = job->crop;
+        auto i = ipc;
+        art::engine::ThreadPool::add_task(
+            art::engine::ThreadPool::Priority::HIGH,
+            [i, crop]() { crop->fullUpdate(); });
+    }
+
+    // poll for the result in the GUI thread
+    const auto poll = [](gpointer data) -> gboolean {
+        auto job = static_cast<RemotePreviewJob *>(data);
+        std::vector<guint8> buf;
+        int w = 0, h = 0;
+        if (!job->listener->take(buf, w, h)) {
+            if (++job->ticks < 1200) { // 60 s
+                return TRUE;
+            }
+            job->done(false, "timeout while rendering the preview", 0, 0);
+            delete job;
+            return FALSE;
+        }
+        bool ok = false;
+        Glib::ustring msg;
+        int ow = 0, oh = 0;
+        try {
+            auto pb = Gdk::Pixbuf::create_from_data(
+                buf.data(), Gdk::COLORSPACE_RGB, false, 8, w, h, 3 * w);
+            // the engine output covers cw/skip pixels; bring it to the
+            // requested scale
+            ow = std::max(1, int(std::lround(job->cw * job->scale)));
+            oh = std::max(1, int(std::lround(job->ch * job->scale)));
+            if (ow != w || oh != h) {
+                pb = pb->scale_simple(ow, oh, Gdk::INTERP_HYPER);
+            }
+            Glib::ustring ext = job->outfile.substr(job->outfile.rfind('.') == Glib::ustring::npos ? job->outfile.size() : job->outfile.rfind('.') + 1).lowercase();
+            const Glib::ustring type = (ext == "jpg" || ext == "jpeg") ? "jpeg" : "png";
+            pb->save(job->outfile, type);
+            ok = true;
+            msg = job->outfile;
+        } catch (Glib::Error &e) {
+            msg = e.what();
+        }
+        job->done(ok, msg, ow, oh);
+        delete job;
+        return FALSE;
+    };
+    gdk_threads_add_timeout(50, poll, job);
+}
+
+
 bool EditorPanel::can_open_now() const
 {
     if (!ipc) {
@@ -1161,8 +1482,6 @@ void EditorPanel::open(Thumbnail *tmb, art::engine::InitialImage *isrc)
     previewHandler = new PreviewHandler();
 
     this->isrc = isrc;
-    full_w_ = 0; // until the new processor reports the size
-    full_h_ = 0;
     ipc.reset(art::engine::StagedImageProcessor::create(isrc));
     ipc->setProgressListener(this);
     colorMgmtToolBar->updateProcessor();
@@ -1280,23 +1599,24 @@ void EditorPanel::close()
     openThm = nullptr;
 }
 
-void EditorPanel::saveProfile(bool async)
+bool EditorPanel::saveProfile(bool async)
 {
     if (!ipc || !openThm) {
-        return;
+        return false;
     }
 
     if (autosave_conn_.connected()) {
         autosave_conn_.disconnect();
     }
 
+    bool ok = false;
     // If the file was deleted, do not generate ghost entries
     if (Glib::file_test(fname, Glib::FILE_TEST_EXISTS)) {
         ProcParams params;
         ipc->getParams(&params);
 
         // Will update both the cached and sidecar files if necessary
-        openThm->saveProcParams(FullPartialProfile(params), EDITOR, async);
+        ok = openThm->saveProcParams(FullPartialProfile(params), EDITOR, async);
     }
 
     if (options.sidecar_autosave_interval > 0) {
@@ -1304,6 +1624,7 @@ void EditorPanel::saveProfile(bool async)
             sigc::mem_fun(*this, &EditorPanel::autosave),
             options.sidecar_autosave_interval * 60000);
     }
+    return ok;
 }
 
 Glib::ustring EditorPanel::getShortName()
@@ -1322,68 +1643,6 @@ Glib::ustring EditorPanel::getFileName()
     } else {
         return "";
     }
-}
-
-bool EditorPanel::getProfileText(std::string &arp, int &history_position)
-{
-    if (!ipc) {
-        return false;
-    }
-    art::engine::procparams::ProcParams pparams;
-    ipc->getParams(&pparams);
-    art::engine::procparams::KeyFile kf;
-    if (pparams.save(nullptr, kf) != 0) {
-        return false;
-    }
-    arp = kf.to_data();
-    history_position = history ? history->getPosition() : -1;
-    return true;
-}
-
-bool EditorPanel::canApply(const art::engine::procparams::PartialProfile &pp)
-{
-    if (!ipc) {
-        return false;
-    }
-    art::engine::procparams::ProcParams trial;
-    ipc->getParams(&trial);
-    return pp.applyTo(trial);
-}
-
-bool EditorPanel::applyPartialProfile(
-    const art::engine::procparams::PartialProfile &pp,
-    const Glib::ustring &label, int &history_position)
-{
-    if (!ipc || !profilep || !history) {
-        return false;
-    }
-    profilep->applyPartialProfile(pp, label);
-    history_position = history->getPosition();
-    return true;
-}
-
-bool EditorPanel::stepHistory(bool forward, int &history_position)
-{
-    if (!ipc || !history) {
-        return false;
-    }
-    if (forward) {
-        history->redo();
-    } else {
-        history->undo();
-    }
-    history_position = history->getPosition();
-    return true;
-}
-
-bool EditorPanel::getImageSize(int &w, int &h)
-{
-    if (!ipc) {
-        return false;
-    }
-    w = full_w_;
-    h = full_h_;
-    return w > 0 && h > 0;
 }
 
 art::engine::SpotStatus
@@ -2120,7 +2379,8 @@ bool EditorPanel::idle_imageSaved(ProgressConnector<int> *pc,
 
 BatchQueueEntry *EditorPanel::createBatchQueueEntry(
     bool fast_export, bool use_batch_queue_profile,
-    const art::engine::procparams::PartialProfile *export_profile)
+    const art::engine::procparams::PartialProfile *export_profile,
+    int fast_size)
 {
     art::engine::procparams::ProcParams pparams;
     ipc->getParams(&pparams);
@@ -2131,7 +2391,7 @@ BatchQueueEntry *EditorPanel::createBatchQueueEntry(
     // (openThm->getFileName (), openThm->getType() == FT_Raw, pparams);
     art::engine::ProcessingJob *job = create_processing_job(
         openThm->getFileName(), openThm->getType() == FT_Raw, pparams,
-        fast_export);
+        fast_export, fast_size);
     static_cast<art::engine::ProcessingJobImpl *>(job)->use_batch_profile =
         use_batch_queue_profile;
     int fullW = 0, fullH = 0;
@@ -2143,15 +2403,6 @@ BatchQueueEntry *EditorPanel::createBatchQueueEntry(
     int prevw = int((size_t)fullW * (size_t)prevh / (size_t)fullH);
     return new BatchQueueEntry(job, pparams, openThm->getFileName(), prevw,
                                prevh, openThm);
-}
-
-BatchQueueEntry *EditorPanel::makeQueueEntry(
-    const art::engine::procparams::PartialProfile *export_profile)
-{
-    if (!ipc || !openThm) {
-        return nullptr;
-    }
-    return createBatchQueueEntry(false, true, export_profile);
 }
 
 void EditorPanel::saveAsPressed(GdkEventButton *event)
@@ -2334,14 +2585,6 @@ void EditorPanel::do_send_to_gimp(bool fast_export)
                    openThm->getFileName()));
     saveimgas->set_sensitive(false);
     sendtogimp->set_sensitive(false);
-}
-
-Glib::RefPtr<Gdk::Pixbuf> EditorPanel::getPreviewImage(int max_size)
-{
-    if (!ipc || !previewHandler) {
-        return Glib::RefPtr<Gdk::Pixbuf>();
-    }
-    return previewHandler->getPreviewImage(max_size);
 }
 
 bool EditorPanel::saveImmediately(const Glib::ustring &filename,
@@ -2919,8 +3162,6 @@ bool EditorPanel::autosave()
 
 void EditorPanel::sizeChanged(int w, int h, int ow, int oh)
 {
-    full_w_ = w;
-    full_h_ = h;
     if (ipc) {
         idle_register.add([this]() -> bool {
             if (ipc) {

@@ -26,6 +26,7 @@
 #include "iccstore.h"
 #include "imagesource.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "pipelineprofile.h"
 #include "metadata.h"
 #include "mytime.h"
@@ -52,7 +53,7 @@ public:
           // internal state
           ii(nullptr), imgsrc(nullptr), fw(0), fh(0), scale_factor(1.0), tr(0),
           pp(0, 0, 0, 0, 0), dnstore(), pipeline_scale(1.0), stop(false),
-          crop_region(false)
+          crop_region(false), export_audit(pjob ? pjob->exportAuditOut() : nullptr)
     {
     }
 
@@ -75,7 +76,8 @@ public:
 
     Imagefloat *operator()()
     {
-        if (!job->fast || stats_req) {
+        if (!job->fast || stats_req ||
+            job->renderIntent() == RenderIntent::SCENE_LINEAR) {
             return normal_pipeline();
         } else {
             return fast_pipeline();
@@ -91,6 +93,10 @@ private:
 
         if (!stage_init(false)) {
             return nullptr;
+        }
+
+        if (job->renderIntent() == RenderIntent::SCENE_LINEAR) {
+            return stage_scene_linear();
         }
 
         if (!stage_denoise()) {
@@ -148,7 +154,25 @@ private:
             }
         }
 
-        procparams::ProcParams &params = job->pparams;
+        resolveEffectiveProcParams(job->pparams, effectiveParams,
+                                   &suppressedTools);
+        procparams::ProcParams &params = effectiveParams;
+
+        if (export_audit) {
+            *export_audit = ExportAuditInfo();
+            export_audit->renderIntent =
+                (job->renderIntent() == RenderIntent::SCENE_LINEAR)
+                    ? "scene_linear"
+                    : "display";
+            export_audit->requestedDrt =
+                params.printProjection.enabled
+                    ? PrintProjectionParams::targetToString(
+                          params.printProjection.target)
+                    : std::string("legacy");
+            export_audit->workingProfile = params.icm.workingProfile.raw();
+            export_audit->suppressedTools = suppressedTools;
+            export_audit->outputProfile = params.icm.outputProfile.raw();
+        }
 
         // acquire image from imagesource
         imgsrc = ii->getImageSource();
@@ -169,6 +193,41 @@ private:
         if (sample_req &&
             checkSpots(fw, fh, *sample_req, *sample_res) !=
                 SpotStatus::OK) {
+            return false;
+        }
+
+        if (stats_req &&
+            (stats_req->stage == SpotStage::PROJECTION_INPUT ||
+             stats_req->stage == SpotStage::PROJECTED) &&
+            !params.printProjection.enabled) {
+            if (stats_res) {
+                stats_res->error =
+                    "stage_unavailable: printProjection must be enabled for "
+                    "projection_input or projected stage-stats";
+            }
+            if (!job->initialImage) {
+                ii->decreaseRef();
+            }
+            return false;
+        }
+
+        if (job->renderIntent() == RenderIntent::SCENE_LINEAR &&
+            params.icm.outputProfile !=
+                ColorManagementParams::NoProfileString) {
+            const std::string msg =
+                "unsupported_intent: scene_linear export requires output "
+                "profile (none)";
+            std::cerr << msg << "\n";
+            if (export_audit) {
+                export_audit->errorCode = "unsupported_intent";
+                export_audit->errorMessage = msg;
+            }
+            errorCode = 1;
+            if (!job->initialImage) {
+                ii->decreaseRef();
+            }
+            delete job;
+            job = nullptr;
             return false;
         }
 
@@ -210,6 +269,8 @@ private:
         ipf_p.reset(new ImProcFunctions(&params, true));
         ImProcFunctions &ipf = *(ipf_p.get());
         ipf.setPipeline(ImProcFunctions::Pipeline::OUTPUT);
+        ipf.resetPrintProjectionState();
+        ipf.setPrintProjectionAccessPolicy(job->printStockAccessPolicy());
         scale_factor = 1.0;
         if (is_fast) {
             int imw, imh;
@@ -319,9 +380,15 @@ private:
         } else {
             img = new Imagefloat(fw, fh);
         }
+        const bool rawFilmInput =
+            imgsrc->isRAW() && params.filmNegative.enabled &&
+            params.filmNegative.colorSpace ==
+                FilmNegativeParams::ColorSpace::INPUT;
+        const ColorTemp getImageWB = rawFilmInput ? ColorTemp() : currWB;
         {
             ART_PROFILE_SCOPE("raw:getImage");
-            imgsrc->getImage(currWB, tr, img, pp, params.exposure, params.raw);
+            imgsrc->getImage(getImageWB, tr, img, pp, params.exposure,
+                             params.raw);
         }
         img->assignColorSpace(params.icm.workingProfile);
 
@@ -360,6 +427,16 @@ private:
         return true;
     }
 
+    // last line of defence against NaN/Inf: report which stage let them in
+    void sanitize(const char *where)
+    {
+        const size_t bad = img->sanitize();
+        if (bad && settings->verbose) {
+            printf("WARNING: replaced %zu NaN samples after %s\n", bad,
+                   where);
+        }
+    }
+
     // Failure after stage_init: release everything we own, including the
     // job (processImage() always consumes it). Always returns false.
     bool fail()
@@ -379,19 +456,65 @@ private:
         return false;
     }
 
-    // last line of defence against NaN/Inf: report which stage let them in
-    void sanitize(const char *where)
+    // Shared converted-stage operation (P2 #18): input colour conversion +
+    // optional Film Negative inversion + NaN sanitization, shared by
+    // stage_denoise() and stage_scene_linear() so the two never diverge.
+    bool run_converted_stage(std::vector<uint8_t> *floorHitMaskOut = nullptr)
     {
-        const size_t bad = img->sanitize();
-        if (bad && settings->verbose) {
-            printf("WARNING: replaced %zu NaN samples after %s\n", bad,
-                   where);
+        procparams::ProcParams &params = effectiveParams;
+        ImProcFunctions &ipf = *(ipf_p.get());
+
+        if (!params.filmNegative.enabled) {
+            ART_PROFILE_SCOPE("input-profile");
+            imgsrc->convertColorSpace(img, params.icm, currWB);
+        } else if (params.filmNegative.colorSpace ==
+                   FilmNegativeParams::ColorSpace::WORKING) {
+            {
+                ART_PROFILE_SCOPE("input-profile");
+                imgsrc->convertColorSpace(img, params.icm, currWB);
+            }
+            ipf.filmNegativeProcess(img, img, params.filmNegative, params.raw,
+                                    imgsrc, currWB, floorHitMaskOut);
+            if (ipf.filmNegativeContractFailed()) {
+                const std::string msg =
+                    "the film negative conversion failed (see the message above)";
+                if (stats_res) {
+                    stats_res->error = msg;
+                }
+                if (export_audit) {
+                    export_audit->errorCode = "film_negative_failed";
+                    export_audit->errorMessage = msg;
+                }
+                return fail();
+            }
+        } else { // INPUT: linearize TRC only (non-RAW) or linear sensor RGB (RAW);
+                 // never push the inverted positive back through the input ICC TRC!
+            if (!imgsrc->isRAW()) {
+                ART_PROFILE_SCOPE("input-trc");
+                imgsrc->linearizeInputTRC(img, params.icm);
+            }
+            ipf.filmNegativeProcess(img, img, params.filmNegative, params.raw,
+                                    imgsrc, currWB, floorHitMaskOut);
+            if (ipf.filmNegativeContractFailed()) {
+                const std::string msg =
+                    "the film negative conversion failed (see the message above)";
+                if (stats_res) {
+                    stats_res->error = msg;
+                }
+                if (export_audit) {
+                    export_audit->errorCode = "film_negative_failed";
+                    export_audit->errorMessage = msg;
+                }
+                return fail();
+            }
         }
+        sanitize("input");
+        return true;
     }
 
     bool stage_denoise()
     {
-        procparams::ProcParams &params = job->pparams;
+        procparams::ProcParams &params = effectiveParams;
         ImProcFunctions &ipf = *(ipf_p.get());
 
         if (params.filmNegative.enabled && params.vignetting.enabled &&
@@ -401,41 +524,16 @@ private:
                       << std::endl;
         }
 
-        bool converted = false;
-        if (params.filmNegative.colorSpace !=
-            FilmNegativeParams::ColorSpace::INPUT) {
-            {
-                ART_PROFILE_SCOPE("input-profile");
-                imgsrc->convertColorSpace(img, params.icm, currWB);
-            }
-            converted = true;
+        std::vector<uint8_t> floorHitMask;
+        if (!run_converted_stage(stats_req ? &floorHitMask : nullptr)) {
+            return false;
         }
 
-        if (params.filmNegative.enabled) {
-            FilmNegativeParams copy = params.filmNegative;
-            ipf.filmNegativeProcess(img, img, copy, params.raw, imgsrc, currWB);
-            if (ipf.filmNegativeContractFailed()) {
-                if (stats_res) {
-                    stats_res->error = "the film negative conversion failed "
-                                       "(see the message above)";
-                }
-                return fail();
-            }
-        }
-
-        if (!converted) {
-            {
-                ART_PROFILE_SCOPE("input-profile");
-                imgsrc->convertColorSpace(img, params.icm, currWB);
-            }
-        }
-
-        sanitize("input");
-
-        if (stats_req) {
+        if (stats_req && stats_req->stage == SpotStage::CONVERTED) {
             // the CONVERTED tap: nothing of the pipeline after this runs
-            filmStageStats(img, params, *stats_req, *stats_res);
-            ipf_p.reset(); // it points into job->pparams
+            filmStageStats(img, params, *stats_req, *stats_res,
+                           floorHitMask.empty() ? nullptr : &floorHitMask);
+            ipf_p.reset(); // it points into effectiveParams
             delete img;
             img = nullptr;
             if (!job->initialImage) {
@@ -450,9 +548,74 @@ private:
         return true;
     }
 
+    // Explicit scene_linear export intent (Section 1.3):
+    // full-resolution converted linear working RGB before denoise/DRT/display trims,
+    // with optional crop in that coordinate system, signed and unbounded.
+    Imagefloat *stage_scene_linear()
+    {
+        procparams::ProcParams &params = effectiveParams;
+
+        if (!run_converted_stage(nullptr)) {
+            return nullptr;
+        }
+        img->setMode(Imagefloat::Mode::RGB, true);
+
+        if (params.crop.enabled && !crop_region) {
+            const int iw = img->getWidth();
+            const int ih = img->getHeight();
+            const int cx = std::max(0, std::min(params.crop.x, iw - 1));
+            const int cy = std::max(0, std::min(params.crop.y, ih - 1));
+            const int cw = std::max(1, std::min(params.crop.w, iw - cx));
+            const int ch = std::max(1, std::min(params.crop.h, ih - cy));
+            Imagefloat *cropped = new Imagefloat(cw, ch, img);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+            for (int row = 0; row < ch; ++row) {
+                for (int col = 0; col < cw; ++col) {
+                    cropped->r(row, col) = img->r(row + cy, col + cx);
+                    cropped->g(row, col) = img->g(row + cy, col + cx);
+                    cropped->b(row, col) = img->b(row + cy, col + cx);
+                }
+            }
+            delete img;
+            img = cropped;
+        }
+
+        Imagefloat *readyImg = img;
+        img = nullptr;
+
+        // Attach linear working ICC profile without converting pixels
+        cmsHPROFILE wp =
+            ICCStore::getInstance()->workingSpace(params.icm.workingProfile);
+        if (wp) {
+            ProfileContent wpc(wp);
+            readyImg->setOutputProfile(wpc.getData().c_str(),
+                                       wpc.getData().size());
+        } else {
+            readyImg->setOutputProfile(nullptr, 0);
+        }
+
+        if (export_audit) {
+            export_audit->effectiveDrt = "none";
+            export_audit->gamutCompressorActive = false;
+            export_audit->gamutCompressed = false;
+            export_audit->gamutAffectedFrac = 0.0;
+            export_audit->gamutPath = "scene_linear";
+        }
+
+        ipf_p.reset();
+        if (!job->initialImage) {
+            ii->decreaseRef();
+        }
+        delete job;
+        job = nullptr;
+        return readyImg;
+    }
+
     void stage_transform()
     {
-        procparams::ProcParams &params = job->pparams;
+        procparams::ProcParams &params = effectiveParams;
         ImProcFunctions &ipf = *(ipf_p.get());
 
         sanitize("denoise");
@@ -491,7 +654,7 @@ private:
 
     Imagefloat *stage_finish(bool is_fast)
     {
-        procparams::ProcParams &params = job->pparams;
+        procparams::ProcParams &params = effectiveParams;
         ImProcFunctions &ipf = *(ipf_p.get());
 
         int cx = 0, cy = 0, cw = img->getWidth(), ch = img->getHeight();
@@ -538,7 +701,132 @@ private:
         }
 
         stop = stop || ipf.process(ImProcFunctions::Stage::STAGE_2, img);
+
+        if (stats_req &&
+            (stats_req->stage == SpotStage::PROJECTION_INPUT ||
+             stats_req->stage == SpotStage::PROJECTED)) {
+            if (stop) {
+                if (stats_res) {
+                    stats_res->error =
+                        "stage_unavailable: pipeline stopped for mask "
+                        "visualization before printProjection";
+                }
+                fail();
+                return nullptr;
+            }
+            const int s3Begin =
+                ImProcFunctions::stageBegin(ImProcFunctions::Stage::STAGE_3);
+            const int projIdx = ImProcFunctions::stepIndex("printProjection");
+            if (projIdx < 0) {
+                if (stats_res) {
+                    stats_res->error =
+                        "stage_unavailable: printProjection step not found";
+                }
+                fail();
+                return nullptr;
+            }
+            ImProcFunctions::StopState st;
+            st.stage = int(ImProcFunctions::Stage::STAGE_2);
+            if (ipf.processSteps(s3Begin, projIdx, img, st) || st.any()) {
+                if (stats_res) {
+                    stats_res->error =
+                        "stage_unavailable: pipeline stopped for mask "
+                        "visualization before printProjection";
+                }
+                fail();
+                return nullptr;
+            }
+            PrintProjectionMetrics pmetrics;
+            const PrintStockAccessPolicy *accessPolicy =
+                job->printStockAccessPolicy();
+            if (stats_req->stage == SpotStage::PROJECTION_INPUT) {
+                PrintProjectionError resolveErr;
+                if (!resolvePrintProjectionInfo(params.printProjection,
+                                                pmetrics, resolveErr,
+                                                accessPolicy)) {
+                    if (stats_res) {
+                        stats_res->error = resolveErr.full();
+                    }
+                    fail();
+                    return nullptr;
+                }
+            } else {
+                // P1 #7: Compute the exact half-open region [rx0, rx1) x
+                // [ry0, ry1) before printProjection so full-resolution rail /
+                // density / negative-virtual counters are accumulated strictly
+                // inside the requested region.
+                PrintProjectionRegion metricsReg;
+                const int iw = img->getWidth();
+                const int ih = img->getHeight();
+                if (stats_req->hasRegion && iw > 0 && ih > 0 &&
+                    std::isfinite(stats_req->x0) &&
+                    std::isfinite(stats_req->y0) &&
+                    std::isfinite(stats_req->x1) &&
+                    std::isfinite(stats_req->y1) && stats_req->x0 >= 0 &&
+                    stats_req->y0 >= 0 && stats_req->x1 <= 1 &&
+                    stats_req->y1 <= 1 && stats_req->x0 < stats_req->x1 &&
+                    stats_req->y0 < stats_req->y1) {
+                    metricsReg.x0 = std::max(
+                        0, std::min(iw - 1, static_cast<int>(std::floor(
+                                                stats_req->x0 * iw))));
+                    metricsReg.y0 = std::max(
+                        0, std::min(ih - 1, static_cast<int>(std::floor(
+                                                stats_req->y0 * ih))));
+                    metricsReg.x1 = std::max(
+                        metricsReg.x0 + 1,
+                        std::min(iw, static_cast<int>(
+                                         std::ceil(stats_req->x1 * iw))));
+                    metricsReg.y1 = std::max(
+                        metricsReg.y0 + 1,
+                        std::min(ih, static_cast<int>(
+                                         std::ceil(stats_req->y1 * ih))));
+                } else if (iw > 0 && ih > 0) {
+                    metricsReg.x0 = 0;
+                    metricsReg.y0 = 0;
+                    metricsReg.x1 = iw;
+                    metricsReg.y1 = ih;
+                }
+                ipf.setPrintProjectionMetricsOut(&pmetrics);
+                ipf.setPrintProjectionRegion(metricsReg);
+                ipf.processSteps(projIdx, projIdx + 1, img, st);
+                ipf.setPrintProjectionMetricsOut(nullptr);
+                ipf.clearPrintProjectionRegion();
+                if (ipf.printProjectionFailed()) {
+                    if (stats_res) {
+                        stats_res->error = ipf.printProjectionError();
+                    }
+                    fail();
+                    return nullptr;
+                }
+            }
+            projectionStageStats(img, params, *stats_req, *stats_res,
+                                 &pmetrics, suppressedTools);
+            ipf_p.reset();
+            delete img;
+            img = nullptr;
+            if (!job->initialImage) {
+                ii->decreaseRef();
+            }
+            return nullptr; // caller still owns job
+        }
+
+        PrintProjectionMetrics exportMetrics;
+        if (export_audit && params.printProjection.enabled) {
+            ipf.setPrintProjectionMetricsOut(&exportMetrics);
+        }
         stop = stop || ipf.process(ImProcFunctions::Stage::STAGE_3, img);
+        ipf.setPrintProjectionMetricsOut(nullptr);
+        if (ipf.printProjectionFailed()) {
+            if (export_audit) {
+                export_audit->errorCode =
+                    ipf.printProjectionErrorCode().empty()
+                        ? std::string("invalid_projection")
+                        : ipf.printProjectionErrorCode();
+                export_audit->errorMessage = ipf.printProjectionError();
+            }
+            fail();
+            return nullptr;
+        }
 
         if (pl) {
             pl->setProgress(0.60);
@@ -568,6 +856,49 @@ private:
 
         ART_PROFILE_SCOPE("rgb2out");
         Imagefloat *readyImg = ipf.rgb2out(img, params.icm);
+        if (!readyImg || ipf.printProjectionFailed()) {
+            if (export_audit && ipf.printProjectionFailed()) {
+                export_audit->errorCode =
+                    ipf.printProjectionErrorCode().empty()
+                        ? std::string("invalid_projection")
+                        : ipf.printProjectionErrorCode();
+                export_audit->errorMessage = ipf.printProjectionError();
+            }
+            delete readyImg;
+            fail();
+            return nullptr;
+        }
+
+        if (export_audit) {
+            if (ipf.printProjectionApplied()) {
+                export_audit->effectiveDrt = exportMetrics.effectiveDrt;
+                export_audit->actualView = exportMetrics.actualView;
+                export_audit->stockSha256 = exportMetrics.stockSha256;
+                export_audit->standardsSha256 = exportMetrics.standardsSha256;
+                export_audit->modelType = exportMetrics.modelType;
+                export_audit->quality = exportMetrics.quality;
+                export_audit->gamutCompressorActive =
+                    ipf.printProjectionGamutCompressorActive();
+                export_audit->gamutCompressed =
+                    ipf.printProjectionGamutCompressed();
+                export_audit->gamutAffectedFrac =
+                    ipf.printProjectionGamutAffectedFrac();
+                export_audit->gamutPath = ipf.printProjectionGamutPath();
+            } else {
+                export_audit->effectiveDrt =
+                    stop ? "diagnostic_stopped" : "legacy";
+                export_audit->actualView.clear();
+                export_audit->stockSha256.clear();
+                export_audit->standardsSha256.clear();
+                export_audit->modelType.clear();
+                export_audit->quality.clear();
+                export_audit->gamutCompressorActive = false;
+                export_audit->gamutCompressed = false;
+                export_audit->gamutAffectedFrac = 0.0;
+                export_audit->gamutPath =
+                    stop ? "diagnostic_stopped" : "legacy";
+            }
+        }
 
         if (settings->verbose) {
             printf("Output profile_: \"%s\"\n",
@@ -638,11 +969,17 @@ private:
             }
         } else if (params.icm.outputProfile ==
                    ColorManagementParams::NoProfileString) {
-            cmsHPROFILE wp = ICCStore::getInstance()->workingSpace(
-                params.icm.workingProfile);
-            ProfileContent wpc(wp);
-            readyImg->setOutputProfile(wpc.getData().c_str(),
-                                       wpc.getData().size());
+            if (ipf.printProjectionApplied()) {
+                // Design §1.3 / P2 #14: with (none) output profile and active
+                // print projection, leave display export untagged.
+                readyImg->setOutputProfile(nullptr, 0);
+            } else {
+                cmsHPROFILE wp = ICCStore::getInstance()->workingSpace(
+                    params.icm.workingProfile);
+                ProfileContent wpc(wp);
+                readyImg->setOutputProfile(wpc.getData().c_str(),
+                                           wpc.getData().size());
+            }
         } else {
             // No ICM
             readyImg->setOutputProfile(nullptr, 0);
@@ -663,7 +1000,7 @@ private:
 
     void stage_early_resize()
     {
-        procparams::ProcParams &params = job->pparams;
+        procparams::ProcParams &params = effectiveParams;
         ImProcFunctions &ipf = *(ipf_p.get());
 
         if (scale_factor == 1.f) {
@@ -709,10 +1046,11 @@ private:
     // the full frame is needed.
     bool setup_crop_region(bool is_fast)
     {
-        const procparams::ProcParams &params = job->pparams;
+        const procparams::ProcParams &params = effectiveParams;
         ImProcFunctions &ipf = *(ipf_p.get());
 
-        if (!params.crop.enabled || is_fast || ipf.stage0NeedsFullImage()) {
+        if (!params.crop.enabled || is_fast || ipf.stage0NeedsFullImage() ||
+            stats_req || job->renderIntent() == RenderIntent::SCENE_LINEAR) {
             return false;
         }
         // Not crop-local: denoise would change near the edges of the region,
@@ -783,7 +1121,7 @@ private:
 
     void adjust_procparams(double scale_factor)
     {
-        procparams::ProcParams &params = job->pparams;
+        procparams::ProcParams &params = effectiveParams;
         procparams::ProcParams defaultparams;
 
         ImProcFunctions &ipf = *(ipf_p.get());
@@ -810,6 +1148,8 @@ private:
     bool flush;
 
     // internal state
+    procparams::ProcParams effectiveParams;
+    std::vector<std::string> suppressedTools;
     std::unique_ptr<ImProcFunctions> ipf_p;
     InitialImage *ii;
     ImageSource *imgsrc;
@@ -833,6 +1173,7 @@ private:
     SpotResult *sample_res = nullptr;
     const StageStatsRequest *stats_req = nullptr;
     StageStatsResult *stats_res = nullptr;
+    ExportAuditInfo *export_audit = nullptr;
 };
 
 } // namespace

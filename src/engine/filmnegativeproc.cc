@@ -19,66 +19,82 @@
  */
 #include <algorithm>
 #include <array>
-#include <limits>
-
 #include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <locale>
 #include <sstream>
+#include <vector>
 
+#include <glib.h>
+#include <glib/gstdio.h>
+#include <glibmm/fileutils.h>
+
+#include "color.h"
+#include "coord.h"
+#include "iccstore.h"
+#include "image8.h"
 #include "imagefloat.h"
+#include "imageio.h"
 #include "improccoordinator.h"
 #include "improcfun.h"
-#include "rawimage.h"
-#include "rawimagesource.h"
-
-#include "coord.h"
+#include "ipprintprojection.h"
+#include "linalgebra.h"
 #include "opthelper.h"
 #include "pixelsmap.h"
 #include "procparams.h"
+#include "rawimage.h"
+#include "rawimagesource.h"
 #include "rt_algo.h"
+#include "rt_math.h"
 #include "rtengine.h"
-#include "rtthumbnail.h"
 #include "settings.h"
 #include "sleef.h"
-// #define BENCHMARK
-// #include "StopWatch.h"
-#include "color.h"
-#include "iccstore.h"
-#include "rt_math.h"
 #include "../utils/multilangmgr.h"
-#include "imageio.h"
-#include "image8.h"
-#include "linalgebra.h"
+#if defined(WIN32) || defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef NOGDI
+#    define NOGDI
+#  endif
+#  include <windows.h>
+#else
+#  include <cerrno>
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
 
 namespace art { namespace engine {
 
-
-
 extern const Settings *settings;
 
-
 namespace {
-using art::engine::CLIP;
 using art::engine::Color;
 using art::engine::ColorTemp;
 using art::engine::Coord2D;
-using art::engine::findMinMaxPercentile;
 using art::engine::ICCStore;
 using art::engine::Imagefloat;
 using art::engine::ImageSource;
-using art::engine::MAXVALF;
 using art::engine::settings;
 using art::engine::TMatrix;
 using art::engine::procparams::ColorManagementParams;
 using art::engine::procparams::FilmNegativeParams;
 using art::engine::procparams::RAWParams;
-using RGB = art::engine::procparams::FilmNegativeParams::RGB;
+
+struct SpotRGB {
+    float r;
+    float g;
+    float b;
+};
 
 Coord2D translateCoord(art::engine::ImProcFunctions &ipf, int fw, int fh, int x,
                        int y)
 {
-
     const std::vector<Coord2D> points = {Coord2D(x, y)};
 
     std::vector<Coord2D> red;
@@ -91,8 +107,9 @@ Coord2D translateCoord(art::engine::ImProcFunctions &ipf, int fw, int fh, int x,
 
 void getSpotAvgMax(ImageSource *imgsrc, ColorTemp currWB,
                    const art::engine::procparams::ProcParams &params, Coord2D p,
-                   int tr, int spotSize, SpotSpace space, RGB &avg, RGB &max,
-                   art::engine::gpu::Context *ctx, RGB *sd = nullptr)
+                   int tr, int spotSize, SpotSpace space, SpotRGB &avg,
+                   SpotRGB &max, art::engine::gpu::Context *ctx,
+                   SpotRGB *sd = nullptr)
 {
     int x1 = MAX(0, (int)p.x - spotSize / 2);
     int y1 = MAX(0, (int)p.y - spotSize / 2);
@@ -104,57 +121,60 @@ void getSpotAvgMax(ImageSource *imgsrc, ColorTemp currWB,
     }
 
     art::engine::Imagefloat spotImg(spotSize, spotSize);
-    imgsrc->getImage(currWB, tr, &spotImg, pp, params.exposure, params.raw);
+    const ColorTemp readWB =
+        (space == SpotSpace::INPUT && imgsrc->isRAW()) ? ColorTemp() : currWB;
+    imgsrc->getImage(readWB, tr, &spotImg, pp, params.exposure, params.raw);
 
-    auto avgMax = [spotSize, &spotImg, sd](RGB &avg, RGB &max) -> void {
-        avg = {};
-        max = {};
+    auto avgMax = [spotSize, &spotImg, sd](SpotRGB &avgOut,
+                                           SpotRGB &maxOut) -> void {
+        avgOut = {};
+        maxOut = {};
         double sq[3] = {0.0, 0.0, 0.0};
 
         for (int i = 0; i < spotSize; ++i) {
             for (int j = 0; j < spotSize; ++j) {
-
                 float r = spotImg.r(i, j);
                 float g = spotImg.g(i, j);
                 float b = spotImg.b(i, j);
 
-                avg.r += r;
-                avg.g += g;
-                avg.b += b;
-                max.r = MAX(max.r, r);
-                max.g = MAX(max.g, g);
-                max.b = MAX(max.b, b);
+                avgOut.r += r;
+                avgOut.g += g;
+                avgOut.b += b;
+                maxOut.r = MAX(maxOut.r, r);
+                maxOut.g = MAX(maxOut.g, g);
+                maxOut.b = MAX(maxOut.b, b);
                 sq[0] += double(r) * r;
                 sq[1] += double(g) * g;
                 sq[2] += double(b) * b;
             }
         }
 
-        avg.r /= (spotSize * spotSize);
-        avg.g /= (spotSize * spotSize);
-        avg.b /= (spotSize * spotSize);
+        avgOut.r /= (spotSize * spotSize);
+        avgOut.g /= (spotSize * spotSize);
+        avgOut.b /= (spotSize * spotSize);
         if (sd) {
             // standard deviation of the pixels of the square (before the
             // clip of the average below)
             const double n = double(spotSize) * spotSize;
-            const float m[3] = {avg.r, avg.g, avg.b};
+            const float m[3] = {avgOut.r, avgOut.g, avgOut.b};
             float s[3];
             for (int c = 0; c < 3; ++c) {
-                s[c] = float(std::sqrt(std::max(0.0, sq[c] / n - double(m[c]) * m[c])));
+                s[c] = float(
+                    std::sqrt(std::max(0.0, sq[c] / n - double(m[c]) * m[c])));
             }
             *sd = {s[0], s[1], s[2]};
         }
     };
 
     if (space == SpotSpace::INPUT) {
+        if (!imgsrc->isRAW()) {
+            imgsrc->linearizeInputTRC(&spotImg, params.icm);
+        }
         avgMax(avg, max);
     } else {
         // Convert spot image to current working space
         imgsrc->convertColorSpace(&spotImg, params.icm, currWB);
-
         avgMax(avg, max);
-
-        // TODO handle custom color profile !
     }
 
     // Clip away zeroes or negative numbers, you never know
@@ -167,86 +187,17 @@ void getSpotAvgMax(ImageSource *imgsrc, ColorTemp currWB,
     }
 }
 
-void calcMedians(const art::engine::Imagefloat *input, int x1, int y1, int x2,
-                 int y2, float &rmed, float &gmed, float &bmed)
-{
-    using art::engine::findMinMaxPercentile;
-
-    // Channel vectors to calculate medians
-    std::vector<float> rv, gv, bv;
-
-    const int sz = (x2 - x1) * (y2 - y1);
-    rv.reserve(sz);
-    gv.reserve(sz);
-    bv.reserve(sz);
-
-    for (int ii = y1; ii < y2; ii++) {
-        for (int jj = x1; jj < x2; jj++) {
-            rv.push_back(input->r(ii, jj));
-            gv.push_back(input->g(ii, jj));
-            bv.push_back(input->b(ii, jj));
-        }
-    }
-
-    // Calculate channel medians of the specified area
-    findMinMaxPercentile(rv.data(), rv.size(), 0.5f, rmed, 0.5f, rmed, true);
-    findMinMaxPercentile(gv.data(), gv.size(), 0.5f, gmed, 0.5f, gmed, true);
-    findMinMaxPercentile(bv.data(), bv.size(), 0.5f, bmed, 0.5f, bmed, true);
-}
-
-RGB getMedians(const art::engine::Imagefloat *input, int borderPercent)
-{
-    float rmed, gmed, bmed;
-    // Cut 20% border from medians calculation. It will probably contain outlier
-    // values from the film holder, which will bias the median result.
-    const int bW = input->getWidth() * borderPercent / 100;
-    const int bH = input->getHeight() * borderPercent / 100;
-    calcMedians(input, bW, bH, input->getWidth() - bW, input->getHeight() - bH,
-                rmed, gmed, bmed);
-
-    if (settings->verbose) {
-        printf("Channel medians: R=%g, G=%g, B=%g\n", rmed, gmed, bmed);
-    }
-
-    return {rmed, gmed, bmed};
-}
-
-/*
-// TODO not needed for now
-void convertColorSpace(Imagefloat* input, const TMatrix &src2xyz, const TMatrix
-&xyz2dest)
-{
-
-#ifdef _OPENMP
-    #pragma omp parallel for
-#endif
-
-    for (int i = 0; i < input->getHeight(); i++) {
-        for (int j = 0; j < input->getWidth(); j++) {
-
-            float newr = input->r(i, j);
-            float newg = input->g(i, j);
-            float newb = input->b(i, j);
-
-            float x, y, z;
-            Color::rgbxyz (newr, newg, newb, x, y, z, src2xyz);
-            Color::xyz2rgb (x, y, z, newr, newg, newb, xyz2dest);
-
-            input->r(i, j) = newr;
-            input->g(i, j) = newg;
-            input->b(i, j) = newb;
-
-        }
-    }
-}
-*/
-
 enum class SourceTransfer { UNPROFILED_SCAN, RAW, PROFILED };
 
-SourceTransfer sourceTransfer(bool isRaw, const ColorManagementParams &icm)
+SourceTransfer sourceTransfer(bool isRaw, const ColorManagementParams &icm,
+                              const std::string &resolvedTRC)
 {
-    if (isRaw) {
+    if (isRaw || resolvedTRC == "raw_linear") {
         return SourceTransfer::RAW;
+    }
+    if (!resolvedTRC.empty()) {
+        return resolvedTRC == "none" ? SourceTransfer::UNPROFILED_SCAN
+                                     : SourceTransfer::PROFILED;
     }
     if (icm.inputProfile == ColorManagementParams::NoProfileString) {
         return SourceTransfer::UNPROFILED_SCAN;
@@ -295,8 +246,10 @@ bool activeDensityMatrix(const FilmNegativeParams &params,
     } else if (params.matrixPreset == Preset::CUSTOM) {
         coeffs = params.matrix;
     }
+    const double kMaxFloat =
+        static_cast<double>(std::numeric_limits<float>::max());
     for (int i = 0; i < 9; ++i) {
-        if (!std::isfinite(coeffs[i])) {
+        if (!std::isfinite(coeffs[i]) || std::fabs(coeffs[i]) > kMaxFloat) {
             filmNegError(pl, art::utils::M(
                                  "TP_FILMNEGATIVE_ERR_MATRIX_NONFINITE"));
             return false;
@@ -350,28 +303,150 @@ bool validFlare(const FilmNegativeParams &params, ProgressListener *pl)
     return ok;
 }
 
-// Standard Cineon decode of a normalized 10-bit code: 95 is linear zero,
-// 685 is referenceWhite (signed, so codes below 95 decode below zero).
-double decodeFilmCineon(double code, double referenceWhite)
-{
-    static const double b = std::pow(10.0, (95.0 - 685.0) / 300.0);
-    return referenceWhite * b *
-           std::expm1((1023.0 * code - 95.0) / 300.0 * std::log(10.0)) /
-           (1.0 - b);
-}
+// Monotonic piecewise-cubic Hermite interpolation (Fritsch-Carlson / Butland,
+// matching SciPy PchipInterpolator) with linear endpoint extrapolation.
+class PchipCurve {
+public:
+    bool active() const { return x_.size() >= 2; }
 
-// NamiColor 3.1 log-channel alignment (Wavechaser/HikariDragon, GPL-3.0).
-// https://github.com/Wavechaser/NamiColor/blob/main/NamiColor_dev/NamiColor_dev.c
-// ART retains its selected INPUT/WORKING basis and a linear pixel buffer.
+    bool init(const std::vector<double> &flatKnots)
+    {
+        x_.clear();
+        y_.clear();
+        m_.clear();
+        if (flatKnots.empty()) {
+            return true;
+        }
+        if (flatKnots.size() < 4 || (flatKnots.size() % 2) != 0) {
+            return false;
+        }
+        const size_t n = flatKnots.size() / 2;
+        x_.resize(n);
+        y_.resize(n);
+        m_.resize(n, 0.0);
+        for (size_t i = 0; i < n; ++i) {
+            const double xi = flatKnots[2 * i];
+            const double yi = flatKnots[2 * i + 1];
+            if (!std::isfinite(xi) || !std::isfinite(yi)) {
+                return false;
+            }
+            if (i > 0 && !(xi > x_[i - 1])) {
+                return false;
+            }
+            x_[i] = xi;
+            y_[i] = yi;
+        }
+
+        std::vector<double> h(n - 1);
+        std::vector<double> d(n - 1);
+        for (size_t k = 0; k < n - 1; ++k) {
+            h[k] = x_[k + 1] - x_[k];
+            if (!std::isfinite(h[k]) || !(h[k] > 0.0)) {
+                return false;
+            }
+            d[k] = (y_[k + 1] - y_[k]) / h[k];
+            if (!std::isfinite(d[k])) {
+                return false;
+            }
+        }
+
+        if (n == 2) {
+            m_[0] = m_[1] = d[0];
+            return std::isfinite(m_[0]);
+        }
+
+        auto sameSignNonZero = [](double a, double b) -> bool {
+            return (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0);
+        };
+
+        for (size_t k = 1; k < n - 1; ++k) {
+            if (!sameSignNonZero(d[k - 1], d[k])) {
+                m_[k] = 0.0;
+            } else {
+                const double w1 = 2.0 * h[k] + h[k - 1];
+                const double w2 = h[k] + 2.0 * h[k - 1];
+                const double denom = w1 / d[k - 1] + w2 / d[k];
+                if (!std::isfinite(w1) || !std::isfinite(w2) ||
+                    !std::isfinite(denom) || denom == 0.0) {
+                    return false;
+                }
+                m_[k] = (w1 + w2) / denom;
+            }
+        }
+
+        auto edgeSlope = [&sameSignNonZero](double h0, double h1, double d0,
+                                            double d1) -> double {
+            double s = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+            if (!sameSignNonZero(s, d0)) {
+                s = 0.0;
+            } else if (!sameSignNonZero(d0, d1) &&
+                       std::fabs(s) > std::fabs(3.0 * d0)) {
+                s = 3.0 * d0;
+            }
+            return s;
+        };
+
+        m_[0] = edgeSlope(h[0], h[1], d[0], d[1]);
+        m_[n - 1] = edgeSlope(h[n - 2], h[n - 3], d[n - 2], d[n - 3]);
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(m_[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    double eval(double xv) const
+    {
+        const size_t n = x_.size();
+        if (xv <= x_[0]) {
+            return y_[0] + m_[0] * (xv - x_[0]);
+        }
+        if (xv >= x_[n - 1]) {
+            return y_[n - 1] + m_[n - 1] * (xv - x_[n - 1]);
+        }
+        auto it = std::upper_bound(x_.begin(), x_.end(), xv);
+        size_t k = static_cast<size_t>(it - x_.begin()) - 1;
+        if (k >= n - 1) {
+            k = n - 2;
+        }
+        const double hk = x_[k + 1] - x_[k];
+        const double t = (xv - x_[k]) / hk;
+        const double t2 = t * t;
+        const double t3 = t2 * t;
+        const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        const double h10 = t3 - 2.0 * t2 + t;
+        const double h01 = -2.0 * t3 + 3.0 * t2;
+        const double h11 = t3 - t2;
+        return h00 * y_[k] + h10 * hk * m_[k] + h01 * y_[k + 1] +
+               h11 * hk * m_[k + 1];
+    }
+
+private:
+    std::vector<double> x_;
+    std::vector<double> y_;
+    std::vector<double> m_;
+};
+
+// NamiColor 3.1 log-channel alignment (Wavechaser/HikariDragon, GPL-3.0),
+// upgraded with per-channel PCHIP H&D sensitometric curves, open-domain /
+// luminance-preserving black modes, and scene-referred 3x3 colorimetric matrix.
 bool doProcessNamiColor(Imagefloat *input, Imagefloat *output,
-                       const FilmNegativeParams &params, SourceTransfer src,
-                       ProgressListener *pl, const float matrix[9])
+                        const FilmNegativeParams &params,
+                        const ColorManagementParams &icm, SourceTransfer src,
+                        ProgressListener *pl, const float matrix[9],
+                        std::vector<uint8_t> *floorHitMask)
 {
+    const bool negative =
+        params.filmType == FilmNegativeParams::FilmType::NEGATIVE;
     double denominator[3], shift[3];
     bool valid = std::isfinite(params.namicolorInputGain) &&
+                 (!negative || params.namicolorInputGain > 0.0) &&
                  std::isfinite(params.namicolorMasterGain) &&
                  std::isfinite(params.namicolorMasterShift) &&
                  std::isfinite(params.inputGamma) && params.inputGamma > 0.0 &&
+                 std::isfinite(params.transmissionFloor) &&
+                 params.transmissionFloor > 0.0 &&
                  std::isfinite(params.cineonReferenceWhite) &&
                  params.cineonReferenceWhite > 0.0;
     if (!validFlare(params, pl)) {
@@ -389,6 +464,13 @@ bool doProcessNamiColor(Imagefloat *input, Imagefloat *output,
                 std::isfinite(denominator[c]) && denominator[c] > 0.0 &&
                 std::isfinite(shift[c]);
     }
+    for (int i = 0; i < 9 && valid; ++i) {
+        valid = std::isfinite(params.colorMatrix[i]);
+    }
+    PchipCurve hdPchip[3];
+    for (int c = 0; c < 3 && valid; ++c) {
+        valid = hdPchip[c].init(params.hdCurve[c]);
+    }
     if (!valid) {
         filmNegError(pl, art::utils::M("TP_FILMNEGATIVE_ERR_NAMICOLOR_PARAMS"));
         leaveUnconverted(input, output);
@@ -397,6 +479,11 @@ bool doProcessNamiColor(Imagefloat *input, Imagefloat *output,
     double inverseDenominator[3];
     for (int c = 0; c < 3; ++c) {
         inverseDenominator[c] = 1.0 / denominator[c];
+        if (!std::isfinite(inverseDenominator[c])) {
+            filmNegError(pl, art::utils::M("TP_FILMNEGATIVE_ERR_NAMICOLOR_PARAMS"));
+            leaveUnconverted(input, output);
+            return false;
+        }
     }
     float inputGamma = 1.f;
     if (!resolveInputGamma(params, src, pl, inputGamma)) {
@@ -405,9 +492,15 @@ bool doProcessNamiColor(Imagefloat *input, Imagefloat *output,
     }
     input->syncCpu();
     output->syncCpuForWrite();
-    const bool negative =
-        params.filmType == FilmNegativeParams::FilmType::NEGATIVE;
-    // Legacy: q' = (q + a) / (1 + a), a = 93/1023 (q = 0 -> code 93).
+
+    const int height = input->getHeight();
+    const int width = input->getWidth();
+    if (floorHitMask) {
+        floorHitMask->assign(size_t(width) * height, 0);
+    }
+
+    // Legacy: q' = (q + a) / (1 + a), a = 93/1023 (q = 0 -> 85.25 codes,
+    //   since 1023 * (93/1023) / (1 + 93/1023) = 93 / (1116/1023) = 85.25).
     // CODE95: q' = lo + (1 - lo) q, lo = 95/1023 (q = 0 -> code 95).
     // Both map q = 1 to code 1023.
     const bool anchor95 =
@@ -418,6 +511,7 @@ bool doProcessNamiColor(Imagefloat *input, Imagefloat *output,
     const double inverseLiftScale = 1.0 / (1.0 + lift);
     const double fitLo =
         (params.namicolorFitBase && anchor95) ? 95.0 / 1023.0 : 0.0;
+
     bool applyMask = false;
     for (int i = 0; i < 9; ++i) {
         if (matrix[i] != (i % 4 == 0 ? 1.f : 0.f)) {
@@ -425,93 +519,240 @@ bool doProcessNamiColor(Imagefloat *input, Imagefloat *output,
             break;
         }
     }
+    bool applyColorMatrix = false;
+    for (int i = 0; i < 9; ++i) {
+        if (params.colorMatrix[i] != (i % 4 == 0 ? 1.0 : 0.0)) {
+            applyColorMatrix = true;
+            break;
+        }
+    }
+    const double cm[9] = {
+        params.colorMatrix[0], params.colorMatrix[1], params.colorMatrix[2],
+        params.colorMatrix[3], params.colorMatrix[4], params.colorMatrix[5],
+        params.colorMatrix[6], params.colorMatrix[7], params.colorMatrix[8]};
+
+    const bool hasHD[3] = {hdPchip[0].active(), hdPchip[1].active(),
+                           hdPchip[2].active()};
+
+    // Exact working-space linear luminance Y-row (normalized so sum == 1.0
+    // for exact zero at neutral Y == c0).
+    double lumW[3] = {0.2126729, 0.7151521, 0.0721750};
+    if (params.blackMode == FilmNegativeParams::BlackMode::LUMINANCE_BLACK) {
+        TMatrix ws =
+            ICCStore::getInstance()->workingSpaceMatrix(icm.workingProfile);
+        const double w0 = ws[1][0];
+        const double w1 = ws[1][1];
+        const double w2 = ws[1][2];
+        const double wsum = w0 + w1 + w2;
+        if (wsum > 0.0 && std::isfinite(wsum)) {
+            lumW[0] = w0 / wsum;
+            lumW[1] = w1 / wsum;
+            lumW[2] = 1.0 - lumW[0] - lumW[1];
+        }
+    }
+
+    constexpr double kCineonSpan = (685.0 - 95.0) / 300.0;
+    static const double kCineonB = std::pow(10.0, -kCineonSpan);
+    static const double kLn10 = std::log(10.0);
+    const double W = params.cineonReferenceWhite;
+    const double c0 = W * kCineonB / (1.0 - kCineonB);
     const double densityPivot = 0.7;
-    const double log16 = applyMask ? std::log10(16.0) : 0.0;
+    const double log16 = std::log10(16.0);
     const double tFloor = params.transmissionFloor;
+    const auto blackMode = params.blackMode;
+    const double kMaxFloat =
+        static_cast<double>(std::numeric_limits<float>::max());
+
     int nonFiniteCount = 0;
 #ifdef _OPENMP
     #pragma omp parallel for reduction(+:nonFiniteCount)
 #endif
-    for (int row = 0; row < input->getHeight(); ++row) {
+    for (int row = 0; row < height; ++row) {
         const float *in[3] = {input->r(row), input->g(row), input->b(row)};
         float *out[3] = {output->r(row), output->g(row), output->b(row)};
-        for (int col = 0; col < input->getWidth(); ++col) {
-            double centeredDensity[3];
+        uint8_t *maskRow =
+            floorHitMask ? (floorHitMask->data() + size_t(row) * width)
+                         : nullptr;
+        for (int col = 0; col < width; ++col) {
+            double t[3];
+            double D[3];
+            uint8_t floorBits = 0;
+            bool finite = true;
+            for (int c = 0; c < 3; ++c) {
+                double tc = static_cast<double>(in[c][col]) / 65535.0;
+                if (!std::isfinite(tc)) {
+                    finite = false;
+                    break;
+                }
+                if (inputGamma != 1.f) {
+                    tc = std::copysign(std::pow(std::fabs(tc), inputGamma), tc);
+                }
+                tc -= params.flare[c];
+                if (tc <= tFloor) {
+                    floorBits |= static_cast<uint8_t>(1u << c);
+                    tc = tFloor;
+                }
+                t[c] = tc;
+                D[c] = -std::log10(tc);
+            }
+            if (maskRow) {
+                maskRow[col] = floorBits;
+            }
+            if (!finite) {
+                ++nonFiniteCount;
+                continue;
+            }
+
+            double dAna[3];
             if (applyMask) {
-                bool finite = true;
+                const double cd0 = D[0] - densityPivot;
+                const double cd1 = D[1] - densityPivot;
+                const double cd2 = D[2] - densityPivot;
                 for (int c = 0; c < 3; ++c) {
-                    double t = static_cast<double>(in[c][col]) / 65535.0;
-                    if (!std::isfinite(t)) {
+                    const float *m = matrix + c * 3;
+                    dAna[c] = densityPivot + m[0] * cd0 + m[1] * cd1 +
+                              m[2] * cd2;
+                    if (!std::isfinite(dAna[c])) {
                         finite = false;
                         break;
                     }
-                    if (inputGamma != 1.f) {
-                        t = std::copysign(
-                            std::pow(std::fabs(t), inputGamma), t);
-                    }
-                    t -= params.flare[c];
-                    centeredDensity[c] =
-                        -std::log10(std::max(t, tFloor)) - densityPivot;
                 }
                 if (!finite) {
                     ++nonFiniteCount;
                     continue;
                 }
+            } else {
+                dAna[0] = D[0];
+                dAna[1] = D[1];
+                dAna[2] = D[2];
             }
+
+            double h[3];
             for (int c = 0; c < 3; ++c) {
-                double q;
-                if (applyMask) {
-                    const float *m = matrix + c * 3;
-                    const double d = densityPivot +
-                        m[0] * centeredDensity[0] +
-                        m[1] * centeredDensity[1] +
-                        m[2] * centeredDensity[2];
-                    q = negative
-                        ? 1.0 + params.namicolorInputGain * (d - log16)
-                        : 0.8 - params.namicolorInputGain * d;
+                if (hasHD[c]) {
+                    h[c] = (hdPchip[c].eval(dAna[c]) + shift[c]) *
+                           inverseDenominator[c];
                 } else {
-                    // Preserve the original arithmetic for identity masks.
-                    double transmission =
-                        static_cast<double>(in[c][col]) / 65535.0;
-                    if (!std::isfinite(transmission)) {
-                        ++nonFiniteCount;
-                        continue;
+                    double q;
+                    if (applyMask) {
+                        q = negative
+                                ? 1.0 + params.namicolorInputGain *
+                                            (dAna[c] - log16)
+                                : 0.8 - params.namicolorInputGain * dAna[c];
+                    } else {
+                        q = negative
+                                ? 1.0 - params.namicolorInputGain *
+                                            std::log10(16.0 * t[c])
+                                : 0.8 + params.namicolorInputGain *
+                                            std::log10(t[c]);
                     }
-                    if (inputGamma != 1.f) {
-                        transmission = std::copysign(
-                            std::pow(std::fabs(transmission), inputGamma),
-                            transmission);
+                    q = (q + shift[c]) * inverseDenominator[c];
+                    if (fitLo != 0.0) {
+                        q = fitLo + (1.0 - fitLo) * q;
+                    } else if (lift != 0.0) {
+                        q = (q + lift) * inverseLiftScale;
                     }
-                    transmission -= params.flare[c];
-                    transmission = std::max(transmission, tFloor);
-                    q = negative
-                        ? 1.0 - params.namicolorInputGain *
-                                    std::log10(16.0 * transmission)
-                        : 0.8 + params.namicolorInputGain *
-                                    std::log10(transmission);
+                    h[c] = (1023.0 * q - 685.0) / 300.0;
                 }
-                q = (q + shift[c]) * inverseDenominator[c];
-                if (fitLo != 0.0) {
-                    q = fitLo + (1.0 - fitLo) * q;
-                } else {
-                    q = (q + lift) * inverseLiftScale;
+                if (!std::isfinite(h[c])) {
+                    finite = false;
+                    break;
                 }
-                if (!std::isfinite(q)) {
-                    ++nonFiniteCount;
-                    continue;
-                }
-                const float linear = static_cast<float>(
-                    decodeFilmCineon(q, params.cineonReferenceWhite) * 65535.0);
-                if (!std::isfinite(linear)) {
-                    ++nonFiniteCount;
-                    continue;
-                }
-                out[c][col] = linear;
             }
+            if (!finite) {
+                ++nonFiniteCount;
+                continue;
+            }
+
+            double eFilm[3];
+            if (blackMode == FilmNegativeParams::BlackMode::OPEN_LINEAR) {
+                for (int c = 0; c < 3; ++c) {
+                    eFilm[c] = W * std::pow(10.0, h[c]);
+                    if (!std::isfinite(eFilm[c])) {
+                        finite = false;
+                        break;
+                    }
+                }
+            } else if (blackMode ==
+                       FilmNegativeParams::BlackMode::LUMINANCE_BLACK) {
+                double ex[3];
+                double eLifted[3];
+                for (int c = 0; c < 3; ++c) {
+                    ex[c] = std::expm1((h[c] + kCineonSpan) * kLn10);
+                    eLifted[c] = c0 * (1.0 + ex[c]);
+                    if (!std::isfinite(ex[c]) || !std::isfinite(eLifted[c])) {
+                        finite = false;
+                        break;
+                    }
+                }
+                if (finite) {
+                    const double yMinusC0 =
+                        c0 * (lumW[0] * ex[0] + lumW[1] * ex[1] +
+                              lumW[2] * ex[2]);
+                    const double Y = c0 + yMinusC0;
+                    if (!std::isfinite(yMinusC0) || !std::isfinite(Y)) {
+                        finite = false;
+                    } else {
+                        const double scale =
+                            (yMinusC0 > 0.0 && Y > 0.0) ? (yMinusC0 / Y) : 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            eFilm[c] = scale * eLifted[c];
+                            if (!std::isfinite(eFilm[c])) {
+                                finite = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else { // CINEON_CHANNEL
+                for (int c = 0; c < 3; ++c) {
+                    eFilm[c] = c0 * std::expm1((h[c] + kCineonSpan) * kLn10);
+                    if (!std::isfinite(eFilm[c])) {
+                        finite = false;
+                        break;
+                    }
+                }
+            }
+            if (!finite) {
+                ++nonFiniteCount;
+                continue;
+            }
+
+            double eScene[3];
+            if (applyColorMatrix) {
+                eScene[0] = cm[0] * eFilm[0] + cm[1] * eFilm[1] +
+                            cm[2] * eFilm[2];
+                eScene[1] = cm[3] * eFilm[0] + cm[4] * eFilm[1] +
+                            cm[5] * eFilm[2];
+                eScene[2] = cm[6] * eFilm[0] + cm[7] * eFilm[1] +
+                            cm[8] * eFilm[2];
+            } else {
+                eScene[0] = eFilm[0];
+                eScene[1] = eFilm[1];
+                eScene[2] = eFilm[2];
+            }
+
+            float lin[3];
+            for (int c = 0; c < 3; ++c) {
+                const double scaled = eScene[c] * 65535.0;
+                if (!std::isfinite(scaled) || std::fabs(scaled) > kMaxFloat) {
+                    finite = false;
+                    break;
+                }
+                lin[c] = static_cast<float>(scaled);
+            }
+            if (!finite) {
+                ++nonFiniteCount;
+                continue;
+            }
+            out[0][col] = lin[0];
+            out[1][col] = lin[1];
+            out[2][col] = lin[2];
         }
     }
     if (nonFiniteCount) {
         filmNegError(pl, art::utils::M("TP_FILMNEGATIVE_ERR_NONFINITE"));
+        leaveUnconverted(input, output);
         return false;
     }
     return true;
@@ -520,234 +761,80 @@ bool doProcessNamiColor(Imagefloat *input, Imagefloat *output,
 bool processLinearFilm(Imagefloat *input, Imagefloat *output,
                        const FilmNegativeParams &params,
                        const ColorManagementParams &icm, SourceTransfer src,
-                       const Glib::ustring &sourceId, ProgressListener *pl)
+                       const std::string &resolvedTRC,
+                       const Glib::ustring &sourceId, ProgressListener *pl,
+                       std::vector<uint8_t> *floorHitMask)
 {
+    if (params.colorSpace == FilmNegativeParams::ColorSpace::INPUT) {
+        if (resolvedTRC == "unsupported_icc_trc") {
+            filmNegError(pl, art::utils::M(
+                                 "TP_FILMNEGATIVE_ERR_UNSUPPORTED_INPUT_TRC"));
+            leaveUnconverted(input, output);
+            return false;
+        }
+        if (resolvedTRC == "ocio_profile") {
+            filmNegError(pl,
+                         art::utils::M("TP_FILMNEGATIVE_ERR_OCIO_INPUT_SPACE"));
+            leaveUnconverted(input, output);
+            return false;
+        }
+    }
     float matrix[9];
     if (!activeDensityMatrix(params, icm, pl, sourceId, matrix)) {
         leaveUnconverted(input, output);
         return false;
     }
-    return doProcessNamiColor(input, output, params, src, pl, matrix);
-}
-
-/**
- * Perform actual film negative inversion process.
- * Returns true if the input and output reference values are not set in params;
- * refIn/refOut will be updated with median-based estimates. Otherwise, use
- * provided values in params and return false
- */
-bool doProcess(Imagefloat *input, Imagefloat *output,
-               const FilmNegativeParams &params, RGB &refIn, RGB &refOut)
-{
-    input->syncCpu();
-    output->syncCpuForWrite();
-
-    bool refsUpdated = false;
-
-    float rexp = -(params.greenExp * params.redRatio);
-    float gexp = -params.greenExp;
-    float bexp = -(params.greenExp * params.blueRatio);
-
-    // In case we are processing a thumbnail, reference values might not be set
-    // in params, so make an estimate on the fly, using channel medians
-    if (refIn.g <= 0.f) {
-        // Calc medians, 20% border cut
-        refIn = getMedians(input, 20);
-        refsUpdated = true;
-    } else {
-        refIn = params.refInput;
-    }
-
-    if (refOut.g <= 0.f) {
-        // Median will correspond to gray, 1/24th of max in the output
-        refOut = {MAXVALF / 24.f, MAXVALF / 24.f, MAXVALF / 24.f};
-        refsUpdated = true;
-    } else {
-        refOut = params.refOutput;
-    }
-
-    // Apply channel exponents to reference input values, and compute suitable
-    // multipliers in order to reach reference output values.
-    float rmult = refOut.r / pow_F(art::engine::max(refIn.r, 1.f), rexp);
-    float gmult = refOut.g / pow_F(art::engine::max(refIn.g, 1.f), gexp);
-    float bmult = refOut.b / pow_F(art::engine::max(refIn.b, 1.f), bexp);
-
-#ifdef ART_SIMD
-    const vfloat clipv = F2V(MAXVALF);
-    const vfloat rexpv = F2V(rexp);
-    const vfloat gexpv = F2V(gexp);
-    const vfloat bexpv = F2V(bexp);
-    const vfloat rmultv = F2V(rmult);
-    const vfloat gmultv = F2V(gmult);
-    const vfloat bmultv = F2V(bmult);
-#endif
-
-    const int rheight = input->getHeight();
-    const int rwidth = input->getWidth();
-
-    for (int i = 0; i < rheight; i++) {
-        float *rlinein = input->r(i);
-        float *glinein = input->g(i);
-        float *blinein = input->b(i);
-        float *rlineout = output->r(i);
-        float *glineout = output->g(i);
-        float *blineout = output->b(i);
-        int j = 0;
-#ifdef ART_SIMD
-
-        for (; j < rwidth - 3; j += 4) {
-            STVFU(rlineout[j],
-                  vminf(rmultv * pow_F(vmaxf(LVFU(rlinein[j]), F2V(1e-6f)), rexpv), clipv));
-            STVFU(glineout[j],
-                  vminf(gmultv * pow_F(vmaxf(LVFU(glinein[j]), F2V(1e-6f)), gexpv), clipv));
-            STVFU(blineout[j],
-                  vminf(bmultv * pow_F(vmaxf(LVFU(blinein[j]), F2V(1e-6f)), bexpv), clipv));
-        }
-
-#endif
-
-        for (; j < rwidth; ++j) {
-            rlineout[j] = CLIP(rmult * pow_F(std::max(rlinein[j], 1e-6f), rexp));
-            glineout[j] = CLIP(gmult * pow_F(std::max(glinein[j], 1e-6f), gexp));
-            blineout[j] = CLIP(bmult * pow_F(std::max(blinein[j], 1e-6f), bexp));
-        }
-    }
-    return refsUpdated;
+    return doProcessNamiColor(input, output, params, icm, src, pl, matrix,
+                              floorHitMask);
 }
 
 } // namespace
 
-bool art::engine::ImProcFunctions::filmNegativeProcess(Imagefloat *input,
-                                                    Imagefloat *output,
-                                                    FilmNegativeParams &fnp,
-                                                    const RAWParams &rawParams,
-                                                    const ImageSource *imgsrc,
-                                                    const ColorTemp &currWB)
+void art::engine::ImProcFunctions::filmNegativeProcess(
+    Imagefloat *input, Imagefloat *output, const FilmNegativeParams &fnp,
+    const RAWParams &rawParams, const ImageSource *imgsrc,
+    const ColorTemp &currWB, std::vector<uint8_t> *floorHitMask)
 {
-    // BENCHFUNMICRO
     filmNegContractFailed = false;
     if (!fnp.enabled) {
-        return false;
+        return;
     }
 
     const FramesMetaData *meta =
         imgsrc ? const_cast<ImageSource *>(imgsrc)->getMetaData() : nullptr;
     const std::string camera = meta ? meta->getCamera() : std::string();
     const Glib::ustring sourceId = filmNegSourceId(camera);
-
-    if (fnp.method != FilmNegativeParams::Method::POWER_LAW) {
-        fnp.backCompat = FilmNegativeParams::BackCompat::CURRENT;
-        const SourceTransfer src =
-            sourceTransfer(imgsrc && imgsrc->isRAW(), this->params->icm);
-        filmNegContractFailed = !processLinearFilm(
-            input, output, fnp, this->params->icm, src, sourceId, plistener);
-        return false;
-    }
-
-    bool paramsUpdated = false;
-
-    RGB &refIn = fnp.refInput;
-    RGB &refOut = fnp.refOutput;
-
-    // If we're opening a profile from an older version, apply the proper
-    // multiplier compensations to make processing backwards compatible.
-
-    if (fnp.backCompat == FilmNegativeParams::BackCompat::V1) {
-        // Calc medians, no border cut, compensate currWB in+out
-        refIn = getMedians(input, 0);
-        refOut = {MAXVALF / 24.f, MAXVALF / 24.f, MAXVALF / 24.f};
-
-        std::array<float, 4> scale_mul = {1.f, 1.f, 1.f, 1.f};
-        float autoGainComp, rm, gm, bm;
-        imgsrc->getWBMults(currWB, params->raw, scale_mul, autoGainComp, rm, gm,
-                           bm);
-
-        refOut.r *= rm;
-        refOut.g *= gm;
-        refOut.b *= bm;
-
-        paramsUpdated = true;
-
-    } else if (fnp.backCompat == FilmNegativeParams::BackCompat::V2) {
-
-        std::array<float, 4> scale_mul = {1.f, 1.f, 1.f, 1.f};
-        float autoGainComp, rm, gm, bm;
-        imgsrc->getWBMults(currWB, params->raw, scale_mul, autoGainComp, rm, gm,
-                           bm);
-
-        float rm2, gm2, bm2;
-        imgsrc->getWBMults(art::engine::ColorTemp(3500., 1., 1., "Custom"),
-                           params->raw, scale_mul, autoGainComp, rm2, gm2, bm2);
-        float mg = art::engine::max(rm2, gm2, bm2);
-        rm2 /= mg;
-        gm2 /= mg;
-        bm2 /= mg;
-
-        if (fnp.refInput.g == 0.f) {
-            // Calc medians, 20% border cut
-            refIn = getMedians(input, 20);
-            refOut = {MAXVALF / 24.f, MAXVALF / 24.f, MAXVALF / 24.f};
-        } else if (fnp.refInput.g > 0.f) {
-            // Calc refInput + refOutput from base levels, compensate currWB in,
-            // 3500 out
-            refIn = fnp.refInput;
-            refIn.r *= rm * scale_mul[0];
-            refIn.g *= gm * scale_mul[1];
-            refIn.b *= bm * scale_mul[2];
-            refOut = {MAXVALF / 512.f, MAXVALF / 512.f, MAXVALF / 512.f};
-        }
-
-        refOut.r *= rm * autoGainComp / rm2;
-        refOut.g *= gm * autoGainComp / gm2;
-        refOut.b *= bm * autoGainComp / bm2;
-
-        paramsUpdated = true;
-    }
-
-    if (settings->verbose > 1 &&
-        fnp.backCompat != FilmNegativeParams::BackCompat::CURRENT) {
-        printf("Film Negative - Upgraded from V%d - refIn: R=%g G=%g B=%g "
-               "refOut: R=%g G=%g B=%g\n",
-               (int)fnp.backCompat, static_cast<double>(refIn.r),
-               static_cast<double>(refIn.g), static_cast<double>(refIn.b),
-               static_cast<double>(refOut.r), static_cast<double>(refOut.g),
-               static_cast<double>(refOut.b));
-    }
-
-    // FilmNeg params are now upgraded to the latest version
-    fnp.backCompat = FilmNegativeParams::BackCompat::CURRENT;
-
-    // Perform actual inversion. Return true if reference values are computed
-    // from medians
-    paramsUpdated |= doProcess(input, output, fnp, refIn, refOut);
-
-    return paramsUpdated;
+    const std::string resolvedTRC =
+        imgsrc ? imgsrc->getResolvedInputTRC(this->params->icm) : std::string();
+    const SourceTransfer src =
+        sourceTransfer(imgsrc && imgsrc->isRAW(), this->params->icm,
+                       resolvedTRC);
+    filmNegContractFailed = !processLinearFilm(
+        input, output, fnp, this->params->icm, src, resolvedTRC, sourceId,
+        plistener, floorHitMask);
 }
 
 void art::engine::ImProcFunctions::filmNegativeProcess(
     art::engine::Imagefloat *input, art::engine::Imagefloat *output,
     const procparams::FilmNegativeParams &params, bool rawSource,
-    const Glib::ustring &sourceId)
+    const Glib::ustring &sourceId, const std::string &resolvedInputTRC,
+    std::vector<uint8_t> *floorHitMask)
 {
     filmNegContractFailed = false;
     if (!params.enabled) {
         return;
     }
-    const SourceTransfer src = sourceTransfer(rawSource, this->params->icm);
-    if (params.method != FilmNegativeParams::Method::POWER_LAW) {
-        filmNegContractFailed = !processLinearFilm(
-            input, output, params, this->params->icm, src, sourceId, plistener);
-        return;
-    }
-    RGB refIn = params.refInput, refOut = params.refOutput;
-    doProcess(input, output, params, refIn, refOut);
+    const SourceTransfer src =
+        sourceTransfer(rawSource, this->params->icm, resolvedInputTRC);
+    filmNegContractFailed = !processLinearFilm(
+        input, output, params, this->params->icm, src, resolvedInputTRC,
+        sourceId, plistener, floorHitMask);
 }
 
 namespace {
 
 // the centre of the spot square (frame pixel x, y), mapped through the coarse
-// transform and kept inside the frame (unlike the GUI pickers, which can hang
-// over the right/bottom edge)
+// transform and kept inside the frame
 Coord2D spotCentre(ImProcFunctions &ipf, int fw, int fh, int x, int y,
                    int size)
 {
@@ -769,7 +856,7 @@ void sampleSpot(ImProcFunctions &ipf, ImageSource *imgsrc,
 {
     const int tr = getCoarseBitMask(params.coarse);
     const Coord2D p = spotCentre(ipf, fw, fh, x, y, size);
-    RGB a, m, d;
+    SpotRGB a, m, d;
     getSpotAvgMax(imgsrc, currWB, params, p, tr, size, space, a, m,
                   ipf.getGPUContext(), &d);
     out.x = x;
@@ -792,6 +879,17 @@ SpotStatus checkSpots(int fw, int fh, const SpotRequest &req,
 {
     res.width = fw;
     res.height = fh;
+    res.error.clear();
+    if (req.size < 1 || req.size > 256) {
+        res.error = "spot size must be from 1 to 256";
+        return SpotStatus::FAILED;
+    }
+    if (req.size > fw || req.size > fh) {
+        res.error = "spot size " + std::to_string(req.size) +
+                    " exceeds the frame " + std::to_string(fw) + "x" +
+                    std::to_string(fh);
+        return SpotStatus::OUT_OF_FRAME;
+    }
     for (auto &p : req.pos) {
         if (p.first < 0 || p.first >= fw || p.second < 0 || p.second >= fh) {
             res.error = "spot (" + std::to_string(p.first) + "," +
@@ -803,7 +901,7 @@ SpotStatus checkSpots(int fw, int fh, const SpotRequest &req,
     return SpotStatus::OK;
 }
 
-// the CONVERTED spots, defined at the end of this file
+// the CONVERTED spots, defined below
 SpotStatus sampleSpotsStage(ImProcFunctions &ipf, ImageSource *imgsrc,
                             const ColorTemp &currWB, const ProcParams &params,
                             int fw, int fh, const SpotRequest &req,
@@ -822,6 +920,20 @@ SpotStatus sampleSpots(ImProcFunctions &ipf, ImageSource *imgsrc,
     if (req.stage != SpotStage::SOURCE) {
         return sampleSpotsStage(ipf, imgsrc, currWB, params, fw, fh, req, res);
     }
+    if (req.space == SpotSpace::INPUT && imgsrc && !imgsrc->isRAW()) {
+        const std::string resolvedTRC =
+            imgsrc->getResolvedInputTRC(params.icm);
+        if (resolvedTRC == "unsupported_icc_trc") {
+            res.error =
+                art::utils::M("TP_FILMNEGATIVE_ERR_UNSUPPORTED_INPUT_TRC").raw();
+            return SpotStatus::FAILED;
+        }
+        if (resolvedTRC == "ocio_profile") {
+            res.error =
+                art::utils::M("TP_FILMNEGATIVE_ERR_OCIO_INPUT_SPACE").raw();
+            return SpotStatus::FAILED;
+        }
+    }
     for (auto &p : req.pos) {
         SpotSample s;
         sampleSpot(ipf, imgsrc, currWB, params, fw, fh, p.first, p.second,
@@ -835,7 +947,30 @@ namespace {
 
 const char *stageName(SpotStage s)
 {
-    return s == SpotStage::CONVERTED ? "converted" : "source";
+    switch (s) {
+    case SpotStage::CONVERTED:
+        return "converted";
+    case SpotStage::PROJECTION_INPUT:
+        return "projection_input";
+    case SpotStage::PROJECTED:
+        return "projected";
+    case SpotStage::SOURCE:
+    default:
+        return "source";
+    }
+}
+
+void jstr(std::ostream &o, const std::string &s)
+{
+    o << '"';
+    for (unsigned char ch : s) {
+        if (ch == '"' || ch == '\\') {
+            o << '\\' << char(ch);
+        } else if (ch >= 0x20) {
+            o << char(ch);
+        }
+    }
+    o << '"';
 }
 
 const char *stageUnit(SpotStage)
@@ -904,358 +1039,42 @@ SpotStatus art::engine::ImProcCoordinator::sampleSpots(const SpotRequest &req,
                                     res);
 }
 
-bool art::engine::ImProcCoordinator::getFilmNegativeSpot(int x, int y,
-                                                      const int spotSize,
-                                                      RGB &refInput,
-                                                      RGB &refOutput)
-{
-    art::utils::MyMutex::MyLock lock(mProcessing);
-
-    const int tr = getCoarseBitMask(params.coarse);
-
-    const Coord2D p = translateCoord(ipf, fw, fh, x, y);
-
-    // Get the average channel values from the sampled spot
-    RGB avg, max;
-    getSpotAvgMax(imgsrc, currWB, params, p, tr, spotSize,
-                  params.filmNegative.colorSpace ==
-                          art::engine::FilmNegativeParams::ColorSpace::INPUT
-                      ? SpotSpace::INPUT
-                      : SpotSpace::WORKING,
-                  avg, max, ipf.getGPUContext());
-
-    float rexp = -(params.filmNegative.greenExp * params.filmNegative.redRatio);
-    float gexp = -params.filmNegative.greenExp;
-    float bexp =
-        -(params.filmNegative.greenExp * params.filmNegative.blueRatio);
-
-    float rmult =
-        params.filmNegative.refOutput.r /
-        pow_F(art::engine::max(params.filmNegative.refInput.r, 1.f), rexp);
-    float gmult =
-        params.filmNegative.refOutput.g /
-        pow_F(art::engine::max(params.filmNegative.refInput.g, 1.f), gexp);
-    float bmult =
-        params.filmNegative.refOutput.b /
-        pow_F(art::engine::max(params.filmNegative.refInput.b, 1.f), bexp);
-
-    refInput = avg;
-
-    refOutput.r = rmult * pow_F(avg.r, rexp);
-    refOutput.g = gmult * pow_F(avg.g, gexp);
-    refOutput.b = bmult * pow_F(avg.b, bexp);
-
-    return true;
-}
-
-// ---------- >>> legacy mode >>> ---------------
-
-// For backwards compatibility with profiles saved by RT 5.7 - 5.8
-void art::engine::Thumbnail::processFilmNegative(
-    const procparams::ProcParams &params, const Imagefloat *baseImg,
-    const int rwidth, const int rheight)
-{
-
-    // Channel exponents
-    const float rexp =
-        -params.filmNegative.redRatio * params.filmNegative.greenExp;
-    const float gexp = -params.filmNegative.greenExp;
-    const float bexp =
-        -params.filmNegative.blueRatio * params.filmNegative.greenExp;
-
-    const float MAX_OUT_VALUE = 65000.f;
-
-    // Channel medians
-    float rmed, gmed, bmed;
-
-    // If using the old method, calculate medians on the whole image
-    calcMedians(baseImg, 0, 0, rwidth, rheight, rmed, gmed, bmed);
-
-    if (settings->verbose) {
-        printf(
-            "FilmNeg legacy V1 :: Thumbnail input channel medians: %g %g %g\n",
-            rmed, gmed, bmed);
-    }
-
-    // Calculate output medians
-    rmed = powf(rmed, rexp);
-    gmed = powf(gmed, gexp);
-    bmed = powf(bmed, bexp);
-
-    // Calculate output multipliers so that the median value is 1/24 of the
-    // output range.
-    float rmult, gmult, bmult;
-    rmult = (MAX_OUT_VALUE / 24.f) / rmed;
-    gmult = (MAX_OUT_VALUE / 24.f) / gmed;
-    bmult = (MAX_OUT_VALUE / 24.f) / bmed;
-
-    float rsum = 0.f, gsum = 0.f, bsum = 0.f;
-
-    for (int i = 0; i < rheight; i++) {
-        for (int j = 0; j < rwidth; j++) {
-            rsum += baseImg->r(i, j);
-            gsum += baseImg->g(i, j);
-            bsum += baseImg->b(i, j);
-        }
-    }
-
-    const float ravg = rsum / (rheight * rwidth);
-    const float gavg = gsum / (rheight * rwidth);
-    const float bavg = bsum / (rheight * rwidth);
-
-    // Shifting current WB multipliers, based on channel averages.
-    rmult /= std::max(gavg, 1e-6f) / std::max(ravg, 1e-6f); // all-black: avoid 0/0
-    // gmult /= gAvg / gAvg;  green chosen as reference channel
-    bmult /= std::max(gavg, 1e-6f) / std::max(bavg, 1e-6f);
-
-    if (settings->verbose) {
-        printf(
-            "FilmNeg legacy V1 :: Thumbnail computed multipliers: %g %g %g\n",
-            static_cast<double>(rmult), static_cast<double>(gmult),
-            static_cast<double>(bmult));
-    }
-
-#ifdef ART_SIMD
-    const vfloat clipv = F2V(MAXVALF);
-    const vfloat rexpv = F2V(rexp);
-    const vfloat gexpv = F2V(gexp);
-    const vfloat bexpv = F2V(bexp);
-    const vfloat rmultv = F2V(rmult);
-    const vfloat gmultv = F2V(gmult);
-    const vfloat bmultv = F2V(bmult);
-#endif
-
-    for (int i = 0; i < rheight; i++) {
-        float *rline = baseImg->r(i);
-        float *gline = baseImg->g(i);
-        float *bline = baseImg->b(i);
-        int j = 0;
-#ifdef ART_SIMD
-
-        for (; j < rwidth - 3; j += 4) {
-            STVFU(rline[j],
-                  vminf(rmultv * pow_F(vmaxf(LVFU(rline[j]), F2V(1e-6f)), rexpv), clipv));
-            STVFU(gline[j],
-                  vminf(gmultv * pow_F(vmaxf(LVFU(gline[j]), F2V(1e-6f)), gexpv), clipv));
-            STVFU(bline[j],
-                  vminf(bmultv * pow_F(vmaxf(LVFU(bline[j]), F2V(1e-6f)), bexpv), clipv));
-        }
-
-#endif
-
-        for (; j < rwidth; ++j) {
-            rline[j] = CLIP(rmult * pow_F(std::max(rline[j], 1e-6f), rexp));
-            gline[j] = CLIP(gmult * pow_F(std::max(gline[j], 1e-6f), gexp));
-            bline[j] = CLIP(bmult * pow_F(std::max(bline[j], 1e-6f), bexp));
-        }
-    }
-}
-
-// For backwards compatibility with intermediate dev version (see
-// filmneg_stable_mults branch)
-void art::engine::Thumbnail::processFilmNegativeV2(
-    const procparams::ProcParams &params, const Imagefloat *baseImg,
-    const int rwidth, const int rheight)
-{
-
-    // Channel exponents
-    const float rexp =
-        -params.filmNegative.redRatio * params.filmNegative.greenExp;
-    const float gexp = -params.filmNegative.greenExp;
-    const float bexp =
-        -params.filmNegative.blueRatio * params.filmNegative.greenExp;
-
-    // Calculate output multipliers
-    float rmult, gmult, bmult;
-
-    const float MAX_OUT_VALUE = 65000.f;
-
-    // If the film base values are not set in params, estimate multipliers from
-    // each channel's median value.
-    if (params.filmNegative.refInput.r <= 0.f) {
-
-        // Channel medians
-        float rmed, gmed, bmed;
-
-        // The new method cuts out a 20% border from medians calculation.
-        const int bW = rwidth * 20 / 100;
-        const int bH = rheight * 20 / 100;
-        calcMedians(baseImg, bW, bH, rwidth - bW, rheight - bH, rmed, gmed,
-                    bmed);
-
-        if (settings->verbose) {
-            printf("FilmNeg legacy V2 :: Thumbnail input channel medians: %g "
-                   "%g %g\n",
-                   rmed, gmed, bmed);
-        }
-
-        // Calculate output medians
-        rmed = powf(rmed, rexp);
-        gmed = powf(gmed, gexp);
-        bmed = powf(bmed, bexp);
-
-        // Calculate output multipliers so that the median value is 1/24 of the
-        // output range.
-        rmult = (MAX_OUT_VALUE / 24.f) / rmed;
-        gmult = (MAX_OUT_VALUE / 24.f) / gmed;
-        bmult = (MAX_OUT_VALUE / 24.f) / bmed;
-
-    } else {
-
-        // Read film-base values from params
-        float rbase = params.filmNegative.refInput.r; // redBase;
-        float gbase = params.filmNegative.refInput.g; // greenBase;
-        float bbase = params.filmNegative.refInput.b; // blueBase;
-
-        // Reconstruct scale_mul coefficients from thumbnail metadata:
-        //   redMultiplier / camwbRed is pre_mul[0]
-        //   pre_mul[0] * scaleGain is scale_mul[0]
-        // Apply channel scaling to raw (unscaled) input base values, to
-        // match with actual (scaled) data in baseImg
-        rbase *= (redMultiplier / camwbRed) * scaleGain;
-        gbase *= (greenMultiplier / camwbGreen) * scaleGain;
-        bbase *= (blueMultiplier / camwbBlue) * scaleGain;
-
-        if (settings->verbose) {
-            printf("FilmNeg legacy V2 :: Thumbnail input film base values: %g "
-                   "%g %g\n",
-                   rbase, gbase, bbase);
-        }
-
-        // Apply exponents to get output film base values
-        rbase = powf(rbase, rexp);
-        gbase = powf(gbase, gexp);
-        bbase = powf(bbase, bexp);
-
-        // Calculate multipliers so that film base value is 1/512th of the
-        // output range.
-        rmult = (MAX_OUT_VALUE / 512.f) / rbase;
-        gmult = (MAX_OUT_VALUE / 512.f) / gbase;
-        bmult = (MAX_OUT_VALUE / 512.f) / bbase;
-    }
-
-    // Get and un-apply multipliers to adapt the thumbnail to a known fixed WB
-    // setting, as in the main image processing.
-
-    double r, g, b;
-    ColorTemp(3500., 1., 1., "Custom").getMultipliers(r, g, b);
-    // iColorMatrix is cam_rgb
-    const double rm =
-        camwbRed / (iColorMatrix[0][0] * r + iColorMatrix[0][1] * g +
-                    iColorMatrix[0][2] * b);
-    const double gm =
-        camwbGreen / (iColorMatrix[1][0] * r + iColorMatrix[1][1] * g +
-                      iColorMatrix[1][2] * b);
-    const double bm =
-        camwbBlue / (iColorMatrix[2][0] * r + iColorMatrix[2][1] * g +
-                     iColorMatrix[2][2] * b);
-
-    // Normalize max WB multiplier to 1.f
-    const double m = max(rm, gm, bm);
-    rmult /= rm / m;
-    gmult /= gm / m;
-    bmult /= bm / m;
-
-    if (settings->verbose) {
-        printf(
-            "FilmNeg legacy V2 :: Thumbnail computed multipliers: %g %g %g\n",
-            static_cast<double>(rmult), static_cast<double>(gmult),
-            static_cast<double>(bmult));
-    }
-
-#ifdef ART_SIMD
-    const vfloat clipv = F2V(MAXVALF);
-    const vfloat rexpv = F2V(rexp);
-    const vfloat gexpv = F2V(gexp);
-    const vfloat bexpv = F2V(bexp);
-    const vfloat rmultv = F2V(rmult);
-    const vfloat gmultv = F2V(gmult);
-    const vfloat bmultv = F2V(bmult);
-#endif
-
-    for (int i = 0; i < rheight; i++) {
-        float *rline = baseImg->r(i);
-        float *gline = baseImg->g(i);
-        float *bline = baseImg->b(i);
-        int j = 0;
-#ifdef ART_SIMD
-
-        for (; j < rwidth - 3; j += 4) {
-            STVFU(rline[j],
-                  vminf(rmultv * pow_F(vmaxf(LVFU(rline[j]), F2V(1e-6f)), rexpv), clipv));
-            STVFU(gline[j],
-                  vminf(gmultv * pow_F(vmaxf(LVFU(gline[j]), F2V(1e-6f)), gexpv), clipv));
-            STVFU(bline[j],
-                  vminf(bmultv * pow_F(vmaxf(LVFU(bline[j]), F2V(1e-6f)), bexpv), clipv));
-        }
-
-#endif
-
-        for (; j < rwidth; ++j) {
-            rline[j] = CLIP(rmult * pow_F(std::max(rline[j], 1e-6f), rexp));
-            gline[j] = CLIP(gmult * pow_F(std::max(gline[j], 1e-6f), gexp));
-            bline[j] = CLIP(bmult * pow_F(std::max(bline[j], 1e-6f), bexp));
-        }
-    }
-}
-
-// ----------------- <<< legacy mode <<< ------------
-
-
 // ----------------- stage observation (CONVERTED) -----------------
 
 namespace {
 
 const char *filmStageName(const ProcParams &p)
 {
-    const FilmNegativeParams &f = p.filmNegative;
-    if (!f.enabled) {
-        return "disabled";
-    }
-    switch (f.method) {
-    case FilmNegativeParams::Method::POWER_LAW:
-        return "power_law";
-    default:
-        return "namicolor";
-    }
+    return p.filmNegative.enabled ? "namicolor" : "disabled";
 }
 
-// Brings `img` (a getImage() result: linear, white balanced, camera space) to
-// the CONVERTED stage, in the order ImageProcessor::stage_denoise() uses: the
-// film conversion in the configured colour space, the input -> working colour
-// conversion. Per pixel, so it is valid on a crop of the
-// frame, except for a power-law conversion whose references are estimated
-// from the whole frame (`wholeFrame` false).
+// Brings `img` to the CONVERTED stage, matching ImageProcessor::stage_denoise():
+// - FilmNegative disabled: convertColorSpace to linear working space.
+// - FilmNegative enabled + WORKING: convertColorSpace -> filmNegativeProcess.
+// - FilmNegative enabled + INPUT:
+//     non-RAW: linearizeInputTRC (TRC only, no matrix) -> filmNegativeProcess
+//              (do NOT push positive back through input ICC TRC!).
+//     RAW:     getImage(ColorTemp()) already gave linear sensor RGB ->
+//              filmNegativeProcess (no camera WB/matrix before or after).
 bool convertToStage(ImageSource *imgsrc, const ColorTemp &currWB,
-                    const ProcParams &params, Imagefloat *img, bool wholeFrame,
+                    const ProcParams &params, Imagefloat *img,
                     std::string &err)
 {
     const FilmNegativeParams &fnp = params.filmNegative;
-    const bool inputFirst =
-        fnp.colorSpace == FilmNegativeParams::ColorSpace::INPUT;
-    if (!inputFirst) {
+    if (!fnp.enabled) {
         imgsrc->convertColorSpace(img, params.icm, currWB);
+        return true;
     }
-    if (fnp.enabled) {
-        if (!wholeFrame &&
-            fnp.method == FilmNegativeParams::Method::POWER_LAW &&
-            (fnp.backCompat != FilmNegativeParams::BackCompat::CURRENT ||
-             !(fnp.refInput.g > 0.f) || !(fnp.refOutput.g > 0.f))) {
-            err = "power-law film negative without stored reference values "
-                  "estimates them from the whole frame: spots cannot be "
-                  "converted, use -X";
-            return false;
-        }
-        ImProcFunctions ipf(&params, true);
-        FilmNegativeParams copy = fnp;
-        ipf.filmNegativeProcess(img, img, copy, params.raw, imgsrc, currWB);
-        if (ipf.filmNegativeContractFailed()) {
-            err = "the film negative conversion failed (see the message above)";
-            return false;
-        }
-    }
-    if (inputFirst) {
+    if (fnp.colorSpace == FilmNegativeParams::ColorSpace::WORKING) {
         imgsrc->convertColorSpace(img, params.icm, currWB);
+    } else if (!imgsrc->isRAW()) {
+        imgsrc->linearizeInputTRC(img, params.icm);
+    }
+    ImProcFunctions ipf(&params, true);
+    ipf.filmNegativeProcess(img, img, fnp, params.raw, imgsrc, currWB);
+    if (ipf.filmNegativeContractFailed()) {
+        err = "the film negative conversion failed (see the message above)";
+        return false;
     }
     return true;
 }
@@ -1271,16 +1090,21 @@ SpotStatus sampleSpotsStage(ImProcFunctions &ipf, ImageSource *imgsrc,
     res.w = params.filmNegative.cineonReferenceWhite;
     const int tr = getCoarseBitMask(params.coarse);
     const int size = req.size;
+    const bool rawInputMode =
+        params.filmNegative.enabled &&
+        params.filmNegative.colorSpace ==
+            FilmNegativeParams::ColorSpace::INPUT &&
+        imgsrc->isRAW();
+    const ColorTemp readWB = rawInputMode ? ColorTemp() : currWB;
     for (auto &pos : req.pos) {
         const Coord2D p = spotCentre(ipf, fw, fh, pos.first, pos.second, size);
         const int x1 = MAX(0, (int)p.x - size / 2);
         const int y1 = MAX(0, (int)p.y - size / 2);
         PreviewProps pp(x1, y1, size, size, 1);
         Imagefloat spotImg(size, size);
-        imgsrc->getImage(currWB, tr, &spotImg, pp, params.exposure,
+        imgsrc->getImage(readWB, tr, &spotImg, pp, params.exposure,
                          params.raw);
-        if (!convertToStage(imgsrc, currWB, params, &spotImg, false,
-                            res.error)) {
+        if (!convertToStage(imgsrc, currWB, params, &spotImg, res.error)) {
             return SpotStatus::FAILED;
         }
         double sum[3] = {0, 0, 0};
@@ -1334,6 +1158,8 @@ void channelStats(const std::vector<float> &v, double lo, double hi, int bins,
     double sum = 0.0;
     double mn = std::numeric_limits<double>::infinity();
     double mx = -std::numeric_limits<double>::infinity();
+    long long negCount = 0;
+    long long aboveOneCount = 0;
     for (float f : v) {
         if (!std::isfinite(f)) {
             ++out.nonfinite;
@@ -1344,6 +1170,12 @@ void channelStats(const std::vector<float> &v, double lo, double hi, int bins,
         sum += d;
         mn = std::min(mn, d);
         mx = std::max(mx, d);
+        if (d < 0.0) {
+            ++negCount;
+        }
+        if (d > 65535.0) {
+            ++aboveOneCount;
+        }
         if (d < lo) {
             ++out.below;
         } else if (d > hi) {
@@ -1356,11 +1188,15 @@ void channelStats(const std::vector<float> &v, double lo, double hi, int bins,
     const double nan = std::numeric_limits<double>::quiet_NaN();
     if (fin.empty()) {
         out.min = out.max = out.mean = out.p01 = out.p50 = out.p99 = nan;
+        out.negativeFrac = 0.0;
+        out.aboveOneFrac = 0.0;
         return;
     }
     out.min = mn;
     out.max = mx;
     out.mean = sum / fin.size();
+    out.negativeFrac = double(negCount) / double(fin.size());
+    out.aboveOneFrac = double(aboveOneCount) / double(fin.size());
     // nearest rank over the finite values (out of range ones included)
     auto pct = [&fin](double q) -> double {
         const size_t k = static_cast<size_t>(q * (fin.size() - 1) + 0.5);
@@ -1372,13 +1208,63 @@ void channelStats(const std::vector<float> &v, double lo, double hi, int bins,
     out.p99 = pct(0.99);
 }
 
+bool claimExclusivePreviewPath(const std::string &path, std::string &error)
+{
+#if defined(WIN32) || defined(_WIN32)
+    gunichar2 *w =
+        g_utf8_to_utf16(path.c_str(), -1, nullptr, nullptr, nullptr);
+    if (!w) {
+        error = "cannot write the stage image " + path;
+        return false;
+    }
+    HANDLE h = CreateFileW(
+        reinterpret_cast<const wchar_t *>(w),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    const DWORD lastErr = GetLastError();
+    g_free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (lastErr == ERROR_FILE_EXISTS || lastErr == ERROR_ALREADY_EXISTS) {
+            error = path + " already exists (use --overwrite)";
+        } else {
+            error = "cannot write the stage image " + path;
+        }
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+#else
+    int flags = O_CREAT | O_EXCL | O_WRONLY;
+#  ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#  endif
+    const int fd = ::open(path.c_str(), flags, 0666);
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            error = path + " already exists (use --overwrite)";
+        } else {
+            error = "cannot write the stage image " + path;
+        }
+        return false;
+    }
+    ::close(fd);
+    return true;
+#endif
+}
+
 } // namespace
 
 bool filmStageStats(Imagefloat *img, const ProcParams &params,
-                    const StageStatsRequest &req, StageStatsResult &res)
+                    const StageStatsRequest &req, StageStatsResult &res,
+                    const std::vector<uint8_t> *floorHitMask)
 {
     res = StageStatsResult();
     res.stage = req.stage;
+    res.bins = req.bins;
     res.film = filmStageName(params);
     if (req.stage != SpotStage::CONVERTED) {
         res.error = "the stage must be converted";
@@ -1395,6 +1281,12 @@ bool filmStageStats(Imagefloat *img, const ProcParams &params,
           req.y0 < req.y1)) {
         res.error = "the region must satisfy 0 <= x0 < x1 <= 1 and "
                     "0 <= y0 < y1 <= 1";
+        return false;
+    }
+    if (!req.imagePath.empty() && !req.overwritePreview &&
+        (Glib::file_test(req.imagePath, Glib::FILE_TEST_EXISTS) ||
+         Glib::file_test(req.imagePath, Glib::FILE_TEST_IS_SYMLINK))) {
+        res.error = req.imagePath + " already exists (use --overwrite)";
         return false;
     }
     res.w = params.filmNegative.cineonReferenceWhite;
@@ -1474,17 +1366,84 @@ bool filmStageStats(Imagefloat *img, const ProcParams &params,
     for (int c = 0; c < 3; ++c) {
         vals[c].resize(size_t(ow) * oh);
     }
+    const double expGain =
+        (params.exposure.enabled && std::isfinite(params.exposure.expcomp))
+            ? std::pow(2.0, params.exposure.expcomp)
+            : 1.0;
+    const double expBlackOffset =
+        (params.exposure.enabled && std::isfinite(params.exposure.black))
+            ? (2000.0 * params.exposure.black)
+            : 0.0;
+    long long finitePixels = 0;
+    long long anyAboveOne = 0;
+    long long allAboveOne = 0;
+    long long preToneAnyAboveOne = 0;
+    long long preToneAllAboveOne = 0;
     for (int y = 0; y < oh; ++y) {
         const float *ch3[3] = {ds.r(y), ds.g(y), ds.b(y)};
         for (int x = 0; x < ow; ++x) {
-            for (int c = 0; c < 3; ++c) {
-                const double v = ch3[c][x];
-                vals[c][size_t(y) * ow + x] = static_cast<float>(v);
+            const double r = ch3[0][x];
+            const double g = ch3[1][x];
+            const double b = ch3[2][x];
+            vals[0][size_t(y) * ow + x] = static_cast<float>(r);
+            vals[1][size_t(y) * ow + x] = static_cast<float>(g);
+            vals[2][size_t(y) * ow + x] = static_cast<float>(b);
+            if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                ++finitePixels;
+                const double mx = std::max(r, std::max(g, b));
+                const double mn = std::min(r, std::min(g, b));
+                if (mx > 65535.0) {
+                    ++anyAboveOne;
+                }
+                if (mn > 65535.0) {
+                    ++allAboveOne;
+                }
+                const double preToneMax =
+                    std::max(mx * expGain - expBlackOffset, 0.0);
+                const double preToneMin =
+                    std::max(mn * expGain - expBlackOffset, 0.0);
+                if (preToneMax > 65535.0) {
+                    ++preToneAnyAboveOne;
+                }
+                if (preToneMin > 65535.0) {
+                    ++preToneAllAboveOne;
+                }
             }
         }
     }
+    if (finitePixels > 0) {
+        const double denom = double(finitePixels);
+        res.anyAboveOneFrac = double(anyAboveOne) / denom;
+        res.allAboveOneFrac = double(allAboveOne) / denom;
+        res.preToneAnyAboveOneFrac = double(preToneAnyAboveOne) / denom;
+        res.preToneAllAboveOneFrac = double(preToneAllAboveOne) / denom;
+    }
     for (int c = 0; c < 3; ++c) {
         channelStats(vals[c], res.lo, res.hi, req.bins, res.ch[c]);
+    }
+    if (floorHitMask && floorHitMask->size() == size_t(iw) * ih) {
+        long long floorHits[3] = {0, 0, 0};
+        for (int y = ry0; y < ry1; ++y) {
+            const uint8_t *mrow = floorHitMask->data() + size_t(y) * iw;
+            for (int x = rx0; x < rx1; ++x) {
+                const uint8_t bits = mrow[x];
+                if (bits & 1u) {
+                    ++floorHits[0];
+                }
+                if (bits & 2u) {
+                    ++floorHits[1];
+                }
+                if (bits & 4u) {
+                    ++floorHits[2];
+                }
+            }
+        }
+        const double totalSrc = double(sw) * sh;
+        if (totalSrc > 0.0) {
+            for (int c = 0; c < 3; ++c) {
+                res.ch[c].floorHitFrac = double(floorHits[c]) / totalSrc;
+            }
+        }
     }
     if (!req.imagePath.empty()) {
         Image8 view(ow, oh);
@@ -1502,9 +1461,297 @@ bool filmStageStats(Imagefloat *img, const ProcParams &params,
                 }
             }
         }
+        bool claimed = false;
+        if (!req.overwritePreview) {
+            if (!claimExclusivePreviewPath(req.imagePath, res.error)) {
+                return false;
+            }
+            claimed = true;
+        }
         if (view.saveAsJPEG(req.imagePath, 92) != IMIO_SUCCESS) {
+            if (claimed) {
+                g_unlink(req.imagePath.c_str());
+            }
             res.error = "cannot write the stage image " + req.imagePath;
             return false;
+        }
+    }
+    return true;
+}
+
+bool projectionStageStats(Imagefloat *img, const ProcParams &params,
+                          const StageStatsRequest &req, StageStatsResult &res,
+                          const PrintProjectionMetrics *metrics,
+                          const std::vector<std::string> &suppressedTools)
+{
+    res = StageStatsResult();
+    res.stage = req.stage;
+    res.bins = req.bins;
+    res.domain = (req.stage == SpotStage::PROJECTION_INPUT) ? "scene_edited"
+                                                            : "display_linear";
+    res.workingProfile = img ? img->colorSpace().raw()
+                             : params.icm.workingProfile.raw();
+    res.suppressedTools = suppressedTools;
+    res.effectiveDrt = procparams::PrintProjectionParams::targetToString(
+        params.printProjection.target);
+    res.actualView.clear();
+
+    if (req.stage != SpotStage::PROJECTION_INPUT &&
+        req.stage != SpotStage::PROJECTED) {
+        res.error = "stage_unavailable: expected projection_input or projected";
+        return false;
+    }
+    if (!req.imagePath.empty()) {
+        res.error = "stage_unavailable: preview JPEG is not supported for "
+                    "projection_input or projected stages";
+        return false;
+    }
+    if (req.bins < 2 || req.bins > 1024 || req.maxsize < 0) {
+        res.error = "bins must be from 2 to 1024 and maxsize >= 0";
+        return false;
+    }
+    if (req.hasRegion &&
+        !(std::isfinite(req.x0) && std::isfinite(req.y0) &&
+          std::isfinite(req.x1) && std::isfinite(req.y1) && req.x0 >= 0 &&
+          req.y0 >= 0 && req.x1 <= 1 && req.y1 <= 1 && req.x0 < req.x1 &&
+          req.y0 < req.y1)) {
+        res.error = "the region must satisfy 0 <= x0 < x1 <= 1 and "
+                    "0 <= y0 < y1 <= 1";
+        return false;
+    }
+
+    res.lo = -6553.5;
+    res.hi = 131070.0;
+
+    // Make a RGB mode-safe view without mutating caller expectations
+    img->setMode(Imagefloat::Mode::RGB, true);
+    img->syncCpu();
+    const int iw = img->getWidth();
+    const int ih = img->getHeight();
+    if (iw <= 0 || ih <= 0) {
+        res.error = "stage_unavailable: empty image";
+        return false;
+    }
+    res.sourceWidth = iw;
+    res.sourceHeight = ih;
+
+    res.region[0] = req.hasRegion ? req.x0 : 0.0;
+    res.region[1] = req.hasRegion ? req.y0 : 0.0;
+    res.region[2] = req.hasRegion ? req.x1 : 1.0;
+    res.region[3] = req.hasRegion ? req.y1 : 1.0;
+
+    int rx0 = 0, ry0 = 0, rx1 = iw, ry1 = ih;
+    if (req.hasRegion) {
+        rx0 = std::max(0, std::min(iw - 1, static_cast<int>(std::floor(req.x0 * iw))));
+        ry0 = std::max(0, std::min(ih - 1, static_cast<int>(std::floor(req.y0 * ih))));
+        rx1 = std::max(rx0 + 1, std::min(iw, static_cast<int>(std::ceil(req.x1 * iw))));
+        ry1 = std::max(ry0 + 1, std::min(ih, static_cast<int>(std::ceil(req.y1 * ih))));
+    }
+    const int sw = rx1 - rx0;
+    const int sh = ry1 - ry0;
+    int ow = sw, oh = sh;
+    const int longest = std::max(sw, sh);
+    if (req.maxsize > 0 && longest > req.maxsize) {
+        const double s = double(req.maxsize) / double(longest);
+        ow = std::max(1, std::min(sw, static_cast<int>(std::floor(sw * s + 0.5))));
+        oh = std::max(1, std::min(sh, static_cast<int>(std::floor(sh * s + 0.5))));
+        res.sampled = true;
+    } else {
+        res.sampled = false;
+    }
+    res.width = ow;
+    res.height = oh;
+
+    // Box-average in linear light if downscaling, else copy region directly
+    std::vector<float> vals[3];
+    for (int c = 0; c < 3; ++c) {
+        vals[c].resize(size_t(ow) * oh);
+    }
+    long long finitePixels = 0;
+    long long anyAboveOne = 0;
+    long long allAboveOne = 0;
+    if (ow == sw && oh == sh) {
+        for (int oy = 0; oy < oh; ++oy) {
+            const float *rr = img->r(ry0 + oy);
+            const float *rg = img->g(ry0 + oy);
+            const float *rb = img->b(ry0 + oy);
+            for (int ox = 0; ox < ow; ++ox) {
+                const float r = rr[rx0 + ox];
+                const float g = rg[rx0 + ox];
+                const float b = rb[rx0 + ox];
+                const size_t idx = size_t(oy) * ow + ox;
+                vals[0][idx] = r;
+                vals[1][idx] = g;
+                vals[2][idx] = b;
+                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                    ++finitePixels;
+                    const float mx = std::max(r, std::max(g, b));
+                    const float mn = std::min(r, std::min(g, b));
+                    if (mx > 65535.f) {
+                        ++anyAboveOne;
+                    }
+                    if (mn > 65535.f) {
+                        ++allAboveOne;
+                    }
+                }
+            }
+        }
+    } else {
+        Imagefloat ds(ow, oh);
+        ds.syncCpuForWrite();
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+        for (int oy = 0; oy < oh; ++oy) {
+            const int ya = ry0 + static_cast<int>(int64_t(oy) * sh / oh);
+            const int yb = std::max(
+                ya + 1, ry0 + static_cast<int>(int64_t(oy + 1) * sh / oh));
+            for (int ox = 0; ox < ow; ++ox) {
+                const int xa = rx0 + static_cast<int>(int64_t(ox) * sw / ow);
+                const int xb = std::max(
+                    xa + 1, rx0 + static_cast<int>(int64_t(ox + 1) * sw / ow));
+                double sr = 0, sg = 0, sb = 0;
+                for (int y = ya; y < yb; ++y) {
+                    const float *r = img->r(y);
+                    const float *g = img->g(y);
+                    const float *b = img->b(y);
+                    for (int x = xa; x < xb; ++x) {
+                        sr += r[x];
+                        sg += g[x];
+                        sb += b[x];
+                    }
+                }
+                const double n = double(yb - ya) * (xb - xa);
+                ds.r(oy, ox) = static_cast<float>(sr / n);
+                ds.g(oy, ox) = static_cast<float>(sg / n);
+                ds.b(oy, ox) = static_cast<float>(sb / n);
+            }
+        }
+        for (int y = 0; y < oh; ++y) {
+            const float *rr = ds.r(y);
+            const float *rg = ds.g(y);
+            const float *rb = ds.b(y);
+            for (int x = 0; x < ow; ++x) {
+                const float r = rr[x], g = rg[x], b = rb[x];
+                const size_t idx = size_t(y) * ow + x;
+                vals[0][idx] = r;
+                vals[1][idx] = g;
+                vals[2][idx] = b;
+                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                    ++finitePixels;
+                    const float mx = std::max(r, std::max(g, b));
+                    const float mn = std::min(r, std::min(g, b));
+                    if (mx > 65535.f) {
+                        ++anyAboveOne;
+                    }
+                    if (mn > 65535.f) {
+                        ++allAboveOne;
+                    }
+                }
+            }
+        }
+    }
+
+    const double totalSampled = double(ow) * double(oh);
+    if (totalSampled > 0.0) {
+        res.anyAboveOneFrac = double(anyAboveOne) / totalSampled;
+        res.allAboveOneFrac = double(allAboveOne) / totalSampled;
+    }
+
+    // Channel stats with sorted linear interpolation percentiles at (N-1)*p
+    // and upper-endpoint inclusive histogram
+    const double span = res.hi - res.lo;
+    for (int c = 0; c < 3; ++c) {
+        StageChannelStats &out = res.ch[c];
+        out = StageChannelStats();
+        out.hist.assign(req.bins, 0);
+        std::vector<float> fin;
+        fin.reserve(vals[c].size());
+        double sum = 0.0;
+        double mn = std::numeric_limits<double>::infinity();
+        double mx = -std::numeric_limits<double>::infinity();
+        long long negCount = 0;
+        long long aboveOneCount = 0;
+        for (float f : vals[c]) {
+            if (!std::isfinite(f)) {
+                ++out.nonfinite;
+                continue;
+            }
+            const double d = f;
+            fin.push_back(f);
+            sum += d;
+            mn = std::min(mn, d);
+            mx = std::max(mx, d);
+            if (d < 0.0) {
+                ++negCount;
+            }
+            if (d > 65535.0) {
+                ++aboveOneCount;
+            }
+            if (d < res.lo) {
+                ++out.below;
+            } else if (d > res.hi) {
+                ++out.above;
+            } else {
+                int bin = static_cast<int>(((d - res.lo) / span) * req.bins);
+                if (bin >= req.bins) {
+                    bin = req.bins - 1;
+                }
+                if (bin < 0) {
+                    bin = 0;
+                }
+                ++out.hist[bin];
+            }
+        }
+        if (!fin.empty()) {
+            out.min = mn;
+            out.max = mx;
+            out.mean = sum / double(fin.size());
+            out.negativeFrac = double(negCount) / totalSampled;
+            out.aboveOneFrac = double(aboveOneCount) / totalSampled;
+            std::sort(fin.begin(), fin.end());
+            auto pctInterp = [&fin](double p) -> double {
+                const double pos = p * double(fin.size() - 1);
+                const size_t i0 = static_cast<size_t>(std::floor(pos));
+                const size_t i1 = std::min(fin.size() - 1, i0 + 1);
+                const double frac = pos - double(i0);
+                return double(fin[i0]) * (1.0 - frac) + double(fin[i1]) * frac;
+            };
+            out.p01 = pctInterp(0.01);
+            out.p50 = pctInterp(0.50);
+            out.p99 = pctInterp(0.99);
+        }
+    }
+
+    res.projTotalPixels = uint64_t(sw) * uint64_t(sh);
+    if (metrics) {
+        if (!metrics->effectiveDrt.empty()) {
+            res.effectiveDrt = metrics->effectiveDrt;
+        }
+        res.stockSha256 = metrics->stockSha256;
+        res.standardsSha256 = metrics->standardsSha256;
+        res.modelType = metrics->modelType;
+        res.quality = metrics->quality;
+        res.actualView = metrics->actualView;
+        if (metrics->totalPixels > 0) {
+            res.hasProjectionMetrics = true;
+            res.projIsAgx = metrics->isAgx;
+            res.projTotalPixels = metrics->totalPixels;
+            res.negVirtualCount = metrics->negativeVirtualPixels;
+            const double denom = double(metrics->totalPixels);
+            res.negVirtualFrac = double(metrics->negativeVirtualPixels) / denom;
+            for (int c = 0; c < 3; ++c) {
+                res.hdLowHits[c] = metrics->hdLowHits[c];
+                res.hdHighHits[c] = metrics->hdHighHits[c];
+                res.agxLowRailHits[c] = metrics->agxLowRailHits[c];
+                res.agxHighRailHits[c] = metrics->agxHighRailHits[c];
+                res.hdLowHitFrac[c] = double(metrics->hdLowHits[c]) / denom;
+                res.hdHighHitFrac[c] = double(metrics->hdHighHits[c]) / denom;
+                res.agxLowRailHitFrac[c] =
+                    double(metrics->agxLowRailHits[c]) / denom;
+                res.agxHighRailHitFrac[c] =
+                    double(metrics->agxHighRailHits[c]) / denom;
+            }
         }
     }
     return true;
@@ -1515,23 +1762,161 @@ std::string stageStatsJson(const StageStatsResult &res)
     std::ostringstream o;
     o.imbue(std::locale::classic());
     o.precision(9);
+    if (res.stage == SpotStage::PROJECTION_INPUT ||
+        res.stage == SpotStage::PROJECTED) {
+        o << "{\"stage\":\"" << stageName(res.stage) << "\",\"unit\":\""
+          << stageUnit(res.stage) << "\",\"domain\":";
+        jstr(o, res.domain);
+        o << ",\"working_profile\":";
+        jstr(o, res.workingProfile);
+        o << ",\"width\":" << res.width << ",\"height\":" << res.height
+          << ",\"source_width\":" << res.sourceWidth
+          << ",\"source_height\":" << res.sourceHeight << ",\"region\":[";
+        for (int i = 0; i < 4; ++i) {
+            if (i) {
+                o << ",";
+            }
+            jnum(o, res.region[i]);
+        }
+        o << "],\"sampled\":" << (res.sampled ? "true" : "false")
+          << ",\"bins\":" << (res.bins > 0 ? res.bins : int(res.ch[0].hist.size()))
+          << ",\"range\":[";
+        jnum(o, res.lo);
+        o << ",";
+        jnum(o, res.hi);
+        o << "],\"any_above_one_frac\":";
+        jnum(o, res.anyAboveOneFrac);
+        o << ",\"all_above_one_frac\":";
+        jnum(o, res.allAboveOneFrac);
+        o << ",\"channels\":[";
+        for (int c = 0; c < 3; ++c) {
+            const StageChannelStats &s = res.ch[c];
+            o << (c ? "," : "") << "{";
+            const char *names[] = {"min",          "max",           "mean",
+                                   "p01",          "p50",           "p99",
+                                   "negative_frac", "above_one_frac"};
+            const double nums[] = {s.min,          s.max,          s.mean,
+                                   s.p01,          s.p50,          s.p99,
+                                   s.negativeFrac, s.aboveOneFrac};
+            for (int i = 0; i < 8; ++i) {
+                o << "\"" << names[i] << "\":";
+                jnum(o, nums[i]);
+                o << ",";
+            }
+            o << "\"underflow_count\":" << s.below
+              << ",\"overflow_count\":" << s.above
+              << ",\"nonfinite\":" << s.nonfinite << ",\"hist\":[";
+            for (size_t i = 0; i < s.hist.size(); ++i) {
+                o << (i ? "," : "") << s.hist[i];
+            }
+            o << "]}";
+        }
+        o << "],\"projection_metrics\":{";
+        o << "\"effective_drt\":";
+        jstr(o, res.effectiveDrt);
+        o << ",\"suppressed_tools\":[";
+        for (size_t i = 0; i < res.suppressedTools.size(); ++i) {
+            if (i) {
+                o << ",";
+            }
+            jstr(o, res.suppressedTools[i]);
+        }
+        o << "],\"stock_sha256\":";
+        jstr(o, res.stockSha256);
+        o << ",\"standards_sha256\":";
+        jstr(o, res.standardsSha256);
+        o << ",\"model\":";
+        jstr(o, res.modelType);
+        o << ",\"quality\":";
+        jstr(o, res.quality);
+        o << ",\"actual_view\":";
+        jstr(o, res.actualView);
+        if (res.projTotalPixels > 0) {
+            o << ",\"pixel_count\":" << res.projTotalPixels;
+        }
+        if (res.hasProjectionMetrics) {
+            if (res.projIsAgx) {
+                o << ",\"agx_low_rail_hits\":[" << res.agxLowRailHits[0] << ","
+                  << res.agxLowRailHits[1] << "," << res.agxLowRailHits[2]
+                  << "],\"agx_high_rail_hits\":[" << res.agxHighRailHits[0]
+                  << "," << res.agxHighRailHits[1] << ","
+                  << res.agxHighRailHits[2]
+                  << "],\"agx_rail_hit_frac\":{\"low\":[";
+                for (int c = 0; c < 3; ++c) {
+                    if (c) {
+                        o << ",";
+                    }
+                    jnum(o, res.agxLowRailHitFrac[c]);
+                }
+                o << "],\"high\":[";
+                for (int c = 0; c < 3; ++c) {
+                    if (c) {
+                        o << ",";
+                    }
+                    jnum(o, res.agxHighRailHitFrac[c]);
+                }
+                o << "]}";
+            } else {
+                o << ",\"negative_virtual_count\":" << res.negVirtualCount
+                  << ",\"negative_virtual_frac\":";
+                jnum(o, res.negVirtualFrac);
+                o << ",\"hd_low_hits\":[" << res.hdLowHits[0] << ","
+                  << res.hdLowHits[1] << "," << res.hdLowHits[2]
+                  << "],\"hd_high_hits\":[" << res.hdHighHits[0] << ","
+                  << res.hdHighHits[1] << "," << res.hdHighHits[2]
+                  << "],\"hd_low_hit_frac\":[";
+                for (int c = 0; c < 3; ++c) {
+                    if (c) {
+                        o << ",";
+                    }
+                    jnum(o, res.hdLowHitFrac[c]);
+                }
+                o << "],\"hd_high_hit_frac\":[";
+                for (int c = 0; c < 3; ++c) {
+                    if (c) {
+                        o << ",";
+                    }
+                    jnum(o, res.hdHighHitFrac[c]);
+                }
+                o << "]";
+            }
+        }
+        o << "}}";
+        return o.str();
+    }
+
     o << "{\"stage\":\"" << stageName(res.stage) << "\",\"unit\":\""
       << stageUnit(res.stage) << "\",\"film\":\"" << res.film
       << "\",\"width\":" << res.width << ",\"height\":" << res.height
       << ",\"source_width\":" << res.sourceWidth
-      << ",\"source_height\":" << res.sourceHeight << ",\"w\":";
+      << ",\"source_height\":" << res.sourceHeight
+      << ",\"bins\":" << (res.bins > 0 ? res.bins : int(res.ch[0].hist.size()))
+      << ",\"w\":";
     jnum(o, res.w);
     o << ",\"range\":[";
     jnum(o, res.lo);
     o << ",";
     jnum(o, res.hi);
-    o << "],\"channels\":[";
+    o << "],\"any_above_one_frac\":";
+    jnum(o, res.anyAboveOneFrac);
+    o << ",\"all_above_one_frac\":";
+    jnum(o, res.allAboveOneFrac);
+    o << ",\"pre_tone_any_above_one_frac\":";
+    jnum(o, res.preToneAnyAboveOneFrac);
+    o << ",\"pre_tone_all_above_one_frac\":";
+    jnum(o, res.preToneAllAboveOneFrac);
+    o << ",\"channels\":[";
     for (int c = 0; c < 3; ++c) {
         const StageChannelStats &s = res.ch[c];
         o << (c ? "," : "") << "{";
-        const char *names[] = {"min", "max", "mean", "p01", "p50", "p99"};
-        const double nums[] = {s.min, s.max, s.mean, s.p01, s.p50, s.p99};
-        for (int i = 0; i < 6; ++i) {
+        const char *names[] = {"min",          "max",           "mean",
+                               "p01",          "p50",           "p99",
+                               "negative_frac", "above_one_frac",
+                               "floor_hit_frac"};
+        const double nums[] = {s.min,          s.max,          s.mean,
+                               s.p01,          s.p50,          s.p99,
+                               s.negativeFrac, s.aboveOneFrac, s.floorHitFrac};
+        for (int i = 0; i < 9; ++i) {
             o << "\"" << names[i] << "\":";
             jnum(o, nums[i]);
             o << ",";

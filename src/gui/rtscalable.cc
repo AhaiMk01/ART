@@ -19,6 +19,7 @@
  */
 
 #include "rtscalable.h"
+#include <gtkmm/window.h>
 #include "options.h"
 #include "../utils/pathutils.h"
 #include <glib/gstdio.h>
@@ -118,7 +119,7 @@ RTScalable::loadImage(const Glib::ustring &fname, int scale,
     // -------------------- Updating the the magic color --------------------
     // Magic color       : #2a7fff
 
-    std::string updatedSVG = Glib::Regex::create("#2a7fff")->replace(
+    std::string updatedSVG = Glib::Regex::create("#2a7fff", Glib::REGEX_CASELESS)->replace(
         svgFile, 0, color.empty() ? options.svg_color : color,
         Glib::RegexMatchFlags());
 

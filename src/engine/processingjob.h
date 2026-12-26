@@ -19,6 +19,7 @@
  */
 #pragma once
 
+#include "ipprintprojection.h"
 #include "rtengine.h"
 
 namespace art { namespace engine {
@@ -32,6 +33,10 @@ public:
     procparams::ProcParams pparams;
     bool fast;
     bool use_batch_profile;
+    RenderIntent intent = RenderIntent::DISPLAY;
+    bool hasPrintStockAccessPolicy = false;
+    PrintStockAccessPolicy stockAccessPolicy;
+    ExportAuditInfo *auditOut = nullptr;
 
     ProcessingJobImpl(const Glib::ustring &fn, bool iR,
                       const procparams::ProcParams &pp, bool ff,
@@ -39,6 +44,11 @@ public:
         : fname(fn), isRaw(iR), initialImage(nullptr), pparams(pp), fast(ff),
           use_batch_profile(ubp)
     {
+        if (const PrintStockAccessPolicy *cur =
+                ScopedPrintStockAccessPolicy::current()) {
+            stockAccessPolicy = *cur;
+            hasPrintStockAccessPolicy = true;
+        }
     }
 
     ProcessingJobImpl(InitialImage *iImage, const procparams::ProcParams &pp,
@@ -46,6 +56,11 @@ public:
         : fname(""), isRaw(true), initialImage(iImage), pparams(pp), fast(ff)
     {
         iImage->increaseRef();
+        if (const PrintStockAccessPolicy *cur =
+                ScopedPrintStockAccessPolicy::current()) {
+            stockAccessPolicy = *cur;
+            hasPrintStockAccessPolicy = true;
+        }
     }
 
     ~ProcessingJobImpl() override
@@ -56,6 +71,20 @@ public:
     }
 
     bool fastPipeline() const override { return fast; }
+    RenderIntent renderIntent() const override { return intent; }
+    void setRenderIntent(RenderIntent ri) override { intent = ri; }
+    const PrintStockAccessPolicy *printStockAccessPolicy() const override
+    {
+        return hasPrintStockAccessPolicy ? &stockAccessPolicy : nullptr;
+    }
+    void setPrintStockAccessPolicy(
+        const PrintStockAccessPolicy &policy) override
+    {
+        stockAccessPolicy = policy;
+        hasPrintStockAccessPolicy = true;
+    }
+    ExportAuditInfo *exportAuditOut() const override { return auditOut; }
+    void setExportAuditOut(ExportAuditInfo *out) override { auditOut = out; }
 };
 
 }} // namespace art::engine

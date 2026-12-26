@@ -1,0 +1,195 @@
+ART Print Projection Stock Assets — Changelog & Provenance
+==========================================================
+
+Attribution & License Notices
+-----------------------------
+The eight built-in print stock profiles in this directory are derived
+approximations (not independently measured print validations) based on:
+
+    Derived from spektrafilm by Andrea Volpato
+    https://github.com/andreavolpato/spektrafilm
+    Licensed CC BY-SA 4.0
+    Modified by ART (converted to art.print-stock v1 schema, resampled to 1 nm,
+    monotone-repaired via PAV, neutral-calibrated to PCS_D50 for Stage 3 Print
+    Projection, and LUT-gated).
+
+The verbatim upstream Spektrafilm license and preamble are shipped unmodified
+in `SPEKTRAFILM_LICENSE.txt` (SHA-256:
+76d629501783ae52e8d63aee1e054c1e1a9713b9fe7d36fb306e25b1d14b24e9).
+
+The Kinoton 75P cinema xenon arc projector SPD used for film transmission
+viewing (`spectral_standards.json` -> `illuminants.xenon`) is sourced from
+`colour-science/colour` commit `fd4f08c8e08baed1349a73abf05ec7eac24debd4`
+(Houston2015a, BSD-3-Clause). Its verbatim BSD-3-Clause copyright, conditions,
+and disclaimer notice are shipped in `COLOUR_BSD3_LICENSE.txt` (SHA-256:
+71db43742d30db0f40163d982abf520fe2fda644e132dfc3e0e0c31a650813dc; upstream
+`LICENSE` SHA-256:
+cd9efcd4b6ac5218189d90ffc25f9766f8411e62c5526c452145e1cc8b19baf7).
+
+
+2026-12-19 — Four more RA-4 papers from spektrafilm
+---------------------------------------------------
+Added the remaining print papers of spektrafilm 0.3.2 (commit
+3bb2c2d2801ff68b92019cf1dbcbb133d60832bc; every profile there with
+`support: paper`, `stage: printing` is now built in). Same conversion tool,
+options, gates and viewing contract (`default_view="d50"`,
+`allowed_views=["d50", "d65"]`) as `kodak_endura_premier_v1.json`; the tool
+reproduces that file byte for byte from its upstream profile.
+
+- kodak_portra_endura_v1.json ("Kodak Professional Portra Endura (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_portra_endura.json
+  * Upstream SHA-256           : e3bb6069e02d088d8080d38ce28035816038f62786e2aff9176bf4aeeb4820a0
+  * Output SHA-256             : f7454ee1ec9e4fec51d1e2990be6ee63c2b90c07fbe123ea96edab72a7918b03
+  * Native dye bands           : C 405-700 nm, M 405-695 nm, Y 405-700 nm
+  * PAV max |ΔD|               : C 0.001457, M 0.001254, Y 0.000847 (Dmax: 2.462 / 2.068 / 1.822)
+  * Direct gray solve          : grayLogH=[0.02721258, 0.03476055, 0.05329754], L2 residual=3.21e-09 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0235, max ΔE00=0.0574 (random max 0.0491), max abs ΔY=0.001001 (d50 random 0.000888, ramp 0.000975, midpoint 1/128 0.001001; d65 max abs ΔY=0.000999), d50 LUT gray Y=0.18006589 (|ΔY|=0.000066), ramp monotone=true
+
+- kodak_supra_endura_v1.json ("Kodak Professional Supra Endura (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_supra_endura.json
+  * Upstream SHA-256           : 3a0928013effbb33e81acd01db426937faa3a12021a267c54b4d96e916286bd6
+  * Output SHA-256             : a8ed76b3a6fe90e811ac374ec5d243bda6afbb4104f319b6d505291da60537e9
+  * Native dye bands           : C 405-700 nm, M 405-695 nm, Y 405-700 nm
+  * PAV max |ΔD|               : C 0.001575, M 0.001337, Y 0.001094 (Dmax: 2.477 / 2.008 / 1.924)
+  * Direct gray solve          : grayLogH=[0.03129395, 0.04207341, 0.02629899], L2 residual=7.36e-09 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0228, max ΔE00=0.0543 (random max 0.0506), max abs ΔY=0.000979 (d50 random 0.000867, ramp 0.000873, midpoint 1/128 0.000979; d65 max abs ΔY=0.000976), d50 LUT gray Y=0.18013714 (|ΔY|=0.000137), ramp monotone=true
+
+- kodak_ultra_endura_v1.json ("Kodak Professional Ultra Endura (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_ultra_endura.json
+  * Upstream SHA-256           : 319fa2514e9a6809fd09ce587c4f714effc035e7f9ebaeb3b55d9bc1b52c2a72
+  * Output SHA-256             : 4c570e4c9b81d3cc1ac082afbd4bcedd2111a56e841067a7642c2ea521627c71
+  * Native dye bands           : C 405-695 nm, M 405-700 nm, Y 405-695 nm
+  * PAV max |ΔD|               : C 0.001575, M 0.001236, Y 0.000977 (Dmax: 2.387 / 1.520 / 2.131)
+  * Direct gray solve          : grayLogH=[0.04090494, 0.06200150, 0.07419372], L2 residual=3.10e-09 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0259, max ΔE00=0.0607 (random max 0.0477), max abs ΔY=0.001171 (d50 random 0.000996, ramp 0.001140, midpoint 1/128 0.001171; d65 max abs ΔY=0.001166), d50 LUT gray Y=0.18008569 (|ΔY|=0.000086), ramp monotone=true
+
+- kodak_ektacolor_edge_v1.json ("Kodak Ektacolor Edge (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_ektacolor_edge.json
+  * Upstream SHA-256           : 5db23694d478c35cc0f96d42f94da79e552b2f8eb0853767449a24ac0f0f890e
+  * Output SHA-256             : d10042340e9064b109f2b708404b3262a06a2aaf9867146c534b27cdaa9b2cbc
+  * Native dye bands           : C 400-695 nm, M 400-695 nm, Y 405-695 nm
+  * PAV max |ΔD|               : C 0.001511, M 0.001326, Y 0.000847 (Dmax: 2.251 / 2.018 / 1.844)
+  * Direct gray solve          : grayLogH=[0.04378809, 0.03411647, 0.03590165], L2 residual=3.13e-09 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0214, max ΔE00=0.0561 (random max 0.0477), max abs ΔY=0.000911 (d50 random 0.000808, ramp 0.000862, midpoint 1/128 0.000911; d65 max abs ΔY=0.000910), d50 LUT gray Y=0.18010415 (|ΔY|=0.000104), ramp monotone=true
+
+2026-12-19 — Review hardening (129³ film LUTs, §7 views, D50 alignment, notices)
+--------------------------------------------------------------------------------
+Changes applied over the initial v1 import:
+1. Film LUT grid promotion (P1 #4):
+   - Promoted `kodak_2383_v1.json` and `kodak_2393_v1.json` from `grid=65` to
+     `grid=129` (`129³` tetrahedral LUT) after direct-vs-tetrahedral LUT
+     verification showed 65³ exceeded the `max_abs_dY <= 0.002` gate on film
+     transmission spectra (`0.002409` on 2383, `0.004235` on 2393 at the first
+     cell diagonal midpoint `(1/128, 1/128, 1/128)`).
+   - Retained `grid=65` for `kodak_endura_premier_v1.json` and
+     `fuji_crystal_archive_typeii_v1.json`, both of which pass all gates at 65³.
+2. §7 viewing contract enforcement (P2 #15):
+   - Restricted film `transmission` stocks (`kodak_2383_v1`, `kodak_2393_v1`) to
+     `default_view="xenon"` and `allowed_views=["xenon"]` (removed `d50`/`d65`).
+   - Kept paper `reflection` stocks at `default_view="d50"`,
+     `allowed_views=["d50", "d65"]`.
+3. Derived approximation disclosure & third-party notices (P1 #8):
+   - Updated visible `name` strings to explicitly carry `(Derived)` and added
+     `"approximation": true` to all entries in `manifest.json` while keeping
+     stable `id` values unchanged.
+   - Added `COLOUR_BSD3_LICENSE.txt` and referenced it in `spectral_standards.json`,
+     film stock provenance, `manifest.json`, `data/CMakeLists.txt`, and this file.
+4. D50 PCS white alignment (P2 #12) & byte-exact LF pinning (P1 #3):
+   - Aligned `import_print_stock.py` D50 constant to C++ `PCS_D50 = (0.96422, 1.0, 0.82521)`
+     and re-verified `grayLogH` neutral calibration.
+   - Added `.gitattributes` rule `data/print_stocks/** -text` so all assets
+     preserve exact LF bytes on Windows checkouts.
+
+Per-stock conversion & verification summary
+-------------------------------------------
+Upstream spektrafilm commit SHA : 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc
+Upstream spektrafilm version    : 0.3.2 (profiles created 2026-05-28)
+Conversion tool                 : tools/art-mcp/skills/film-negative/scripts/import_print_stock.py
+
+NOTE: "Direct gray solve residual" measures the exact binary64 Gauss-Newton
+calibration fit at scene gray (0.18) under direct 401-pt spectral integration.
+"Tetrahedral LUT interpolation error" separately measures runtime float32-node
+tetrahedral LUT lookup vs direct binary64 integration over 100,000 seeded
+uniform density triples (`default_rng(42)`), 4,096 neutral scene ramp steps
+`0.18 * 2^EV` across `[-24, +20]`, gray (0.18), corners, and cell midpoints
+including `(1/128, 1/128, 1/128)` across every allowed view (gate:
+`max_abs_dY <= 0.002`, `p99_dE00 <= 0.1`, `max_dE00 <= 1.0`). Neither metric
+constitutes held-out physical print accuracy.
+
+- kodak_2383_v1.json ("Kodak Vision 2383 (Derived)", film / transmission, grid=129, allowed: [xenon])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_2383.json
+  * Upstream SHA-256           : eb7fdfa3b75a909bf5c400802f7401160c8017ed1ac3e8e0d1c8448d56fbe184
+  * Output SHA-256             : 400c82b3d2cc3cf28ac978ff2b040b7a810fbe1f9a6a19715b7bf17c54bf56b1
+  * Native dye bands           : C 380-750 nm, M 380-745 nm, Y 380-750 nm
+  * PAV max |ΔD|               : C 0.001272, M 0.001247, Y 0.000835 (Dmax: 3.801 / 3.294 / 3.023)
+  * Direct gray solve          : grayLogH=[0.01048537, 0.02929009, 0.05132564], L2 residual=1.79e-9 (direct Y=0.18000000)
+  * LUT error @ 65³ (REJECTED) : xenon p99 ΔE00=0.0519, max ΔE00=0.1364, max abs ΔY=0.002409 (midpoint 1/128)
+  * LUT error @ 129³ (PASS)    : xenon p99 ΔE00=0.0130, max ΔE00=0.0427 (random max 0.0311), max abs ΔY=0.000624 (random 0.000500, ramp 0.000583, first-cell midpoint 0.000624), LUT gray Y=0.18008492 (|ΔY|=0.000085), ramp monotone=true
+
+- kodak_2393_v1.json ("Kodak Vision Premier 2393 (Derived)", film / transmission, grid=129, allowed: [xenon])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_2393.json
+  * Upstream SHA-256           : b564aece5e9fe43a5c7878d661a8c260c9f73a647a55899596c78487c79678dc
+  * Output SHA-256             : b7e15d4a0a0c3649977073131c1164c5b3ab28a5ad28920b922669960979ffb5
+  * Native dye bands           : C 380-745 nm, M 380-745 nm, Y 380-745 nm
+  * PAV max |ΔD|               : C 0.001041, M 0.001203, Y 0.000835 (Dmax: 4.626 / 4.480 / 4.230)
+  * Direct gray solve          : grayLogH=[0.07464019, -0.01306162, -0.04079644], L2 residual=2.94e-9 (direct Y=0.18000000)
+  * LUT error @ 65³ (REJECTED) : xenon p99 ΔE00=0.0873, max ΔE00=0.2260, max abs ΔY=0.004235 (midpoint 1/128)
+  * LUT error @ 129³ (PASS)    : xenon p99 ΔE00=0.0216, max ΔE00=0.0640 (random max 0.0425), max abs ΔY=0.001111 (random 0.000868, ramp 0.000999, first-cell midpoint 0.001111), LUT gray Y=0.18010717 (|ΔY|=0.000107), ramp monotone=true
+
+- kodak_endura_premier_v1.json ("Kodak Professional Endura Premier (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/kodak_endura_premier.json
+  * Upstream SHA-256           : fd37807d61eb730cda54e85d36640e35a0f8da58666bfc6aa83db888b2e364c2
+  * Output SHA-256             : 993b8e4aeb298b63ef23105bcb5b8932258c90124d915f04c45caf7c6ec9aa25
+  * Native dye bands           : C 405-695 nm, M 405-695 nm, Y 405-695 nm
+  * PAV max |ΔD|               : C 0.001575, M 0.001337, Y 0.001273 (Dmax: 2.425 / 1.890 / 1.919)
+  * Direct gray solve          : grayLogH=[0.04426961, 0.01546872, 0.02419557], L2 residual=1.78e-9 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0222, max ΔE00=0.0530 (random max 0.0485), max abs ΔY=0.000943 (d50 random 0.000831, ramp 0.000884, midpoint 1/128 0.000943; d65 max abs ΔY=0.000938), d50 LUT gray Y=0.18008193 (|ΔY|=0.000082), ramp monotone=true
+
+- fuji_crystal_archive_typeii_v1.json ("Fujicolor Crystal Archive Type II (Derived)", paper / reflection, grid=65, allowed: [d50, d65])
+  * Upstream file              : src/spektrafilm/data/profiles/fujifilm_crystal_archive_typeii.json
+  * Upstream SHA-256           : 0db98e5b8e2ed5248696e62bc39b7f21459a8812d64049b1275d7be995af873b
+  * Output SHA-256             : e0eef97c3070af22b1c8239ef3bd06d4638f774d8acc6d25969191d917d128e7
+  * Native dye bands           : C 380-720 nm, M 385-720 nm, Y 380-720 nm
+  * PAV max |ΔD|               : C 0.001575, M 0.001337, Y 0.001086 (Dmax: 2.445 / 2.184 / 1.958)
+  * Direct gray solve          : grayLogH=[0.02279325, 0.04712338, 0.03070460], L2 residual=3.89e-9 (direct Y=0.18000000 under d50)
+  * LUT error @ 65³ (PASS)     : worst across [d50, d65]: p99 ΔE00=0.0235, max ΔE00=0.0648 (random max 0.0520), max abs ΔY=0.000991 (d50 random 0.000880, ramp 0.000876, midpoint 1/128 0.000991; d65 max abs ΔY=0.000987), d50 LUT gray Y=0.18015633 (|ΔY|=0.000156), ramp monotone=true
+
+Spectral standards (`spectral_standards.json`, SHA-256:
+f44814c13f1c9657dd669b07d4c272d0e5cb72fadb7f1340ae9d33b3de739555):
+- `cie_1931_2deg`: Official CIE 1 nm CIE 1931 2-degree standard observer
+  (ISO/CIE 11664-1:2019, DOI 10.25039/CIE.DS.xvudnb9b, CC BY-SA 4.0), sliced to
+  380..780 nm.
+- `illuminants.d50`: Official CIE 1 nm Standard Illuminant D50
+  (ISO/CIE 11664-2:2022, DOI 10.25039/CIE.DS.etgmuqt5, CC BY-SA 4.0), sliced to
+  380..780 nm and peak-normalized to 1.0.
+- `illuminants.d65`: Official CIE 1 nm Standard Illuminant D65
+  (ISO/CIE 11664-2:2022, DOI 10.25039/CIE.DS.hjfjmt59, CC BY-SA 4.0), sliced to
+  380..780 nm and peak-normalized to 1.0.
+- `illuminants.xenon`: Kinoton 75P cinema xenon arc projector SPD from
+  `colour-science/colour` commit fd4f08c8e08baed1349a73abf05ec7eac24debd4
+  (Houston2015a, BSD-3-Clause; see `COLOUR_BSD3_LICENSE.txt`; referenced as
+  `K75P` in spektrafilm), resampled piecewise-linearly from 2 nm (380..780 nm)
+  to 1 nm and peak-normalized to 1.0.
+
+
+2026-12-19 — Initial v1 import for ART Stage 3 Print Projection
+---------------------------------------------------------------
+Initial schema conversion from spektrafilm 0.3.2
+(commit 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc):
+1. Optical density scaling:
+   Preserved spektrafilm's exact additive Beer-Lambert optical density
+   `base_density(λ) + Σ_c D_c * channel_density[λ, c]` by mapping
+   `baseD_eff(λ) = base_density(λ) + Σ_c Dmin_c * channel_density[λ, c]` and
+   `deltaD[c](λ) = (Dmax_c - Dmin_c) * channel_density[λ, c]`.
+   For paper reflection stocks, `baseR = clamp(10^(-baseD_eff), 1e-12, 1.0)`.
+2. Wavelength resampling:
+   Resampled upstream 81-point 5 nm spectra (`380..780 nm`) to 401-point 1 nm
+   spectra (`380..780 nm`) via piecewise-linear interpolation (`numpy.interp`)
+   with boundary-hold extrapolation outside valid UV/IR dye bands.
+3. Monotonicity repair (Pool-Adjacent-Violators, equal weights):
+   Clamped minor negative toe ripples (~-0.001 D) to `[0, 12]` and applied
+   equal-weight PAV isotonic regression to satisfy ART's strict nondecreasing
+   PCHIP sensitometry requirement.
+4. Synthetic coupling:
+   Set declared synthetic starting coupling `sceneMatrix = I`,
+   `beta = [0.6, 0.6, 0.6]`, `layerMix = I`, `flashRatio = [1, 1, 1]`.

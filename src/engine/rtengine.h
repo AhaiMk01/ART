@@ -34,6 +34,7 @@
 #include "settings.h"
 #include "tweakoperator.h"
 #include "utils.h"
+#include <cstdint>
 #include <ctime>
 #include <glibmm.h>
 #include <lcms2.h>
@@ -302,6 +303,7 @@ public:
                                  const procparams::CropParams &cp, int cx,
                                  int cy, int cw, int ch, int skip) = 0;
     virtual void getWindow(int &cx, int &cy, int &cw, int &ch, int &skip) = 0;
+    virtual void cropFailed(const Glib::ustring &error) { (void)error; }
 };
 
 /** This listener is used when the full size of the final image has been changed
@@ -453,14 +455,6 @@ public:
     virtual void autoContrastChanged(double autoContrast) = 0;
 };
 
-class FilmNegListener {
-public:
-    virtual ~FilmNegListener() = default;
-    virtual void filmRefValuesChanged(
-        const procparams::FilmNegativeParams::RGB &refInput,
-        const procparams::FilmNegativeParams::RGB &refOutput) = 0;
-};
-
 /** This class represents a detailed part of the image (looking through a kind
  * of window). It can be created and destroyed with the appropriate members of
  * StagedImageProcessor. Several crops can be assigned to the same image.   */
@@ -480,6 +474,21 @@ public:
     virtual void setListener(DetailedCropListener *il) {}
     /** Destroys the crop. */
     virtual void destroy() {}
+    /** If true, the image given to the listener as `imgtrue` is in sRGB
+     * (relative colorimetric, with black point compensation), whatever the
+     * output profile of the processing parameters, the working profile and
+     * the settings of the histogram or of the monitor say. Used for rendering
+     * images for other programs, which must not depend on the configuration. */
+    virtual void setSRGBOutput(bool yes) {}
+    /** If true, the crop is meant to be kept and updated over and over (e.g.
+     * a preview rendered on request) instead of being created for a single
+     * update.  The processor then tells it what changed in the meantime, even
+     * if it has no listener, and fullUpdate() redoes only what depends on
+     * those changes (and what changed in the window); the first one still
+     * does everything.  The window must be given by the listener. */
+    virtual void setIncremental(bool yes) {}
+    /** Waits until the update in progress (if any) is over. */
+    virtual void waitIdle() {}
 };
 
 enum GamutCheck { GAMUT_CHECK_OFF, GAMUT_CHECK_OUTPUT, GAMUT_CHECK_MONITOR };
@@ -567,6 +576,9 @@ public:
     virtual bool getAutoWB(ColorTemp &out, double equal) = 0;
     virtual void getCamWB(ColorTemp &out) = 0;
     virtual void getSpotWB(int x, int y, int rectSize, ColorTemp &out) = 0;
+    /** Like getSpotWB, for the rectangle of size w x h whose top left corner
+     * is (x, y); all in full-image coordinates (see getFullWidth()). */
+    virtual void getSpotWBRect(int x, int y, int w, int h, ColorTemp &out) = 0;
 
     virtual void getAutoCrop(double ratio, int &x, int &y, int &w, int &h) = 0;
 
@@ -591,7 +603,6 @@ public:
     virtual void setImageTypeListener(ImageTypeListener *l) = 0;
     virtual void setAutoLogListener(AutoLogListener *l) = 0;
     virtual void setAutoDeconvRadiusListener(AutoDeconvRadiusListener *l) = 0;
-    virtual void setFilmNegListener(FilmNegListener *l) = 0;
 
     virtual void setMonitorProfile(const Glib::ustring &monitorProfile,
                                    RenderingIntent intent) = 0;
@@ -626,6 +637,30 @@ void cleanup();
 
 /** This class  holds all the necessary information to accomplish the full
  * processing of the image */
+enum class RenderIntent { DISPLAY, SCENE_LINEAR };
+
+struct PrintStockAccessPolicy;
+
+struct ExportAuditInfo {
+    std::string renderIntent;
+    std::string requestedDrt;
+    std::string effectiveDrt;
+    std::vector<std::string> suppressedTools;
+    std::string actualView;
+    std::string stockSha256;
+    std::string standardsSha256;
+    std::string modelType;
+    std::string quality;
+    std::string workingProfile;
+    std::string outputProfile;
+    bool gamutCompressorActive = false;
+    bool gamutCompressed = false;
+    double gamutAffectedFrac = 0.0;
+    std::string gamutPath;
+    std::string errorCode;
+    std::string errorMessage;
+};
+
 class ProcessingJob {
 
 public:
@@ -667,6 +702,19 @@ public:
     static void destroy(ProcessingJob *job);
 
     virtual bool fastPipeline() const = 0;
+    virtual RenderIntent renderIntent() const { return RenderIntent::DISPLAY; }
+    virtual void setRenderIntent(RenderIntent intent) { (void)intent; }
+    virtual const PrintStockAccessPolicy *printStockAccessPolicy() const
+    {
+        return nullptr;
+    }
+    virtual void
+    setPrintStockAccessPolicy(const PrintStockAccessPolicy &policy)
+    {
+        (void)policy;
+    }
+    virtual ExportAuditInfo *exportAuditOut() const { return nullptr; }
+    virtual void setExportAuditOut(ExportAuditInfo *out) { (void)out; }
 };
 
 /** This function performs all the image processing steps corresponding to the
@@ -686,6 +734,28 @@ public:
 IImagefloat *processImage(ProcessingJob *job, int &errorCode,
                           ProgressListener *pl = nullptr, bool flush = false);
 
+/** Options for processRawToDNG(). */
+struct RawDNGOptions {
+    bool demosaic = false;  // linear 3-channel DNG instead of a CFA one
+    bool neutral = false;   // don't bake the white balance into the data
+    int bits = 16;          // 16 (uint) or 32 (float)
+    bool clip_max = false;  // CFA: WhiteLevel = max (not min) of the clip levels
+    bool original_levels = false; // keep the black and white levels of the
+                                  // raw file (black level stored in the DNG,
+                                  // data not rescaled to 0..65535). Implies
+                                  // neutral
+    bool lens_opcodes = false; // convert the embedded lens corrections to
+                               // DNG opcodes (distortion, vignetting)
+};
+
+/** Apply only the raw preprocessing steps (up to demosaicing, which is
+ * optional) described by params to the (raw, Bayer) image ii and save the
+ * result as a DNG.
+ * @return 0 on success */
+int processRawToDNG(InitialImage *ii, const procparams::ProcParams &params,
+                    const RawDNGOptions &opts, const Glib::ustring &outfile,
+                    ProgressListener *pl = nullptr);
+
 /** A spot to sample: the centre (frame pixels, as for the crop) of a
  * size x size square. */
 struct SpotSample {
@@ -704,7 +774,7 @@ enum class SpotSpace { WORKING, INPUT /* camera */ };
  * CONVERTED: linear RGB right after the film-negative conversion and the
  *   input -> working colour conversion, in the working space, before scene
  *   exposure and grading; 0..65535, not clamped. */
-enum class SpotStage { SOURCE, CONVERTED };
+enum class SpotStage { SOURCE, CONVERTED, PROJECTION_INPUT, PROJECTED };
 
 struct SpotRequest {
     int size = 32;
@@ -720,7 +790,7 @@ struct SpotResult {
     int height = 0;
     std::vector<SpotSample> spots;
     SpotStage stage = SpotStage::SOURCE;
-    std::string film;  // CONVERTED: disabled|power_law|density|namicolor
+    std::string film;  // CONVERTED: disabled|namicolor
     double w = 0.0;    // CONVERTED: the Cineon reference white of the profile
     std::string error; // set when a spot is outside the frame or a stage fails
 };
@@ -751,10 +821,12 @@ struct StageStatsRequest {
     // through the sRGB curve, no colour management. A view of the data, not
     // a rendering.
     std::string imagePath;
+    bool overwritePreview = false;
 };
 
 struct StageChannelStats {
     double min = 0, max = 0, mean = 0, p01 = 0, p50 = 0, p99 = 0;
+    double negativeFrac = 0.0, aboveOneFrac = 0.0, floorHitFrac = 0.0;
     long long below = 0, above = 0, nonfinite = 0;
     std::vector<long long> hist;
 };
@@ -765,8 +837,36 @@ struct StageStatsResult {
     int sourceWidth = 0, sourceHeight = 0;   // the cropped frame it came from
     double w = 0.0;                          // Cineon reference white used
     double lo = 0.0, hi = 0.0;               // histogram range
+    double anyAboveOneFrac = 0.0, allAboveOneFrac = 0.0;
+    double preToneAnyAboveOneFrac = 0.0, preToneAllAboveOneFrac = 0.0;
     std::string film;
     StageChannelStats ch[3];
+    // Stage 3 print projection observer fields (PROJECTION_INPUT / PROJECTED)
+    std::string workingProfile;
+    std::string domain;
+    double region[4] = {0.0, 0.0, 1.0, 1.0};
+    bool sampled = false;
+    bool hasProjectionMetrics = false;
+    bool projIsAgx = false;
+    double negVirtualFrac = 0.0;
+    double hdLowHitFrac[3] = {0.0, 0.0, 0.0};
+    double hdHighHitFrac[3] = {0.0, 0.0, 0.0};
+    double agxLowRailHitFrac[3] = {0.0, 0.0, 0.0};
+    double agxHighRailHitFrac[3] = {0.0, 0.0, 0.0};
+    std::string effectiveDrt;
+    std::string stockSha256;
+    std::string standardsSha256;
+    std::string modelType;
+    std::string quality;
+    std::string actualView;
+    int bins = 0;
+    uint64_t projTotalPixels = 0;
+    uint64_t negVirtualCount = 0;
+    uint64_t hdLowHits[3] = {0, 0, 0};
+    uint64_t hdHighHits[3] = {0, 0, 0};
+    uint64_t agxLowRailHits[3] = {0, 0, 0};
+    uint64_t agxHighRailHits[3] = {0, 0, 0};
+    std::vector<std::string> suppressedTools;
     std::string error;
 };
 
@@ -781,28 +881,6 @@ std::string stageStatsJson(const StageStatsResult &res);
  * contract failures) */
 bool stageStats(ProcessingJob *job, const StageStatsRequest &req,
                 StageStatsResult &res, int &errorCode);
-
-/** Options for processRawToDNG(). */
-struct RawDNGOptions {
-    bool demosaic = false;  // linear 3-channel DNG instead of a CFA one
-    bool neutral = false;   // don't bake the white balance into the data
-    int bits = 16;          // 16 (uint) or 32 (float)
-    bool clip_max = false;  // CFA: WhiteLevel = max (not min) of the clip levels
-    bool original_levels = false; // keep the black and white levels of the
-                                  // raw file (black level stored in the DNG,
-                                  // data not rescaled to 0..65535). Implies
-                                  // neutral
-    bool lens_opcodes = false; // convert the embedded lens corrections to
-                               // DNG opcodes (distortion, vignetting)
-};
-
-/** Apply only the raw preprocessing steps (up to demosaicing, which is
- * optional) described by params to the (raw, Bayer) image ii and save the
- * result as a DNG.
- * @return 0 on success */
-int processRawToDNG(InitialImage *ii, const procparams::ProcParams &params,
-                    const RawDNGOptions &opts, const Glib::ustring &outfile,
-                    ProgressListener *pl = nullptr);
 
 /** This class is used to control the batch processing. The class implementing
  * this interface will be called when the full processing of an image is ready

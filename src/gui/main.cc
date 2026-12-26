@@ -31,6 +31,8 @@
 #include "../utils/pathutils.h"
 #include "printhelp.h"
 #include "rtimage.h"
+#include "../engine/remote/remote_reply.h"
+#include "remotecmd.h"
 #include "rtwindow.h"
 #include "session.h"
 #include "shortcutsmanager.h"
@@ -54,7 +56,12 @@
 #else // WIN32
 #include "conio.h"
 #include <glibmm/thread.h>
+#include <windows.h>
 #endif
+
+#include <csignal>
+#include "dialogs/macwindow.h"
+#include <gio/gio.h>
 
 #ifdef WITH_MIMALLOC
 #include <mimalloc.h>
@@ -79,7 +86,12 @@ bool simpleEditor = false;
 bool gimpPlugin = false;
 bool remote = false;
 bool is_session = false;
-bool liveControl = false; // --live-control
+// --cmd mode: the command (verb and arguments) to send to the running instance
+bool cmd_mode = false;
+// the -S* session options are translated to commands, but (unlike --cmd) they
+// still start the GUI when no instance is running
+bool cmd_start_ok = false;
+std::vector<Glib::ustring> cmd_args;
 
 namespace {
 
@@ -99,7 +111,7 @@ void process_help_params(int argc, char **argv)
         if (currParam.length() > 1 && currParam[0] == '-') {
             switch (currParam[1]) {
             case 'v':
-                std::cout << RTNAME << ", version " << RTVERSION << std::endl;
+                std::cout << ART_NAME << ", version " << ART_VERSION << std::endl;
                 exit(0);
             case '?':
             case 'h':
@@ -123,6 +135,7 @@ void process_help_params(int argc, char **argv)
 int processLineParams(int argc, char **argv)
 {
     Glib::setenv("ART_IS_SESSION", "0");
+    Glib::setenv("ART_IS_CMD", "0");
     int ret = 1;
     for (int iArg = 1; iArg < argc; iArg++) {
         Glib::ustring currParam(argv[iArg]);
@@ -139,7 +152,7 @@ int processLineParams(int argc, char **argv)
 #endif
 
             case 'v':
-                printf("%s, version %s\n", RTNAME, RTVERSION);
+                printf("%s, version %s\n", ART_NAME, ART_VERSION);
                 ret = 0;
                 break;
 
@@ -153,10 +166,19 @@ int processLineParams(int argc, char **argv)
                 break;
 
             case '-':
-                if (currParam == "--live-control") {
-                    break; // read in main()
+                if (currParam == "--cmd") {
+                    // everything after --cmd is the command and its arguments
+                    cmd_mode = true;
+                    for (++iArg; iArg < argc; ++iArg) {
+                        cmd_args.emplace_back(fname_to_utf8(argv[iArg]));
+                    }
+                    if (cmd_args.size() == 1 && cmd_args[0] == "help") {
+                        ART_print_help(argv[0], true);
+                        ret = 0;
+                    }
+                    break;
                 }
-                if (currParam.substr(5) == "--gtk" ||
+                if (currParam.substr(0, 5) == "--gtk" ||
                     currParam == "--g-fatal-warnings") {
                     break;
                 }
@@ -171,35 +193,42 @@ int processLineParams(int argc, char **argv)
 
             case 'S':
                 if (remote) {
-                    Glib::setenv("ART_IS_SESSION", "1");
-                    if (currParam == "-S") {
-                        if (iArg + 1 < argc && argv[iArg + 1][0] != '-') {
-                            ++iArg;
-                            art::gui::session::load(
-                                Glib::ustring(fname_to_utf8(argv[iArg])));
-                        } else {
-                            art::gui::session::load(art::gui::session::filename() +
-                                               ".last");
-                        }
-                        break;
-                    } else if (currParam == "-Sc") {
-                        art::gui::session::clear();
-                        break;
-                    } else if (currParam == "-Sa" || currParam == "-Sr" || currParam == "-So") {
-                        std::vector<Glib::ustring> fnames;
+                    // translated into the equivalent --cmd session command
+                    const auto collect = [&](bool &any) {
                         ++iArg;
                         while (iArg < argc && argv[iArg][0] != '-') {
-                            fnames.emplace_back(fname_to_utf8(argv[iArg]));
+                            cmd_args.emplace_back(fname_to_utf8(argv[iArg]));
+                            any = true;
                             ++iArg;
                         }
-                        if (currParam != "-Sr") {
-                            art::gui::session::add(fnames);
-                            if (currParam == "-So" && !fnames.empty()) {
-                                argv1 = Glib::ustring(fname_to_utf8(fnames[0]));
-                            }
-                        } else {
-                            art::gui::session::remove(fnames);
+                        --iArg;
+                    };
+                    bool any = false;
+                    if (currParam == "-S") {
+                        cmd_args = {"session", "load"};
+                        if (iArg + 1 < argc && argv[iArg + 1][0] != '-') {
+                            collect(any);
                         }
+                    } else if (currParam == "-Sc") {
+                        cmd_args = {"session", "clear"};
+                    } else if (currParam == "-Sa") {
+                        cmd_args = {"session", "add"};
+                        collect(any);
+                    } else if (currParam == "-Sr") {
+                        cmd_args = {"session", "remove"};
+                        collect(any);
+                    } else if (currParam == "-So") {
+                        cmd_args = {"session", "open"};
+                        collect(any);
+                    }
+                    if (!cmd_args.empty()) {
+                        // old behaviour: switch to the session view, start
+                        // the GUI if needed
+                        if (cmd_args[1] != "open") {
+                            cmd_args.insert(cmd_args.begin() + 1, "--show");
+                        }
+                        cmd_mode = true;
+                        cmd_start_ok = true;
                         break;
                     }
                 }
@@ -281,6 +310,73 @@ static gboolean osx_open_file_cb(GtkosxApplication *a, gchar *pth,
 
 #endif // __APPLE__
 
+namespace {
+
+/**
+ * The macOS (and Windows/Linux) bundle launchers start a private D-Bus session
+ * daemon for ART and flag it with ART_PRIVATE_DBUS. Nothing else ever stops it,
+ * so it would outlive ART, running in the background after quitting.
+ *
+ * The primary instance (i.e. not one that just forwarded its command line to a
+ * running one) stops it when it is done. The pid must be fetched while the bus
+ * is up, and the daemon killed only after the application object is gone:
+ * GDBus exits the process as soon as the session bus connection is closed,
+ * which would skip the shutdown work done in ~RTApplication.
+ */
+class PrivateBusGuard {
+public:
+    PrivateBusGuard()
+    {
+        if (!g_getenv("ART_PRIVATE_DBUS")) {
+            return;
+        }
+        GError *err = nullptr;
+        GDBusConnection *c = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+        if (!c) {
+            g_clear_error(&err);
+            return;
+        }
+        GVariant *r = g_dbus_connection_call_sync(
+            c, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+            g_variant_new("(s)", "org.freedesktop.DBus"), G_VARIANT_TYPE("(u)"),
+            G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &err);
+        if (r) {
+            guint32 pid = 0;
+            g_variant_get(r, "(u)", &pid);
+            g_variant_unref(r);
+            pid_ = pid;
+        } else {
+            g_clear_error(&err);
+        }
+        g_object_unref(c);
+    }
+
+    ~PrivateBusGuard()
+    {
+        if (stop_ && pid_ > 1) {
+#ifdef WIN32
+            // no kill()/SIGTERM on Windows
+            HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid_);
+            if (h) {
+                TerminateProcess(h, 0);
+                CloseHandle(h);
+            }
+#else
+            kill(pid_, SIGTERM);
+#endif
+        }
+    }
+
+    void stopOnExit(bool yes) { stop_ = yes; }
+
+private:
+    pid_t pid_ = 0;
+    bool stop_ = false;
+};
+
+} // namespace
+
 class RTApplication: public Gtk::Application {
 public:
     RTApplication()
@@ -300,7 +396,6 @@ public:
     ~RTApplication() override
     {
         if (rtWindow) {
-            rtWindow->setLiveControl(false);
             art::gui::session::save(art::gui::session::filename() + ".last");
             art::gui::session::clear();
             art::gui::Thumbnail::flushPendingWrites();
@@ -313,7 +408,20 @@ public:
 #endif // __APPLE__
     }
 
+    // valid after run(): Gio::Application::is_remote() asserts once the
+    // application has been unregistered, so record it while it is running
+    bool isPrimary() const { return primary_; }
+
 private:
+    void on_startup() override
+    {
+        // only the primary instance emits "startup"
+        primary_ = true;
+        Gtk::Application::on_startup();
+    }
+
+    bool primary_ = false;
+
     bool create_window()
     {
         if (rtWindow) {
@@ -332,7 +440,6 @@ private:
             rtWindow = create_rt_window();
             add_window(*rtWindow);
             rtWindow->setApplication(true);
-            rtWindow->initLiveControl(liveControl);
 #ifdef __APPLE__
             add_action("quit", sigc::slot<void>([this]() {
                            GThreadLock lck;
@@ -355,6 +462,33 @@ private:
     int on_command_line(
         const Glib::RefPtr<Gio::ApplicationCommandLine> &command_line) override
     {
+        if (atoi(command_line->getenv("ART_IS_CMD").c_str())) {
+            int argc = 0;
+            auto argv = command_line->get_arguments(argc);
+            // argv[0] is the base dir, argv[1] is "--cmd"
+            std::vector<Glib::ustring> args;
+            for (int i = 2; i < argc; ++i) {
+                args.emplace_back(argv[i]);
+            }
+            g_strfreev(argv);
+            const bool raise = !rtWindow;
+            if (raise &&
+                !atoi(command_line->getenv("ART_CMD_START").c_str())) {
+                command_line->print(
+                    art::engine::remote::failureDocument("no running instance"));
+                command_line->printerr("ART: error: no running instance\n");
+                return 1;
+            }
+            if (!create_window()) {
+                return 1;
+            }
+            if (raise) {
+                rtWindow->present();
+            }
+            remotecmd::run(rtWindow, command_line, args);
+            return command_line->get_exit_status();
+        }
+
         auto s = command_line->getenv("ART_IS_SESSION");
         is_session = (!s.empty() && atoi(s.c_str()));
 
@@ -527,11 +661,6 @@ int main(int argc, char **argv)
     argv2 = "";
 
     process_help_params(argc, argv);
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--live-control") == 0) {
-            liveControl = true;
-        }
-    }
 
     Glib::init(); // called by Gtk::Main, but this may be important for thread
                   // handling, so we call it ourselves now
@@ -577,11 +706,26 @@ int main(int argc, char **argv)
     options.rtSettings.lensfunDbDirectory = LENSFUN_DB_PATH;
 #endif // BUILD_BUNDLE
 
+    // `--cmd` is parsed later (process_command_line); the options are loaded
+    // before that, so look for it here
+    bool cmd_client = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--cmd") == 0) {
+            cmd_client = true;
+            break;
+        }
+    }
+
     Glib::ustring fatalError;
-    try {
-        Options::load();
-    } catch (Options::Error &e) {
-        fatalError = e.get_msg();
+    if (!cmd_client) {
+        // a command-mode client only talks to a running instance: it must not
+        // load the options (which also prints diagnostics to stdout, where
+        // only the reply of the command belongs)
+        try {
+            Options::load();
+        } catch (Options::Error &e) {
+            fatalError = e.get_msg();
+        }
     }
 
 #ifdef WIN32
@@ -616,7 +760,7 @@ int main(int argc, char **argv)
                     SetConsoleCtrlHandler(NULL, true);
                     // Set title of console
                     char consoletitle[128];
-                    sprintf(consoletitle, "%s %s Console", RTNAME, RTVERSION);
+                    sprintf(consoletitle, "%s %s Console", ART_NAME, ART_VERSION);
                     SetConsoleTitle(consoletitle);
                     // increase size of screen buffer
                     COORD c;
@@ -649,7 +793,7 @@ int main(int argc, char **argv)
         if (ret <= 0) {
             fflush(stdout);
             if (consoleOpened) {
-                printf("Press any key to exit " RTNAME "\n");
+                printf("Press any key to exit " ART_NAME "\n");
                 FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
                 getch();
             }
@@ -693,9 +837,53 @@ int main(int argc, char **argv)
     gdk_threads_init();
     gtk_init(&argc, &argv); // use the "--g-fatal-warnings" command line flag to
                             // make warnings fatal
-    initGUIColorManagement();
+    art::dialogs::installNativeWindowFix(); // macOS 27 transparent titlebars
+    if ((!cmd_mode || cmd_start_ok) && fatalError.empty()) {
+        // a pure remote-command client does not need it
+        //
+        // also, Options::load() failing means art::engine::init()
+        // never ran, so the engine's global settings pointer is null:
+        // touching the ICC store would segfault and hide the real
+        // error behind the fatal-error dialog below
+        initGUIColorManagement();
+    }
 
-    if (fatalError.empty() && remote) {
+    if (fatalError.empty() && remote && cmd_mode) {
+        // remote command: {base_dir, "--cmd", verb, args...}
+        std::vector<std::string> store;
+        store.push_back(options.ART_base_dir);
+        store.push_back("--cmd");
+        for (auto &a : cmd_args) {
+            store.push_back(a);
+        }
+        std::vector<char *> app_argv;
+        for (auto &a : store) {
+            app_argv.push_back(const_cast<char *>(a.c_str()));
+        }
+        app_argv.push_back(nullptr);
+        Glib::setenv("ART_IS_CMD", "1");
+        Glib::setenv("ART_CMD_START", cmd_start_ok ? "1" : "0");
+
+        PrivateBusGuard busGuard;
+        RTApplication app;
+        if (!cmd_start_ok) {
+            // never start a GUI just to run a command
+            bool is_remote = false;
+            try {
+                is_remote = app.register_application() && app.is_remote();
+            } catch (Glib::Error &) {
+            }
+            if (!is_remote) {
+                std::cout << art::engine::remote::failureDocument(
+                                 "no running instance")
+                          << std::flush;
+                std::cerr << "ART: error: no running instance" << std::endl;
+                return 1;
+            }
+        }
+        ret = app.run(int(app_argv.size()) - 1, app_argv.data());
+        busGuard.stopOnExit(app.isPrimary());
+    } else if (fatalError.empty() && remote) {
 #if 1 // ndef __APPLE__
         char *app_argv[2] = {const_cast<char *>(options.ART_base_dir.c_str())};
         int app_argc = 1;
@@ -709,35 +897,19 @@ int main(int argc, char **argv)
         auto app_argv = argv;
 #endif // __APPLE__
 
+        PrivateBusGuard busGuard;
         RTApplication app;
-        if (liveControl) {
-            // run() registers too (a no-op once registered); doing it first
-            // tells whether the command line will go to an ART already
-            // running, which keeps its own control-channel setting.
-            bool forwarded = false;
-            try {
-                forwarded = app.register_application() && app.is_remote();
-            } catch (Glib::Error &) {
-                // run() will report it
-            }
-            if (forwarded) {
-                std::cerr << "--live-control ignored: another ART is running; "
-                             "start with -N"
-                          << std::endl;
-            }
-        }
         ret = app.run(app_argc, app_argv);
+        busGuard.stopOnExit(app.isPrimary());
     } else {
         if (fatalError.empty() && init_rt()) {
             Gtk::Main m(&argc, &argv);
             gdk_threads_enter();
             const std::unique_ptr<RTWindow> rtWindow(create_rt_window());
-            rtWindow->initLiveControl(liveControl);
             if (gimpPlugin) {
                 show_gimp_plugin_info_dialog(rtWindow.get());
             }
             m.run(*rtWindow);
-            rtWindow->setLiveControl(false);
             gdk_threads_leave();
 
             if (gimpPlugin && rtWindow->epanel &&
@@ -761,7 +933,7 @@ int main(int argc, char **argv)
 #ifdef WIN32
 
     if (consoleOpened) {
-        printf("Press any key to exit " RTNAME "\n");
+        printf("Press any key to exit " ART_NAME "\n");
         fflush(stdout);
         FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
         getch();

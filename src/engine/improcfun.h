@@ -28,6 +28,7 @@
 #include "dcp.h"
 #include "gamutwarning.h"
 #include "ipmonitor.h"
+#include "ipprintprojection.h"
 #include "image16.h"
 #include "image8.h"
 #include "imagefloat.h"
@@ -41,6 +42,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace art { namespace engine {
 
@@ -56,6 +58,7 @@ class DenoisePools;
 
 class CLUTApplication;
 struct CTLGuideSet;
+struct PrintProjectionMetrics;
 
 class ImProcFunctions;
 class ImageSource;
@@ -94,6 +97,8 @@ public:
     {
         monitorTransform = xform;
         monitorFast.reset();
+        monitorSoftProofing_ = false;
+        monitorIntent_ = settings ? settings->monitorIntent : RI_RELATIVE;
     }
 
     void setDCPProfile(DCPProfile *dcp, const DCPProfile::ApplyState &as)
@@ -133,6 +138,43 @@ public:
     enum class Pipeline { THUMBNAIL, NAVIGATOR, PREVIEW, OUTPUT };
     void setPipeline(Pipeline pipeline) { cur_pipeline = pipeline; }
     bool process(Stage stage, Imagefloat *img);
+
+    /**
+     * The tools of STAGE_1..STAGE_3 as a single ordered list of steps, so
+     * that a caller can keep a copy of the image at any step boundary and
+     * resume from there (see StageCache).  process(Stage, img) runs all the
+     * steps of a stage.  STAGE_0 is not part of the list.
+     */
+    struct StopState {
+        int stage = -1;     // stage of the last step run
+        bool prev = false;  // a previous stage asked to stop: skip everything
+        bool cur = false;   // a tool of the current stage asked to stop
+        bool any() const { return prev || cur; }
+    };
+    static int numSteps();
+    static int stageBegin(Stage stage); // first step of the stage
+    static int stepIndex(const char *name);
+    static Stage stepStage(int step);
+    static const char *stepName(int step);
+    /** Copy into `dst` the ProcParams section(s) that the step reads. */
+    static void copyStepParams(int step, const ProcParams &src,
+                               ProcParams &dst);
+    /** Run steps [first, last).  Returns true if the pipeline must stop. */
+    bool processSteps(int first, int last, Imagefloat *img, StopState &stop);
+
+    /**
+     * The store of the masks that tools link to (LinkedMaskManager) holds
+     * images of the size of the one being processed, so every pipeline that
+     * keeps its intermediate images (each StageCache) needs one of its own:
+     * set it here for the duration of its run.  nullptr = the one of this
+     * object.  Returns the previous one.
+     */
+    LinkedMaskManager *setLinkedMaskManager(LinkedMaskManager *m)
+    {
+        auto prev = ext_linked_mask_mgr_;
+        ext_linked_mask_mgr_ = m;
+        return prev;
+    }
 
     void setViewport(int ox, int oy, int fw, int fh);
     void setOutputHistograms(LUTu *histToneCurve, LUTu *histCCurve,
@@ -197,6 +239,7 @@ public:
     void rgbCurves(Imagefloat *rgb);
     void blackAndWhite(Imagefloat *rgb);
     void toneCurve(Imagefloat *img);
+    void printProjection(Imagefloat *img);
     void saturationVibrance(Imagefloat *img);
     void filmSimulation(Imagefloat *img);
     void fillCTLPipette(CLUTApplication *clut, Imagefloat *img,
@@ -279,17 +322,83 @@ public:
                      const procparams::ColorManagementParams *cmp, int tr,
                      DenoiseInfoStore *dnstore);
 
-    bool filmNegativeProcess(Imagefloat *input, Imagefloat *output,
-                             FilmNegativeParams &fnp,
+    void filmNegativeProcess(Imagefloat *input, Imagefloat *output,
+                             const FilmNegativeParams &fnp,
                              const RAWParams &rawParams,
                              const ImageSource *imgsrc,
-                             const ColorTemp &currWB);
+                             const ColorTemp &currWB,
+                             std::vector<uint8_t> *floorHitMask = nullptr);
     void filmNegativeProcess(art::engine::Imagefloat *input,
                              art::engine::Imagefloat *output,
                              const procparams::FilmNegativeParams &params,
-                             bool rawSource, const Glib::ustring &sourceId);
+                             bool rawSource, const Glib::ustring &sourceId,
+                             const std::string &resolvedInputTRC = std::string(),
+                             std::vector<uint8_t> *floorHitMask = nullptr);
     /// True after a film conversion contract failure.
     bool filmNegativeContractFailed() const { return filmNegContractFailed; }
+
+    /// Clear per-evaluation Stage 3 print projection status before any stage runs.
+    void resetPrintProjectionState()
+    {
+        printProjectionFailed_ = false;
+        printProjectionApplied_ = false;
+        printProjectionGamutCompressorActive_ = false;
+        printProjectionGamutCompressed_ = false;
+        printProjectionGamutAffectedFrac_ = 0.0;
+        printProjectionGamutPath_.clear();
+        printProjectionError_.clear();
+        printProjectionErrorCode_.clear();
+    }
+
+    /// True after a Stage 3 print projection failure.
+    bool printProjectionFailed() const { return printProjectionFailed_; }
+    /// True only when Stage 3 print projection actually ran and succeeded.
+    bool printProjectionApplied() const { return printProjectionApplied_; }
+    void setPrintProjectionApplied(bool v) { printProjectionApplied_ = v; }
+    bool printProjectionGamutCompressorActive() const
+    {
+        return printProjectionGamutCompressorActive_;
+    }
+    bool printProjectionGamutCompressed() const
+    {
+        return printProjectionGamutCompressed_;
+    }
+    double printProjectionGamutAffectedFrac() const
+    {
+        return printProjectionGamutAffectedFrac_;
+    }
+    const std::string &printProjectionGamutPath() const
+    {
+        return printProjectionGamutPath_;
+    }
+    const std::string &printProjectionError() const
+    {
+        return printProjectionError_;
+    }
+    const std::string &printProjectionErrorCode() const
+    {
+        return printProjectionErrorCode_;
+    }
+    void setPrintProjectionMetricsOut(PrintProjectionMetrics *out)
+    {
+        printProjectionMetricsOut_ = out;
+    }
+    void setPrintProjectionRegion(const PrintProjectionRegion &reg)
+    {
+        printProjectionRegion_ = reg;
+    }
+    void clearPrintProjectionRegion()
+    {
+        printProjectionRegion_ = PrintProjectionRegion();
+    }
+    void setPrintProjectionAccessPolicy(const PrintStockAccessPolicy *policy)
+    {
+        printProjectionAccessPolicy_ = policy;
+    }
+    const PrintStockAccessPolicy *printProjectionAccessPolicy() const
+    {
+        return printProjectionAccessPolicy_;
+    }
 
 private:
     cmsHPROFILE monitor;
@@ -297,6 +406,8 @@ private:
     // set only when it is equivalent to monitorTransform (see ipmonitor.h)
     std::unique_ptr<MonitorMatrixTransform> monitorFast;
     std::unique_ptr<GamutWarning> gamutWarning;
+    bool monitorSoftProofing_ = false;
+    RenderingIntent monitorIntent_ = RI_RELATIVE;
 
     const ProcParams *params;
     double scale;
@@ -326,10 +437,27 @@ private:
 
     ProgressListener *plistener;
     bool filmNegContractFailed = false;
+    bool printProjectionFailed_ = false;
+    bool printProjectionApplied_ = false;
+    bool printProjectionGamutCompressorActive_ = false;
+    bool printProjectionGamutCompressed_ = false;
+    double printProjectionGamutAffectedFrac_ = 0.0;
+    std::string printProjectionGamutPath_;
+    std::string printProjectionError_;
+    std::string printProjectionErrorCode_;
+    PrintProjectionMetrics *printProjectionMetricsOut_ = nullptr;
+    PrintProjectionRegion printProjectionRegion_;
+    const PrintStockAccessPolicy *printProjectionAccessPolicy_ = nullptr;
     int progress_step;
     int progress_end;
 
-    LinkedMaskManager linked_mask_mgr_;
+    LinkedMaskManager &linked_mask_mgr()
+    {
+        return ext_linked_mask_mgr_ ? *ext_linked_mask_mgr_
+                                    : own_linked_mask_mgr_;
+    }
+    LinkedMaskManager own_linked_mask_mgr_;
+    LinkedMaskManager *ext_linked_mask_mgr_ = nullptr;
 
     gpu::BufferPool *gpuPool_;
 
@@ -356,8 +484,37 @@ private:
     bool needsLensfun();
     bool needsDCPProfile();
 
+    struct StepDesc;
+    static const std::vector<StepDesc> &steps();
+
     template <class Ret, class Method>
     Ret apply(const char *name, Method op, Imagefloat *img, bool can_skip_sync);
+};
+
+/// Makes `ipf` and this thread's abortPoint() abandon the work in flight once
+/// *gen moves.
+class AbortScope {
+public:
+    AbortScope(ImProcFunctions &ipf, const std::atomic<uint64_t> *gen):
+        ipf_(ipf), start_(gen ? gen->load(std::memory_order_acquire) : 0),
+        probe_(gen, start_), prev_(abortProbeSlot())
+    {
+        ipf_.setAbortToken(gen, start_);
+        abortProbeSlot() = gen ? &probe_ : nullptr;
+    }
+    ~AbortScope()
+    {
+        abortProbeSlot() = prev_;
+        ipf_.setAbortToken(nullptr, 0);
+    }
+    AbortScope(const AbortScope &) = delete;
+    AbortScope &operator=(const AbortScope &) = delete;
+
+private:
+    ImProcFunctions &ipf_;
+    const uint64_t start_; // one snapshot for both, declared before probe_
+    AbortProbe probe_;
+    const AbortProbe *prev_;
 };
 
 /** Sets res.width/height to the frame size fw x fh; OUT_OF_FRAME with
@@ -388,32 +545,12 @@ SpotStatus sampleSpots(ImProcFunctions &ipf, ImageSource *imgsrc,
  * failure.
  */
 bool filmStageStats(Imagefloat *img, const ProcParams &params,
-                    const StageStatsRequest &req, StageStatsResult &res);
+                    const StageStatsRequest &req, StageStatsResult &res,
+                    const std::vector<uint8_t> *floorHitMask = nullptr);
 
-/// Makes `ipf` and this thread's abortPoint() abandon the work in flight once
-/// *gen moves.
-class AbortScope {
-public:
-    AbortScope(ImProcFunctions &ipf, const std::atomic<uint64_t> *gen):
-        ipf_(ipf), start_(gen ? gen->load(std::memory_order_acquire) : 0),
-        probe_(gen, start_), prev_(abortProbeSlot())
-    {
-        ipf_.setAbortToken(gen, start_);
-        abortProbeSlot() = gen ? &probe_ : nullptr;
-    }
-    ~AbortScope()
-    {
-        abortProbeSlot() = prev_;
-        ipf_.setAbortToken(nullptr, 0);
-    }
-    AbortScope(const AbortScope &) = delete;
-    AbortScope &operator=(const AbortScope &) = delete;
-
-private:
-    ImProcFunctions &ipf_;
-    const uint64_t start_; // one snapshot for both, declared before probe_
-    AbortProbe probe_;
-    const AbortProbe *prev_;
-};
+bool projectionStageStats(Imagefloat *img, const ProcParams &params,
+                          const StageStatsRequest &req, StageStatsResult &res,
+                          const PrintProjectionMetrics *metrics,
+                          const std::vector<std::string> &suppressedTools);
 
 }} // namespace art::engine

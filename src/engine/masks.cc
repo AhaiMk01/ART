@@ -834,23 +834,37 @@ bool mask_postprocess(int width, int height, float scale,
 
 LinkedMaskManager::LinkedMaskManager() {}
 
+std::unordered_set<std::string>
+LinkedMaskManager::needed_keys(const art::engine::ProcParams &pparams)
+{
+    std::unordered_set<std::string> res;
+    for (auto p : pparams.get_maskable()) {
+        for (auto &m : p->get_masks()) {
+            if (m.enabled && m.linkedMask.enabled &&
+                !m.linkedMask.toolname.empty() && !m.linkedMask.name.empty()) {
+                res.insert(key(m.linkedMask.toolname, m.linkedMask.name));
+            }
+        }
+    }
+    return res;
+}
+
+
 void LinkedMaskManager::init(const art::engine::ProcParams &pparams)
 {
     masks_.clear();
-    needed_.clear();
+    needed_ = needed_keys(pparams);
+}
 
-    const auto add = [&](const std::vector<procparams::Mask> &masks) -> void {
-        for (auto &m : masks) {
-            if (m.enabled && m.linkedMask.enabled &&
-                !m.linkedMask.toolname.empty() && !m.linkedMask.name.empty()) {
-                needed_.insert(key(m.linkedMask.toolname, m.linkedMask.name));
-            }
+
+bool LinkedMaskManager::covers(const art::engine::ProcParams &pparams) const
+{
+    for (auto &k : needed_keys(pparams)) {
+        if (needed_.find(k) == needed_.end()) {
+            return false;
         }
-    };
-    auto mp = pparams.get_maskable();
-    for (auto p : mp) {
-        add(p->get_masks());
     }
+    return true;
 }
 
 bool LinkedMaskManager::store_mask(const Glib::ustring &toolname,
@@ -909,7 +923,18 @@ bool LinkedMaskManager::apply_mask(const Glib::ustring &toolname,
     constexpr uint32_t shift = 16U;
     constexpr uint32_t bitmask = (uint32_t(1) << shift) - 1U;
 
-    assert(out1);
+    // the stored mask is of the size of the image when it was made: if the
+    // masks to apply it to are not of that size (or the mask is empty), it
+    // cannot be used, and going on would read and write out of bounds
+    if (!out1 || out1->width() != W || out1->height() != H ||
+        (out2 && (out2->width() != W || out2->height() != H))) {
+        if (plistener) {
+            plistener->error(Glib::ustring::compose(
+                art::utils::M("LINKED_MASK_NOT_FOUND_WARNING"), toolname,
+                name));
+        }
+        return false;
+    }
 
 #ifdef _OPENMP
 #pragma omp parallel for if (multithread)

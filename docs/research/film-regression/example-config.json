@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "rolls": {
+    "synthetic-demo": {
+      "picks": "example-picks.json",
+      "provenance": {
+        "capture": "synthetic linear transmissions",
+        "sampling_stage": "source",
+        "original_engine_build": "synthetic fixture",
+        "slope_reference": "Slopes fixed by the synthetic generator before any evaluation"
+      },
+      "fit_options": {
+        "slopes": "0.8,1.05",
+        "green": "1,-0.4"
+      },
+      "holdouts": [
+        {"frame": "f1", "object_id": "eval-object"},
+        {"frame": "f3"}
+      ],
+      "stage_measurements": "example-stage.json"
+    }
+  }
+}

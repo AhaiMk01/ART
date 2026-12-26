@@ -1,26 +1,36 @@
 # ART MCP servers
 
-Status: ready for implementation. Decided on the map
+Status: implemented (migrated onto upstream `libART` / `ServerCore` and official
+`ART --cmd` in 2026-12; custom `art-mcp-live` subsequently retired in favour of
+official `tools/mcp/art_mcp_server.py` extended with fork verbs; historical
+per-ticket design notes below retain their original section numbering). Decided
+on the map
 [ART MCP servers](https://github.com/AhaiMk01/ART/issues/1); every section
 links the ticket that holds its reasoning. Vocabulary follows
 [`GLOSSARY.md`](../../GLOSSARY.md): *processing profile*, *partial profile*,
 *sidecar*, *working profile*, *adjustment*, *raw edit*, *Render server*,
-*Live server*, *control channel*.
+*Live server*.
 
 ## 1. Overview
 
-Two local stdio MCP servers let an AI agent (Claude Code, Claude Desktop) work
-with ART:
+Two local stdio MCP servers (plus the `art-axi` agent CLI) let an AI agent
+(Claude Code, Claude Desktop) work with ART:
 
-- **Render server** (`art-mcp-render`, built first): opens images headlessly,
-  edits a working profile, renders previews and exports through `art-cli`,
+- **Render server** (`art-mcp-render`, in `tools/art-mcp/`): opens images
+  headlessly in-process through official `libART` (`ServerCore` / `EditSession`,
+  extended with `sample-spots` and `stage-stats`), edits working profiles,
+  renders previews and exports while reusing RAW decodes and pipeline caches,
   inspects metadata, and saves sidecars on request. No ART window needed.
-- **Live server** (`art-mcp-live`): reads and changes images open in a running
-  ART editor through the control channel. Every change is one undoable History
-  entry the user can see.
+- **Live server** (official `tools/mcp/art_mcp_server.py`; custom `art-mcp-live`
+  retired): reads and changes images open in a running ART editor through
+  official `ART --cmd`, extended with fork verbs `art_sample_spots`,
+  `art_stage_stats`, `art_queue_start`, and `art_queue_status`. No special
+  startup flag, Preferences toggle, or discovery file is needed. Every change
+  is one undoable History entry the user can see.
 
-Both share one Python package, one adjustment schema, one profile read format
-and one preview delivery scheme.
+`tools/art-mcp/` now houses `art-mcp-render`, `art-axi`, the agent skills
+(`skills/`), and `GuiCmdBackend` in `art_mcp/backend.py` (used by
+`render/save_ops.py`'s `open_in_editor` safety guard).
 
 ## 2. Implementation shape
 
@@ -28,11 +38,12 @@ From [Implementation language and SDK](https://github.com/AhaiMk01/ART/issues/7)
 
 - **Language / SDK:** Python >= 3.11, official `mcp` SDK, pinned `mcp>=2,<3`
   (`MCPServer` from `mcp.server.mcpserver`). The stdio transport moves fd 0/1
-  off the wire, so `art-cli` child output can't corrupt the protocol.
-- **Location:** `tools/mcp/` in the fork, outside `src/` and CMake.
+  off the wire, so native engine or subprocess output can't corrupt the protocol.
+- **Location:** `tools/art-mcp/` in the fork, outside `src/` and CMake.
 - **Package:** `art_mcp`, managed with `uv` (`pyproject.toml` + `uv.lock`).
   Shared modules (schema, profile I/O, preview files, metadata) plus two entry
-  points: `art-mcp-render`, `art-mcp-live`. Clients see two separate servers.
+  points: `art-mcp-render` and `art-axi` (`art-mcp-live` has been retired in
+  favour of official `tools/mcp/art_mcp_server.py`).
 - **.arp I/O:** a small custom GLib KeyFile reader/writer (`;`-separated lists,
   escapes); not `configparser`. A typed free-text field (a path, a note) is
   escaped as GLib writes it and unescaped when read, so a Windows path
@@ -41,16 +52,15 @@ From [Implementation language and SDK](https://github.com/AhaiMk01/ART/issues/7)
   models, plus a text copy for older clients.
 - **Errors:** MCP `isError` with a short code and a message. Codes:
   `not_open`, `not_found`, `out_of_range`, `unknown_key`, `conflict`, `exists`,
-  `render_failed`, `timeout` (art-cli or exiftool), `metadata_unavailable` (no
-  exiftool found, 5), `metadata_failed`, `invalid_tag`, `open_in_editor`,
-  `art_not_running`, `write_failed`, `busy`, `unsupported` (the ART
-  build lacks a fork feature; the Live server found no ART-cli for `changed_only`). Live server only: `timeout` also covers ART not answering
-  on the control channel; `bad_reply` (ART's answer isn't the protocol); ART's
-  own codes pass through (`bad_request`, `unknown_op`), except that for
-  `sample_spots` ART's `unknown_op` (a fork build without spot sampling) becomes
-  `unsupported`, as in the Render server. A file a Render operation could not
-  read or write, which it did not handle itself, is `render_failed` with the
-  system's message.
+  `render_failed`, `timeout` (backend or `ART --cmd` timeout),
+  `metadata_unavailable` (ART build lacks `get-metadata`), `metadata_failed`,
+  `invalid_tag`, `open_in_editor`, `art_not_running`, `write_failed`, `busy`,
+  `unsupported` (the ART build lacks a fork verb or stage such as `sample-spots`
+  or `stage-stats`). Live server only: `bad_reply` (ART's answer isn't valid
+  protocol JSON); ART's own codes pass through (`bad_request`, `empty_queue`,
+  ...), and `unknown command` / unavailable mode becomes `unsupported`, as in
+  the Render server. A file a Render operation could not read or write, which
+  it did not handle itself, is `render_failed` with the system's message.
 - **Validation messages:** an out-of-range or unknown input names the field and
   the allowed range or values, for example `exposure.compensation=99 is outside
   -12..12 EV` or `tone_curve.mode='x' is not one of: Standard, ...`; several
@@ -60,7 +70,7 @@ From [Implementation language and SDK](https://github.com/AhaiMk01/ART/issues/7)
   the sheets).
 
 ```
-tools/mcp/
+tools/art-mcp/
   pyproject.toml, uv.lock
   art_mcp/
     schema.py       # curated adjustments (Pydantic), PPVERSION it targets
@@ -68,30 +78,24 @@ tools/mcp/
     keyfile.py      # GLib KeyFile (.arp) reader/writer
     profile.py      # read format, adjustments+raw edits -> partial profile
     preview.py      # temp folder, JPEG files, inline ImageContent
-    metadata.py     # exiftool wrapper
+    metadata.py     # Metadata models and parse_art_metadata (get-metadata + get-info)
     contactsheet.py # contact-sheet composition (Pillow)
     neutrals.py     # neutral-candidate scoring and selection (pure, Pillow)
     marks.py        # numbered boxes drawn on a preview (6.1; pure, Pillow)
-    artdir.py       # locating ART-cli.exe / exiftool.exe / config dir
+    frame.py        # Rect and region_rect frame geometry helpers
+    backend.py      # ArtBackend protocol, LibArtBackend pool, ServerBackend,
+                    #   GuiCmdBackend (used by render/save_ops.py open_in_editor guard)
+    artdir.py       # locating libART / data_dir / ART GUI / ART-cli / config dir
     calllog.py      # opt-in call log (2.1) and its summariser
     render/         # Render server
       server.py         # build_server: wiring only; main() entry point
       session.py        # RenderSession: working profiles, per-image locks,
-                        #   frame cache, art-cli runs; the only locking path
-      artcli.py         # art-cli runner and argument builders
-      defaults.py       # ART's default profile for an image (changed_only;
-                        #   the Live server uses it too)
-      profile_tools.py  # open_image, reset_profile, get/edit_profile,
-                        #   describe_adjustments
-      preset_tools.py   # apply_preset
-      preview_tools.py  # render_preview
-      export_tools.py   # export_image, export_batch
-      sheet_tools.py    # contact_sheet, compare_passes
+                        #   frame cache, ArtBackend runs; the only locking path
+      *_ops.py          # plain Python operations (profile, preset, preview,
+                        #   export, sheet, save, metadata, sampling)
+      *_tools.py        # thin MCP tool adapters over *_ops.py
       sheet_changes.py  # what a pass changed (pure): short numbers, grouping
-      save_tools.py     # save_sidecar, save_partial_profile
-      metadata_tools.py # inspect_image, inspect_images
-      neutrals_tools.py # suggest_neutrals
-    live/           # Live server: control channel client, tools
+    axi/            # art-axi agent CLI (ART-cli --server auto-connect + libART fallback)
   tests/
 ```
 
@@ -207,7 +211,7 @@ shapes for them are a later, separate effort.
   as before. Input schemas go from 26,294 to 23,370 characters on Render and
   from 22,165 to 20,435 on Live; the output schemas, which a client loads as
   often, from 25,077 to 19,612 and from 18,676 to 14,529.
-- The schema records the `PPVERSION` it was written for (currently 1053, in
+- The schema records the `PPVERSION` it was written for (currently 1064, in
   `src/utils/ppversion.h`). If ART reports a newer one, results carry a
   warning; edits keep working.
 
@@ -217,7 +221,7 @@ shapes for them are a later, separate effort.
 
 ```json
 {
-  "ppversion": 1053,
+  "ppversion": 1064,
   "adjustments": { "exposure": { "compensation": 0.0, "...": "..." }, "...": {} },
   "raw": { "ToneCurve": { "Enabled": "true", "Curve": "..." }, "...": {} },
   "warnings": []
@@ -244,12 +248,12 @@ keys), so `get_profile` can read less:
   the default. Whatever is not listed equals the default. Both together
   combine.
 
-The default profile comes from one `art-cli -d` run (the same `-O` resolve as
-`open_image`), made the first time `changed_only` needs it for an opened image
-(Render: kept with the working profile until the image is reopened or reset; Live: kept
-per image for the life of the server) and never for a read without
-`changed_only`. A Live server without `ART-cli` found (7.1) answers
-`changed_only` with `unsupported`.
+The default profile is resolved once the first time `changed_only` needs it for
+an opened image and never for a read without `changed_only`: Render resolves it
+in-process via `libART` (`apply :default` + `get-params`, kept with the working
+profile until the image is reopened or reset); Live queries the running editor
+directly via `ART --cmd get-default-params` (kept per image for the life of the
+server).
 
 ### 3.5 Edit result
 
@@ -349,15 +353,15 @@ order, `path` as given. One entry that fails is its own `error` and the others
 still change. Two entries for the same image are applied in request order,
 each as its own change (Live: its own History entry), so the second is made
 on what the first left; entries for different images are independent (Render:
-up to `max_processes` images at once, an image's entries one after the other;
+up to `max_workers` images at once, an image's entries one after the other;
 Live: one after the other). It is what a set's per-frame values (white
 balance, film reference and level, black point) need: one call instead of one
 per frame, and `paths` stays for the values every frame shares.
 
-Render edits the images up to `max_processes` at once (an edit can need art-cli
-to measure the frame or sample the picture), each under its own image lock, as
-`apply_preset` and `export_batch` do; Live edits them one after the other, over
-the one control channel. The tool's output schema is an `anyOf` of the two
+Render edits the images up to `max_workers` at once (an edit can need `libART`
+to read the frame size via `get-info` or sample the picture via `sample-spots`),
+each under its own image lock, as `apply_preset` and `export_batch` do; Live
+edits them one after the other via `ART --cmd`. The tool's output schema is an `anyOf` of the two
 shapes (`EditResult`, `EditBatch`; Live's `LiveEditResult`, `LiveEditBatch`)
 with an explicit `"type": "object"`, which a tool's output schema must have.
 `reset_profile` and `open_image` (6.1) publish their output the same way
@@ -386,12 +390,10 @@ and [Render server tool list and signatures](https://github.com/AhaiMk01/ART/iss
   replaced, and all of it is checked before anything renders. Both servers.
 - **Size:** long edge 1024 px by default; `max_size` up to 2576 (Claude
   downscales anything larger). JPEG quality 85.
-- **Fast export (Render server):** whole-image previews use `art-cli -f`
-  (~2x faster; resizes before processing, so sharpening and local effects
-  are approximated). `region` previews, exports, and previews with `max_size`
-  above the user's fast-export box never use `-f`. The box is the smaller of
-  `[Fast Export] fastexport_resize_width`/`fastexport_resize_height` in ART's
-  `options` file (legacy `MaxWidth`/`MaxHeight`), default 1920.
+- **In-process rendering (Render server):** previews call `ServerCore`
+  `preview <out> --scale <scale> --crop <x,y,w,h>` on a pooled in-process
+  `libART` `EditSession`, reusing each slot's decoded RAW and incremental
+  pipeline caches across calls.
 - **Files:** unique file per render in `%TEMP%/art-mcp-<pid>/` (system temp on
   other OSes), so earlier previews stay viewable for comparison. Folder deleted
   on exit; stale folders of dead pids swept at startup.
@@ -409,14 +411,14 @@ pickers use, not an approximation from a rendered file.
   pixels in the **frame** (the raw image after coarse rotation and the raw
   border, the same coordinates as `[Crop]`), each the centre of a `size` x
   `size` square. A spot outside the frame is `out_of_range`. `size` is 2 to
-  256 (the GUI offers 2 to 32; 32 is its default). One run, `art-cli -x` or the
-  channel op, takes at most 16 spots (`MAX_SPOTS`; the C++ side caps there), so
-  a call of more is split in request order into runs of at most 16
-  (`MAX_SPOTS_PER_CALL` = 64 is the call's cap) and answered as one result,
+  256 (the GUI offers 2 to 32; 32 is its default). The Python layer splits a
+  call in request order into runs of at most 16 spots of one size (`MAX_SPOTS`;
+  `MAX_SPOTS_PER_CALL` = 64 is the call's cap) and answers as one result,
   the same per-spot values in the same order as if one run had taken them:
-  Render runs them through the pool of `inspect_images` and `export_batch`
-  (`session.cli.max_processes` at once, 2 by default); Live sends one request
-  after the other, each waiting for a busy editor on its own (30 s). The frame
+  Render runs them through the in-process `libART` pool
+  (`session.max_workers` at once, 2 by default); Live sends one
+  `ART --cmd sample-spots` request after the other (waiting on the editor side
+  via `GuiHost::whenReady`). The frame
   is measured once. A failing run fails the call with that run's error (the
   first in request order), no partial result, and the message ends with the
   spot numbers it covered, e.g. `(spots 17 to 32 of 40; no result returned)`
@@ -433,8 +435,8 @@ pickers use, not an approximation from a rendered file.
   `"working"`; `avg` channels are raised to at least 1). One difference from
   the GUI pickers: the square is kept inside the frame (theirs can overhang
   the right and bottom edges), so spots near an edge can differ slightly.
-  The Live op answers `busy` while the editor is processing or has nothing
-  processed yet; the Live server retries for up to 30 s (`timeout` after).
+  The Live handler waits for processing via `GuiHost::whenReady` before
+  sampling, so no client-side `busy` polling loop is needed.
 - Mapping a preview pixel to the frame: a whole-image Render preview shows
   the crop when one is enabled, so `x = crop.x + px * crop.w / preview_w`
   (no crop: `x = px * frame_w / preview_w`); a Live preview always shows the
@@ -442,7 +444,7 @@ pickers use, not an approximation from a rendered file.
   frame-pixel positions on a preview, so spots need not be mapped by hand.
 - The tool description is generic (what it reads, coordinates, scale,
   errors) and ends with one line pointing at the skills for scan workflows
-  (`tools/mcp/skills`). The film negative maths and the workflow around it
+  (`tools/art-mcp/skills`). The film negative maths and the workflow around it
   live in the `film-negative` skill and its `reference.md`: the two-spot
   formulas, the least-squares fit of `RedRatio`/`BlueRatio` over many neutral
   spots (and the pooled fit over a roll), `RefInput = avg`,
@@ -453,31 +455,35 @@ pickers use, not an approximation from a rendered file.
   on a film negative the sampled values are the negative's (transmitted
   light; higher is a darker part of the scene).
 
-Render server: a new `art-cli` option in the fork,
-`-x <size>,<space>,<x1>,<y1>[,<x2>,<y2>...]`, given with the usual `-p`
-layers and `-c <image>`. It loads the image, applies the profile's raw
-preprocessing, demosaic and white balance as an export does, samples, prints
-one line `ART-SPOTS <json>` (`{"width", "height", "spots": [{"x", "y",
-"avg", "max"}]}`) and writes no image. A release `art-cli` doesn't know `-x`
-and exits -1 (its usage text is in the output; any other failure is
-`render_failed`): the tool fails with `unsupported` ("needs an ART build with
-spot sampling"). Point `--art-dir`/`ART_DIR` at a fork build to use it.
+Render server: calls `ServerCore` `sample-spots <size> <space> <x1> <y1> [...]
+--stage <stage>` in-process via `libART` (`EditSession::sampleSpots` ->
+`ImProcCoordinator::sampleSpots` -> `art::engine::sampleSpots`) with the
+working profile applied, returning JSON
+`{"stage", "unit", "width", "height", "spots": [{"x", "y", "avg", "max", "sd"}]}`
+(plus `"film"` and `"w"` for `stage="converted"`). An upstream `libART` build
+without `sample-spots` fails with `unsupported` ("needs an ART build with spot
+sampling"). Point `--art-dir` / `ART_DIR` / `ART_LIBRARY` at a fork build to
+use it.
 
-Live server: a control-channel op `sample_spots` (`path`, `spots`, `size`,
-`space`) on the open editor, through `ImProcCoordinator` as the GUI pickers
-are, so it samples the profile the editor holds (any unsaved edits
-included). Same result shape. A fork build without the op answers `unknown_op`,
-which the server reports as `unsupported`.
+Live server: calls official `ART --cmd sample-spots <size> <space> <x1> <y1>
+[...] --stage <stage>` (implemented in `src/gui/remotecmd.cc` via
+`EditorTarget::sampleSpots` -> `EditorPanel::sampleSpots`), sampling the
+profile the editor currently holds (unsaved edits included). Same result shape.
+An ART build without the verb reports `unsupported`.
 
 ### 4.2 Image statistics (both servers)
 
-`image_stats(path?, paths?, max_size=1024, histogram=false, detail?, region?, bins?, lum_min?, lum_max?)` replaces
-watching the histogram and the clipping indicator. It renders the image as a
-preview is rendered (Render: `art-cli -n -b8` to a PNG, crop applied, same `-f`
-rule; Live: the editor's preview, saved as PNG: whole frame, uncropped,
-~600 px, in the monitor colour space ART previews in), so the numbers describe
+`image_stats(path?, paths?, max_size=1024, histogram=false, detail?, region?, bins?, lum_min?, lum_max?, stage="display")` replaces
+watching the histogram and the clipping indicator. For `stage="display"` it
+renders the image as a preview is rendered (Render: `ServerCore` `preview
+<out.png> --scale <scale> --crop <x,y,w,h>` to an 8-bit PNG, crop applied;
+Live: `ART --cmd preview` saved as PNG: whole frame, uncropped, ~600 px, in
+the monitor colour space ART previews in), so the numbers describe
 the output-referred 8-bit image, and returns per channel `r`, `g`, `b` and
-`lum` (`0.2126 R + 0.7152 G + 0.0722 B` of the 8-bit values, rounded):
+`lum` (`0.2126 R + 0.7152 G + 0.0722 B` of the 8-bit values, rounded) (for
+Render `stage="converted"`, it calls `ServerCore` `stage-stats --stage converted
+--bins <n> --maxsize <n> [--region x0,y0,x1,y1]` directly on linear
+working-space pixels):
 
 - `clipped_high` / `clipped_low`: fraction of pixels at 255 / at 0;
 - `percentiles`: values at 0.1, 1, 5, 50, 95, 99, 99.9 % (nearest rank; only
@@ -555,8 +561,8 @@ unless the caller gives one. A problem with the call as a whole (`path` and
 `paths`, `max_size`, `region`, `bins`, `detail`, `lum_min`, `lum_max`) fails it before anything runs.
 Render: `not_open`, a render error, or a `region` of fewer than 16 pixels in
 that image's render is that item's error; the renders run through the same
-bounded pool as `inspect_images` and `export_batch` (`session.cli.max_processes`
-art-cli at once, 2 by default) with progress reported per finished image.
+bounded pool as `inspect_images` and `export_batch` (`session.max_workers`
+pooled `libART` engines at once, 2 by default) with progress reported per finished image.
 Live: the editor's preview is asked for each image in turn (no progress);
 `not_open` and a preview that is not a readable image (`bad_reply`) are that
 item's error, while ART not running fails the whole call (`art_not_running`).
@@ -582,8 +588,7 @@ The rule (constants in `art_mcp/neutrals.py`; deterministic, the same rendering
 gives the same answer):
 
 1. **Render** the working profile as an 8-bit PNG, long edge 1600 px, crop
-   applied: the `image_stats` render (`-f` when 1600 fits the user's
-   fast-export box).
+   applied: the `image_stats` render (`ServerCore` `preview --scale --crop`).
 2. **Cells.** The area is the working profile's crop, else the whole frame.
    It is cut from its top left corner into squares of
    `max(size, ceil(4 / scale))` frame pixels (`scale` = preview pixels per
@@ -618,10 +623,10 @@ gives the same answer):
    cells than asked for were usable (nothing is padded with poor cells). About
    40 tokens per candidate.
 
-`count` is 1 to 16 (what one `art-cli -x` run takes; a `sample_spots` call takes
+`count` is 1 to 16 (one `sample-spots` batch; a `sample_spots` call takes
 up to 64, so the candidates go in unchanged) and `size` 2 to 256, else
 `out_of_range` before anything is rendered; a `size` larger than the area is
-`out_of_range` too. `not_open`, `render_failed` (art-cli failed or wrote an
+`out_of_range` too. `not_open`, `render_failed` (`libART` failed or wrote an
 unreadable image) as for `image_stats`. The call renders once (about a second
 on a 24 MP raw) and analyses in about 0.1 to 0.5 s.
 
@@ -643,36 +648,51 @@ picture is the one analysed. Without `preview` the result has no
 
 ## 5. Locating ART (both servers)
 
-`--art-dir` flag or `ART_DIR` env (the folder with the ART-cli binary), else
-PATH, else the system's usual install locations below. The Render server
-fails at startup if none is found; the Live server needs it only to find the
-config folder of a portable install and exiftool, and (optionally) ART-cli
-itself, to resolve ART's default profile for `get_profile`'s `changed_only`.
+`--art-dir` flag or `ART_DIR` env (the folder with an ART build or install),
+else `PATH`, else the system's usual install locations below.
 
-The binary is `ART-cli.exe` on Windows and `ART-cli` elsewhere (ART's CMake
-`OUTPUT_NAME`; a lowercase `art-cli` is also accepted on macOS and Linux).
-Lookup order after PATH, per OS:
+- **Render server (`art-mcp-render`):** requires `libART` (`libART.dll` /
+  `ART.dll` on Windows, `libART.dylib` on macOS, `libART.so` on Linux;
+  overridable with `--library` / `ART_LIBRARY`) and ART's data directory
+  (`camconst.json`, `iccprofiles/`; overridable with `--data-dir` /
+  `ART_DATA_DIR`, else derived from `art_dir` / `libART` or standard POSIX
+  `share/art` dirs), plus upstream's `artlib.py` Python binding (`sys.path`,
+  `ART_LIBART_PYTHON`, beside `libART`/`data_dir`, or the repo's
+  `src/libart/bindings/python/`). On Windows, `backend.py` registers `libART`'s
+  folder, `ART_DLL_DIR`, `PATH`, and MSYS2 UCRT64 runtime directories via
+  `os.add_dll_directory`. The Render server fails at startup if `libART` or the
+  data directory is not found.
+- **Agent CLI (`art-axi`):** automatically connects to a running
+  `ART-cli --server` over `AF_UNIX` (`$ART_SERVER_SOCKET`, else
+  `%LOCALAPPDATA%\ART\server.sock` on Windows or `$XDG_RUNTIME_DIR/ART/server.sock`
+  / `$TMPDIR/ART-$USER/server.sock` on POSIX) and falls back to in-process
+  `libART` when no server is running. `art-axi server start` launches `ART-cli`
+  (`ART-cli.exe` on Windows, `ART-cli` / `art-cli` elsewhere) located through
+  the same `--art-dir` / `ART_DIR` / `PATH` / standard install lookup.
+- **Live server (official `tools/mcp/art_mcp_server.py`, replacing retired
+  `art-mcp-live`):** locates and talks to a running ART GUI via `ART --cmd`
+  (`ART_BIN` / auto-detected running instance). Inside `tools/art-mcp/`,
+  `GuiCmdBackend` in `art_mcp/backend.py` (`artlib.Engine(gui=True)` over D-Bus
+  on POSIX, or `ART.exe --cmd` on Windows) is retained solely for
+  `render/save_ops.py`'s `open_in_editor` safety guard.
 
-| OS | ART-cli | exiftool (after beside ART-cli, then PATH) |
-|---|---|---|
-| Windows | newest `%ProgramFiles%\ART\<version>` | newest such folder that has `exiftool.exe` |
-| macOS | `/Applications/ART.app/Contents/Frameworks`, then `.../Contents/MacOS`, then the same under `~/Applications`; then `/usr/local/bin`, `/opt/homebrew/bin`, `/opt/local/bin`, `/usr/bin` | the same folders (the ExifTool pkg installs to `/usr/local/bin`; the bundle ships none) |
-| Linux | `/usr/local/bin`, `/usr/bin`, `~/.local/bin`, then `/opt/ART*` (newest by the numbers in the name) | the same folders, plus `<folder>/lib/exiftool/exiftool` (the layout of `tools/linux/bundle_ART.py`) |
+Lookup order after `PATH`, per OS:
 
-The macOS bundle layout comes from `tools/osx/macosx_bundle.sh` (ART-cli moved
-into `Contents/Frameworks`) and the `Contents/MacOS` install of the CMake
-bundle (`BINDIR`); AppImages are not searched (use `ART_DIR` on a mounted or
-extracted one).
+| OS | ART install / library folders |
+|---|---|
+| Windows | newest `%ProgramFiles%\ART\<version>` (and CMake build tree `<dir>/src/libart`) |
+| macOS | `/Applications/ART.app/Contents/Frameworks`, then `.../Contents/MacOS`, then the same under `~/Applications`; then `/usr/local/bin`, `/opt/homebrew/bin`, `/opt/local/bin`, `/usr/bin` |
+| Linux | `/usr/local/bin`, `/usr/bin`, `~/.local/bin`, then `/opt/ART*` (newest by the numbers in the name); adjacent `lib/` / `lib64/` for `libART.so` |
 
-**exiftool** is located separately from ART-cli, because a fork build has
-none: beside ART-cli in that folder first (also `lib/exiftool/` on macOS and
-Linux), else on PATH, else the locations in the table. If none is found
-`inspect_image` fails with `metadata_unavailable` (both servers) and the
-Render server's `open_image` reports its metadata as null (the Live server's
-`open_image` has no metadata; use `inspect_image`).
+The macOS bundle layout comes from `tools/osx/macosx_bundle.sh` (`Contents/Frameworks`)
+and the `Contents/MacOS` install of the CMake bundle (`BINDIR`); AppImages are
+not searched (use `ART_DIR` / `ART_LIBRARY` on a mounted or extracted one).
 
-ART's **config folder** (its `options` file, and the Live server's discovery
-file) follows ART's own rules (`Options::load`): `ART_SETTINGS` if set; else
+Metadata is read directly through ART (`get-metadata` + `get-info`), so no
+external `exiftool` binary is required.
+
+ART's **config folder** (its `options` file, sidecar naming, and `libART`'s
+`config_dir`) follows ART's own rules (`Options::load`): `ART_SETTINGS` if set; else
 `<install>/mysettings` for a portable install whose own `options` says
 `[General] MultiUser=false`; else `ART` (`CACHEFOLDERNAME`) in the per-user
 config folder: `%LOCALAPPDATA%` on Windows; on macOS and Linux GLib's
@@ -694,20 +714,20 @@ on Windows). Any tool except `open_image` on a path not opened returns
 
 | Tool | Args | Returns |
 |---|---|---|
-| `open_image` | `path?` or `paths?` (1 to 50), `profile?` | Working profile loaded (`profile_from`: `sidecar`, `default` or `profile`); metadata summary; ART version. With `paths` each image is opened the same way, with the same `profile` (6.2), up to two at once through the art-cli pool, progress per image: `items`, one `{path, profile_from, metadata \| error}` per path in request order (`path` as given, no `art_version`; no null fields) and `failed`; one bad image (`not_found`, a render failure) doesn't stop the others, a `profile` that is no file fails the call before any image opens. Both or neither of `path` and `paths`, an empty list or more than 50 is `out_of_range` |
+| `open_image` | `path?` or `paths?` (1 to 50), `profile?` | Working profile loaded (`profile_from`: `sidecar`, `default` or `profile`); metadata summary; ART version. With `paths` each image is opened the same way, with the same `profile` (6.2), up to `max_workers` at once through the in-process `libART` pool, progress per image: `items`, one `{path, profile_from, metadata \| error}` per path in request order (`path` as given, no `art_version`; no null fields) and `failed`; one bad image (`not_found`, a render failure) doesn't stop the others, a `profile` that is no file fails the call before any image opens. Both or neither of `path` and `paths`, an empty list or more than 50 is `out_of_range` |
 | `get_profile` | `path`, `groups?`, `changed_only=false` | Read format (3.4), whole, of the `groups`, and/or only what differs from ART's default profile |
 | `edit_profile` | `path?`, `adjustments?`, `raw_edits?`, `full=false`, `paths?`, `items?` | One of `path`, `paths` (1 to 50 open images, the same edit for each) or `items` (1 to 50 `{path, adjustments?, raw_edits?}`, each image its own edit); more than one or none is `out_of_range`. For `path` the change set (3.5): `changed`, `implied`, `created`, `drawn`, `warnings`; `full` adds the touched groups. For `paths` or `items` per image, in request order: `path`, `changed` (a count), `implied`, `warnings`, `error`; and `failed` (3.5) |
 | `reset_profile` | `path?` or `paths?` (1 to 50 open images), `to: "sidecar" \| "default"` | Working-profile changes discarded. With `paths` each image is reset the same way, up to two at once, progress per image: `items`, one `{path, profile_from \| error}` per path in request order (`not_open`; `not_found` for `to: "sidecar"` without a sidecar; no null fields) and `failed`. Both or neither of `path` and `paths`, an empty list or more than 50 is `out_of_range` |
 | `apply_preset` | `paths`, `profile`, `exclude?` | A preset (`.arp`, partial or complete) laid over the working profile of each open image (6.2), less the `exclude` entries (`Group` or `Group/Key`, as `save_partial_profile`'s), which are dropped from the preset first. Per image, in request order: `path`, `keys_changed`, `groups`, `error`; counts `applied` and `failed`; `excluded` (per entry, the preset keys it took out) |
-| `render_preview` | `path?` or `paths?` (1 to 16), `max_size=1024`, `region?`, `inline?`, `output?`, `overwrite=false`, `marks?` | JPEG path (+ `ImageContent` if inline); with `output` (absolute `.jpg` path, existing folder) the JPEG is written there and that is the path (`exists` unless `overwrite`); `warnings` only when there are any. `marks`: up to 64 `{x, y, size?, label?}` boxed and numbered on the picture, at frame pixels (below). With `paths` (1 to 16 open images, instead of `path`; each rendered like one preview with the same `max_size`, `region` and `inline`, up to `max_processes` at once with progress per image): `{items, failed}`, one `{path, preview_path}` or `{path, error}` per path in request order, and with `inline` an image block for each that rendered; `marks`, `output` and `overwrite` with `paths` are `out_of_range` (they belong to one image), as are `path` with `paths`, neither, an empty list or more than 16 (inline images cost context: 16 is the most one reply carries). Render only |
+| `render_preview` | `path?` or `paths?` (1 to 16), `max_size=1024`, `region?`, `inline?`, `output?`, `overwrite=false`, `marks?` | JPEG path (+ `ImageContent` if inline); with `output` (absolute `.jpg` path, existing folder) the JPEG is written there and that is the path (`exists` unless `overwrite`); `warnings` only when there are any. `marks`: up to 64 `{x, y, size?, label?}` boxed and numbered on the picture, at frame pixels (below). With `paths` (1 to 16 open images, instead of `path`; each rendered like one preview with the same `max_size`, `region` and `inline`, up to `max_workers` at once with progress per image): `{items, failed}`, one `{path, preview_path}` or `{path, error}` per path in request order, and with `inline` an image block for each that rendered; `marks`, `output` and `overwrite` with `paths` are `out_of_range` (they belong to one image), as are `path` with `paths`, neither, an empty list or more than 16 (inline images cost context: 16 is the most one reply carries). Render only |
 | `export_image` | `path`, `output`, `format: "jpeg" \| "tiff" \| "png"`, `quality?` (jpeg only, 1..100), `bit_depth?` (jpeg `8`; png `8`\|`16`; tiff `8`\|`16`\|`16f`\|`32`; a number or a string, `16f` only as a string), `write_profile=false`, `profile_name: "output" \| "source"` (default `"output"`), `overwrite=false` | Output path, `.arp` path when written |
 | `export_batch` | `items?` (`{path, profiles?}`) or `source?` (a folder; with `pattern?` and `profiles?`), `folder`, `format`, `quality?`, `bit_depth?`, `name="{stem}"`, `write_profile=false`, `profile_name="output"`, `overwrite=false` | Per image, in request (or file name) order: `path`, `output`, `profile_path`, `error`; counts `exported` and `failed` |
 | `save_sidecar` | `path`, `on_conflict?: "merge" \| "overwrite" \| "cancel"` | `saved`, path, `how` (written/merged/overwritten/cancelled), or conflict + changed keys |
 | `save_partial_profile` | `path`, `dest`, `overwrite=false`, `exclude=[]`, `vs: "opened" \| "default"` (default `"opened"`), `verbose=false` | `written`, path, `keys` written (`{Group: number}`; with `verbose` the list of `[Group] Key`), `total`, `vs` (the baseline used) |
-| `inspect_image` | `path`, `tags?` | Fixed metadata fields + requested tags. `width`/`height` are what the file records; `frame_width`/`frame_height` the frame ART's `[Crop]` and `sample_spots` address (after coarse rotation and the raw border; a Sony ARW records 6048x4024, its frame is 6016x4016), measured like the crop checks (`whole_frame`), null if that fails. `iso`, `shutter_seconds`, `aperture` and `focal_length_mm` are those of the camera that took THIS file (6.4) |
-| `inspect_images` | `paths`, `tags?`, `frame=false` | `inspect_image` for 1 to 100 open images in one call (`out_of_range` otherwise): `items`, one `{path, metadata, error}` per path in request order (`metadata` as `inspect_image` returns it, null when that image failed; `error` is `<code>: <message>`: `not_open`, `metadata_failed`) and `failed`; one bad image doesn't stop the others. exiftool runs once for all the files. `frame_width`/`frame_height` cost art-cli runs (two probes per image the first time, cached), so they are measured only with `frame=true`, through the same pool (at most 2 art-cli at once) with progress per image, else null |
+| `inspect_image` | `path`, `tags?` | Fixed metadata fields + requested tags, read via `libART` `get-metadata` + `get-info`. `width`/`height` are what the file records; `frame_width`/`frame_height` the frame ART's `[Crop]` and `sample_spots` address (after coarse rotation and the raw border; a Sony ARW records 6048x4024, its frame is 6016x4016), read via `get-info` (`whole_frame`, cached), null if that fails. `iso`, `shutter_seconds`, `aperture` and `focal_length_mm` are those of the camera that took THIS file (6.4) |
+| `inspect_images` | `paths`, `tags?`, `frame=false` | `inspect_image` for 1 to 100 open images in one call (`out_of_range` otherwise): `items`, one `{path, metadata, error}` per path in request order (`metadata` as `inspect_image` returns it, null when that image failed; `error` is `<code>: <message>`: `not_open`, `metadata_failed`) and `failed`; one bad image doesn't stop the others. Metadata is read via `libART` `get-metadata` (+ `get-info`). `frame_width`/`frame_height` are fetched via `get-info` (cached, up to `max_workers` at once with progress per image) only when `frame=true`, else null |
 | `describe_adjustments` | none | Curated schema + `PPVERSION` warning |
-| `sample_spots` | `path`, `spots` (1 to 64), `size=32`, `space="working"` | Linear spot values (4.1), more than 16 spots in several `art-cli` runs, one result in request order; `unsupported` with a release `art-cli` |
+| `sample_spots` | `path`, `spots` (1 to 64), `size=32`, `space="working"`, `stage="source"` | Linear spot values (4.1), split into runs of at most 16 via `ServerCore` `sample-spots`, one result in request order; `unsupported` on an upstream `libART` build without `sample-spots` |
 | `image_stats` | `path?` or `paths?` (1 to 50), `max_size=1024`, `histogram=false`, `detail?: "compact" \| "standard" \| "full"` (default `standard`; `compact` with `paths`), `region?`, `bins?`, `lum_min?`, `lum_max?` | Per channel clipping and percentiles (`compact`), plus mean (`standard`), plus std, min, max, mode (`full`), optional `bins`/`histogram`, of the image or of a `region` of it; no null fields. With `paths`: `items` (`{path, stats \| error}` per image in request order) and `failed` (4.2); with `path` the statistics are the result's top level (`r`, `g`, `b`, `lum`, `width`, `height`, ...); with `paths` they are under `items[i].stats` (each item `{path, stats}` or `{path, error}`). |
 | `suggest_neutrals` | `path`, `count=16`, `size=32`, `preview=false` | Candidate spots for neutral references (4.3): per candidate `x`, `y` (frame pixels), `level`, `saturation`, `flatness`, `why`; plus `area`, `size`, `cell`, `warnings`; with `preview` also `preview_path`, the analysed rendering as a JPEG with the candidates boxed and numbered 1..n. Render only |
 | `contact_sheet` | `images`, `folder?`, `label?`, `columns?`, `thumb_size=400`, `record=true` | The next numbered pass in `<folder>/sheets` (6.5; `folder`: any existing folder you choose, not the exports folder; required unless an earlier call used one; with `record=false` a quick look instead, no pass kept: the sheet as a JPEG in the preview folder, `index`, `json_path` and `changes` null): sheet path, JSON path, per image `box`, `error` and `changed` (the number of profile keys changed since the last pass it was in), and `changes`, those changes grouped by identical change with the frames they were made on (the JSON has them per frame) |
@@ -716,10 +736,10 @@ on Windows). Any tool except `open_image` on a path not opened returns
 `region` is `{x, y, w, h}` as fractions of the image as previewed: of the
 working profile's crop when it has an enabled one, else of the whole frame
 (the raw image after coarse rotation and the raw border). It renders that
-area at 1:1 (still capped at `max_size`) through a temporary `[Crop]` layer;
-the working profile is untouched. ART's `[Crop]` is in frame pixels, so the
-frame size is measured once per image with two 1-pixel-strip `art-cli`
-renders (~0.5 s each) and cached.
+area via `ServerCore` `preview --scale ... --crop x,y,w,h` (still capped at
+`max_size`); the working profile is untouched. ART's `[Crop]` is in frame
+pixels, so the frame size is read once per image via `libART` `get-info` and
+cached per image file and frame-defining profile groups.
 
 `marks` (both servers; `art_mcp/marks.py`, Pillow only) draws boxes on the
 returned JPEG so that the positions a caller works with in frame pixels (the
@@ -781,9 +801,10 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
   profile for that image type (same as the editor). A content hash of the
   sidecar is kept.
 - `open_image(path, profile)` seeds it from an `.arp` file instead
-  (`profile_from` `profile`), complete or partial: art-cli draws no line
-  between the two, `-p` loads whatever keys the file has over the profile
-  built so far, so the file goes over ART's default profile (`-d -p <file>`).
+  (`profile_from` `profile`), complete or partial: `open_image` resolves ART's
+  default profile via `libART` (`apply :default` + `get-params`), overlays the
+  file's keys key by key (`layering.overlay`), and loads the merged profile
+  through `libART` (`apply` + `get-params`).
   A complete profile sets every value and so replaces; a partial one changes
   only its own. It is the profile `export_batch` renders for the same file in
   `profiles`. The image's sidecar is not read, written or hashed: with no
@@ -792,11 +813,10 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
   open, not the file's values; overwrite replaces the sidecar). A missing
   file is `not_found`.
 - `open_image(paths, profile)` opens each of 1 to 50 images that way (one
-  `profile` for all, checked once before any image opens; about a second per
-  image, 35 s for 37 on a cold start, so 10 to 15 per call where a client's
-  tool timeout is 30 s). The loads run
-  through the art-cli pool (at most `max_processes` at once, each image under
-  its own lock), and an image's metadata summary is read right after its load.
+  `profile` for all, checked once before any image opens). The loads run
+  through the in-process `libART` pool (at most `max_workers` at once, each
+  image under its own lock), and an image's metadata summary is read on the
+  same engine session (`get-metadata --no-edits` + `get-info`).
   The result is `{items, failed}`, one `{path, profile_from, metadata}` or
   `{path, error}` per path in request order; `art_version` is left out (one
   value for the session, in a single-image result), and the per-image
@@ -804,27 +824,23 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
   capture date, pixel size). `reset_profile(paths, to)` reloads each image
   from `to` the same way, one `{path, profile_from}` or `{path, error}` each.
 - To get the resolved, complete processing profile (default profile, dynamic
-  rules, sidecar), `open_image` runs `art-cli` once (`-p <sidecar>` or `-d`,
-  or `-d -p <profile>`; `-f`, `-O`) to a throwaway output and reads the `.arp` written beside it.
-  The sidecar is passed with `-p` (not `-s`) so the file read is the file the
-  server hashes and later saves. No resize layer is added: `-O` saves the
-  layered profile, so a resize would leak into it (`-f`'s own resize is
-  applied to a copy and doesn't). Later renders pass the working profile
-  explicitly and never use `-d`. If ART is set to embed parameters in output
-  metadata, `-O` writes no `.arp` and `open_image` fails with a hint.
+  rules, sidecar), `open_image` opens the image in a pooled `libART`
+  `EditSession` and runs `apply :default` (or, for a sidecar, `apply :neutral`
+  followed by `apply <temp copy of the exact hashed sidecar bytes>` so a
+  concurrent disk edit cannot make the baseline and loaded profile disagree)
+  and reads the canonicalized profile back via `get-params`—no throwaway image
+  render is needed. Later renders pass the working profile explicitly via
+  `apply <temp .arp>`.
 - `apply_preset(paths, profile, exclude?)` puts a preset on frames that are already
   open without losing what each frame has of its own (its crop, its film
   reference spot, its rotation: whatever was set before). `open_image`'s
   `profile` can't: it starts the working profile over from the file.
   The file (partial or complete) is laid over each image's *current* working
-  profile: the file's keys win, every other key stays. This is done by
-  `art-cli` rather than by merging keys in Python, because ART's loader has
-  per-group rules a key merge would miss (a file with `[Exposure]
-  Enabled=false` also turns the highlight recovery off). `-d` is left out:
-  the working profile is complete and goes first, so nothing under it needs
-  ART's default (`-O -f -p <working profile as a temp .arp> -p <preset> -c
-  <image>`, the `.arp` read from beside the throwaway output, as `open_image`
-  does). The complete result replaces the working profile's contents. The
+  profile key by key (`layering.overlay`: the file's keys win, every other key
+  stays, including untouched keys in modified groups that ART's loader would
+  otherwise reset, while `[ColorCorrection]` is replaced whole), and then
+  loaded through `libART` (`open` -> `apply <merged>` -> `get-params`) so ART
+  validates and canonicalizes the result. The complete result replaces the working profile's contents. The
   bookkeeping is `edit_profile`'s, not `open_image`'s: the sidecar hash and
   keys (the baseline of `save_sidecar`'s conflict check) stay as loaded, and
   every value the preset changed is recorded as the agent's change since load
@@ -841,8 +857,8 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
   the other frames of its group without those keys: each frame keeps its own.
   The preset file is parsed (a file that does not parse is `out_of_range`),
   the entries removed (a group left without keys goes too), and the rest
-  written to a copy in the preview folder, which is what art-cli layers; the
-  copy is removed when the call ends and the file is never changed. The
+  written to a copy in the preview folder, which is what gets overlaid and
+  applied; the copy is removed when the call ends and the file is never changed. The
   result's `excluded` maps each entry to the number of preset keys it took
   out; 0 says the preset had none of that. Unlike `save_partial_profile`, whose
   entries must be in the working profile, an entry that took nothing out of
@@ -854,8 +870,8 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
   Color Correction as the whole `ColorCorrection` group, not by single region
   keys: ART reads the regions a file lists wholesale, so a region short of
   some keys would get their defaults.
-  Each image is handled under its own lock (the profile art-cli reads is the
-  one that is replaced), up to `max_processes` at once like `export_batch`,
+  Each image is handled under its own lock (the profile loaded is the
+  one that is replaced), up to `max_workers` at once like `export_batch`,
   with progress per image. A problem with the call is `not_found` (the file
   is missing or unreadable) or `out_of_range` (`paths` empty); a problem with
   one image (`not_open`, a render failure) is its result's `error`, its
@@ -874,10 +890,11 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
   back-channel to ask on. The user is asked without holding the image's lock;
   if the sidecar changes again, or the image is reopened or reset, before the
   write, the save fails with `conflict` instead of overwriting.
-- **Open in editor:** if a control-enabled ART reports the path open,
+- **Open in editor:** `save_sidecar` queries a running ART GUI via official
+  `ART --cmd get-files` (5 s timeout). If ART reports the path open,
   `save_sidecar` returns `open_in_editor` and points to the Live server (ART
-  doesn't reload sidecars and would overwrite on autosave/close). Without the
-  control channel enabled this can't be detected; documented limitation.
+  doesn't reload sidecars and would overwrite on autosave/close). If no ART GUI
+  is running or it doesn't answer, the save proceeds.
 - **Backup:** before overwriting, the previous sidecar is copied to
   `<sidecar>.bak` (one, replaced each save).
 - **Atomic write:** temp file then rename.
@@ -902,8 +919,9 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
     changed, so a preset saved from a frame opened from another preset lacks
     that preset's keys.
   - `"default"`: the keys whose value differs from ART's default profile for
-    the image (`session.default_profile`, the cached `art-cli -d` run
-    `get_profile`'s `changed_only` uses), whatever the profile was opened from.
+    the image (`session.default_profile`, the cached `libART` `apply :default`
+    + `get-params` resolve `get_profile`'s `changed_only` uses), whatever the
+    profile was opened from.
     Values are compared as the strings stored, so a key re-set to the default's
     value is not written. A key only the default has (the working profile
     dropped it) is not written either: a partial profile cannot unset a key,
@@ -912,7 +930,7 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
     ART wrote the profile, and a partial profile without it is read as the
     current version, which is what the complete values in it are. As with
     `"opened"`, one changed `[ColorCorrection]` region key carries every region
-    key. The first call per opened image runs art-cli for the default
+    key. The first call per opened image resolves the default via `libART`
     (`render_failed`, `timeout`); `"opened"` never does.
 
   `exclude` (either `vs`) lists `"Group"` or `"Group/Key"` entries left out of
@@ -923,8 +941,9 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
   preset meant for other images; which ones for a film roll is in the
   `film-negative` skill. The tool description says this generically and points
   at the skills. The Live server has no `save_partial_profile`.
-- `export_image` renders the working profile as it is, saved or not. It writes
-  a `.arp` beside the output only with `write_profile=true` (art-cli `-O`). An
+- `export_image` renders the working profile as it is, saved or not, via
+  `ServerCore` `export <out> --format ... --overwrite`. It writes
+  a `.arp` beside the output only with `write_profile=true`. An
   `output` that is the image itself is `exists`, even with `overwrite` (as on
   `export_batch` and a preview's `output`).
   `profile_name="source"` (with `write_profile`; also on `export_batch`) names
@@ -944,50 +963,57 @@ From [Sidecar write policy for the Render server](https://github.com/AhaiMk01/AR
   `profiles` layers or its working profile. A problem with the call (format,
   folder, items and source together, names that collide) fails it before
   anything renders; a problem with one image is that image's result and the
-  others still run, up to `max_processes` art-cli at once. An image is never
+  others still run, up to `max_workers` pooled `libART` engines at once. An image is never
   exported over itself. A full-size render takes about a second (24 MP, test
   machine): 37 images in one call outlasted a client's 30 s tool timeout (the
   call kept running and wrote every file), so the description advises 10 to 15
   images per call where the client's timeout is short.
 
-### 6.3 art-cli backend
+### 6.3 libART & ServerCore backend
 
-From [art-cli as the Render server's backend](https://github.com/AhaiMk01/ART/issues/3).
+Originally built around per-call `ART-cli` subprocesses ([issue #3](https://github.com/AhaiMk01/ART/issues/3)),
+and migrated onto upstream `libART` (`ServerCore` / `EditSession`) behind the
+`ArtBackend` protocol (`art_mcp/backend.py`).
 
-- One `art-cli` call per render: the working profile written as a temp `.arp`
-  layered with `-p`, plus temporary layers (resize, crop region). Measured on
-  a 24 MP raw at 1024 px: 0.37 s (neutral profile, `-f`), 0.93 s (user's
-  default profile, `-f`), 1.81 s (default profile, no `-f`).
-- Always pass `-a` (so ART's "parsed extensions" preference can't skip an
-  input) and `-Y` into a server temp path, then verify and move. The
-  `overwrite` rule for exports is enforced by the server before calling
-  `art-cli`. Check the output file exists: some failures exit 0 (output exists
-  without `-Y`, output == input). Exit codes: -3 bad args, -2 load/save or
-  options-load failure, -1 unknown option or `-h`, 1 stray argument, 2 no
-  input / skipped extension.
-- Windows: spawn `ART-cli.exe` directly (no shell) with `CREATE_NO_WINDOW` and
-  stdin closed.
-- Timeouts: 60 s preview, 120 s export (configurable); kill `art-cli` on
-  timeout -> `timeout`.
-- `art-cli` reads the user's ART options (default profiles, sidecar naming),
-  so results match the editor and may differ between machines.
-- Concurrency: one lock per image path; at most 2 `art-cli` processes at once.
+- **Render server (`LibArtBackend`):** wraps upstream's
+  `artlib.Engine(inprocess=True, ...)` in a bounded pool of up to `--workers`
+  engines (default 2). Each slot caches the opened file signature
+  `(path, mtime_ns, size)` and applied profile digest so repeated operations on
+  an image reuse its decoded RAW and incremental preview pipeline state instead
+  of cold-starting a process per call.
+- **Verbs used:** `open`, `get-version`, `get-info`, `get-metadata --no-edits`,
+  `apply` (`:default`, `:neutral`, or a temp `.arp`), `get-params`, `preview
+  <out> --scale <scale> --crop <x,y,w,h>`, `export <out> --format ...
+  --overwrite`, `sample-spots`, and `stage-stats`.
+- **`art-axi` (`ServerBackend` + `LibArtBackend` fallback):** `art-axi`
+  auto-connects to a running `ART-cli --server` over `AF_UNIX` (`wire.cc`
+  framing; managed with `art-axi server start|stop|status`) to preserve RAW and
+  pipeline caches across separate shell invocations, falling back cleanly to
+  in-process `LibArtBackend` when no server is running.
+- `overwrite` rules for exports and previews are enforced by the Python server
+  before writing to a temp path and moving into place.
+- `libART` reads the user's ART `config_dir` (default profiles, sidecar
+  naming), so results match the editor.
+- Concurrency: one lock per image path (`RenderSession._locks`); at most
+  `max_workers` (default 2) concurrent engine slots.
 
 ### 6.4 Metadata
 
-`inspect_image` runs the `exiftool.exe` shipped with ART (13.59 in ART 1.26.9),
-located as in section 5 (not necessarily beside ART-cli),
-with `-j -n`. Fixed fields: make, model, lens, ISO, shutter, aperture, focal
-length, capture date, pixel dimensions, orientation. `tags` adds named exiftool
-tags. `art-cli` has no metadata output; Pillow can't read most raws.
+`inspect_image`, `inspect_images`, and `open_image`'s metadata summary read
+metadata directly through ART's official `get-metadata --no-edits` and
+`get-info` verbs (Exiv2 inside ART, parsed by `parse_art_metadata` in
+`art_mcp/metadata.py`)—no external `exiftool` subprocess is needed.
 
-`inspect_images` runs exiftool once for all the files (`-j -n file1 file2 ...`
-as an argument file on stdin, one array back), matches each record to its file
-by `SourceFile` and parses it as `inspect_image` does. A file exiftool can't
-read (not found, an `Error:` line naming it) is that image's `metadata_failed`;
-an invalid tag name, an exiftool that can't start or time out (30 s plus half a
-second per further file), or output that isn't JSON fails the whole call. An
-exiftool that is not found fails the call with `metadata_unavailable`.
+Fixed fields: `make`, `model`, `lens`, `iso`, `shutter_seconds`, `aperture`,
+`focal_length_mm`, `capture_date`, `width`, `height`, `orientation`, plus
+`frame_width` and `frame_height` from `get-info`. `tags` adds named tags
+present in the file, matching either a short tag name (`Software`,
+`EXIF:Software`) or a full Exiv2 key (`Exif.Image.Software`).
+
+`inspect_images` checks all paths and tag names upfront (`invalid_tag` fails
+the call); per-image failures (`not_open`, `metadata_failed`) stay on that
+item while the others still come back. A build that lacks `get-metadata` fails
+with `metadata_unavailable`.
 
 Whose exposure: ISO, shutter, aperture and focal length are those of the
 camera that took THIS file. For a negative photographed on a light table
@@ -1008,9 +1034,9 @@ agent and the user want to see what each pass changed. `contact_sheet` renders
 the frames and keeps every pass; it is a Render-server tool because the
 working profiles live there.
 
-- **Thumbnails** go through the preview path (`art-cli -f`, a resize layer,
-  JPEG), not the full-size export of `export_batch`, because they are small;
-  the pool is the batch's: up to `max_processes` at once, a failing image is
+- **Thumbnails** go through the preview path (in-process `libART` `preview
+  --scale --crop`, JPEG), not the full-size export of `export_batch`, because they are small;
+  the pool is the batch's: up to `max_workers` at once, a failing image is
   that image's `error` (a placeholder on the sheet), progress per finished
   image. Working profiles are copied when the call starts. A call where no
   image renders saves nothing.
@@ -1045,7 +1071,7 @@ working profiles live there.
   if it is a plain integer or decimal: not `nan`, `inf`, `1_000`, a token with
   spaces, or a number too big for a double). Two values are the same when they
   are the same text, or lists of the same number of tokens (a final `;` is the
-  list's end, not a token: an agent types `a;b`, art-cli writes `a;b;`) each
+  list's end, not a token: an agent types `a;b`, ART writes `a;b;`) each
   the same text or the same number. Two numbers are the same when they are
   equal (`1` and `1.0`) or differ by less than a millionth of the larger one
   (`6450.7` and `6450.7001953125`; a float32 is within 6e-8 of the decimal typed
@@ -1106,227 +1132,89 @@ working profiles live there.
 
 ## 7. Live server
 
-From [Live server capabilities and control channel](https://github.com/AhaiMk01/ART/issues/10),
-building on [How the ART editor applies a profile to the open image](https://github.com/AhaiMk01/ART/issues/4)
-and [Control channel options for a running ART GUI](https://github.com/AhaiMk01/ART/issues/5).
+> **Retired (`art-mcp-live`):** Our custom `art-mcp-live` server in
+> `tools/art-mcp/art_mcp/live/` has been retired in favour of the official
+> zero-dependency Live server at [`tools/mcp/art_mcp_server.py`](../../tools/mcp/art_mcp_server.py),
+> lightly patched with four fork verbs:
+> - `art_sample_spots` (`ART --cmd sample-spots`)
+> - `art_stage_stats` (`ART --cmd stage-stats`, server backend)
+> - `art_queue_start` (`ART --cmd queue-start`)
+> - `art_queue_status` (`ART --cmd queue-status`)
+>
+> All official `ART --cmd` GUI tools (`art_status`, `art_open_image`,
+> `art_get_info`, `art_get_edit`, `art_apply_edit`, `art_preview`,
+> `art_undo`/`art_redo`/`art_history_goto`, `art_snapshot`, `art_export`,
+> `art_save`, etc.) are served directly by `tools/mcp/art_mcp_server.py`.
+>
+> Inside `tools/art-mcp/`, `GuiCmdBackend` (`art_mcp/backend.py`) is retained
+> for `render/save_ops.py`'s `open_in_editor` safety guard (`ART --cmd get-files`).
 
-### 7.1 Tools
+### 7.1 C++ remote commands (fork additions)
 
-Every image tool takes an absolute path that must be open in ART (else
-`not_open`). If no control-enabled ART runs (no discovery file, its pid gone,
-the connection refused, or the token refused): `art_not_running`, with a hint
-to start ART with `--live-control` or turn on Preferences > General > AI
-Assistants. The Live server never launches ART.
-
-| Tool | Args | Returns |
-|---|---|---|
-| `status` | none | ART version, open images: path, `active`, width/height (the editor's full image size before crop; null until known) |
-| `get_profile` | `path`, `groups?`, `changed_only=false` | Read format (3.4), whole, of the `groups`, and/or only what differs from ART's default profile, + `history_position` (selected History row, 0 = oldest; null if none) |
-| `edit_profile` | `path?`, `adjustments?`, `raw_edits?`, `full=false`, `paths?`, `items?` | The change set (3.5) + `history_position`; returns once the undo entry exists. With `paths` (1 to 50 images, instead of `path`) the per-image entries of 3.5, each with its `history_position`: one undo entry per image, none for an image that already had the values. With `items` (1 to 50 `{path, adjustments?, raw_edits?}`, instead of `path` and `paths`; each image its own edit) the same entries, one per item, applied one after the other in request order: one undo entry per item that changed something, two items for one image two entries |
-| `undo` / `redo` | `path` | New History position |
-| `render_preview` | `path`, `max_size=1024`, `inline?`, `output?`, `overwrite=false`, `marks?` | JPEG path + width/height; waits until ART's processing queue drains (30 s, else `timeout`). The editor's preview (~600 px wide, whole frame, uncropped) shrunk to fit `max_size`, never enlarged. `marks`: as 6.1, on the whole frame (its size from `status`); `warnings` only when there are any |
-| `open_image` | `path?` or `paths?` (1 to 50), `profile?` | ART's name for it, `already_open`, `profile_applied`; returns once ART has loaded it (60 s, else `timeout`) and, with `profile`, applied it. With `paths` each image in turn, waiting for each to load, with the same `profile` (checked once before any image is opened): `items`, one `{path, already_open, profile_applied}` or `{path, error}` per path in request order (`path` as given; no null fields) and `failed`; an image that fails (`not_found`, `timeout`, ART's refusal of the profile) doesn't stop the others. Both or neither of `path` and `paths`, an empty list or more than 50 is `out_of_range` |
-| `save_sidecar` | `path` | The sidecar written (editor's own save), null when ART keeps profiles in its cache only; `write_failed` when nothing was written |
-| `queue_export` | `path`, `folder?`, `format?`, `name?`, `quality?`, `bit_depth?`, `profile?` | `queued` (entries in ART's export queue), `running`. Queues the open image through the GUI's own batch queue with its current profile (no sidecar written); output as `export_image` (named `-1`, `-2` when taken: ART's rule), `profile` an `.arp` over the working profile |
-| `queue_start` | none | `running`, `already_running`; `empty_queue` when nothing is queued |
-| `queue_status` | none | `running`, `auto_start`, `entries`: path, `output`, `state` (`queued`/`processing`/`failed`), `progress`, `error` |
-| `describe_adjustments` | none | As Render server |
-| `inspect_image` | `path`, `tags?` | As Render server (Python + exiftool; no C++); `frame_width`/`frame_height` come from `status`, null until the editor has the size |
-| `inspect_images` | `paths`, `tags?` | As Render server's (1 to 100 images in one call, one `{path, metadata, error}` each, one exiftool run); the images are matched against one `status` reply (`not_open` per image), `frame_width`/`frame_height` from it, null until the editor has the size (there is no `frame` option: nothing is measured) |
-| `sample_spots` | `path`, `spots` (1 to 64), `size=32`, `space="working"` | As Render server, from the open editor (4.1); more than 16 spots are asked for in several requests, one after the other (the op takes 16) |
-| `image_stats` | `path?` or `paths?` (1 to 50), `max_size=1024`, `histogram=false`, `detail?`, `region?`, `bins?`, `lum_min?`, `lum_max?` | As Render server, from the editor's preview; with `paths` one preview per image in turn, a failing image is its item's `error` (4.2) |
-
-- `get_profile` returns the profile as the editor holds it (`ipc->getParams`,
-  as ART's own sidecar save does), so it includes what the engine resolved:
-  the camera white balance's temperature/green, the automatic deconvolution
-  radius, the disabled crop filled with the full frame. These can differ from
-  the Render server's values for the same file, which come from the saved
-  profile. `changed_only` compares this profile with ART's default profile
-  (3.4), which the Live server resolves with `ART-cli` (found like the Render
-  server's, `--art-dir`/`ART_DIR`; without one `changed_only` is
-  `unsupported`), so those resolved values are listed as changed even when the
-  user changed nothing. Paths go to ART absolute but unresolved (links and `subst` drives
-  as given), because ART matches the name it opened the file under.
-- History: one entry per `edit_profile` (per image with `paths`, per item with `items`); ART shows it as
-  `ARP changed | Agent: <tools touched>` (its paste-entry prefix). A raw
-  edit ART can't load is rejected (`bad_request`) before anything changes:
-  ART tries the partial profile on a copy first. `[Version]` can't be
-  edited on either server.
-  (e.g. `Agent: Exposure, White Balance`).
-- Previews come from the editor's preview image: **monitor** colour space, not
-  sRGB output.
-- No guard against the user editing at the same time: partial profiles only
-  touch the agent's keys; undo is the safety net.
-
-### 7.2 Control channel
-
-- **Transport:** TCP on `127.0.0.1`, ephemeral port, Gio `GSocketService` on
-  the GTK main loop. Works in the default and `-N` modes. If another ART is
-  already running, a default-mode launch forwards its files to that one and
-  `--live-control` is ignored (a warning says so): start with `-N` then.
-- **Enable:** off by default. Either the Preferences toggle (General tab,
-  "AI Assistants"; saved as `[General] LiveControl`, default false) or
-  `--live-control` for one run. The channel runs when either is set; the flag
-  never changes the saved preference. Changing the toggle takes effect on OK
-  with no restart: on starts the channel if it isn't running (new port and
-  token, new discovery file; a channel the flag already started keeps its port
-  and token), off stops it (connections closed, discovery file removed), even
-  if the flag had started it. OK acts only when the saved value changed. The
-  status line under the checkbox reflects the state when Preferences opened.
-  Known limit: ART's OK applies the toggle just before saving `options`, so a
-  failed save leaves the channel switched but the preference unsaved.
-- **Discovery:** ART writes `{port, token, pid, version}` (`version` is
-  `RTVERSION`, a release number or a git hash) to `live-control.json` in its
-  config dir: temp file (named with the pid) renamed into place; 0600 on
-  POSIX, on Windows the config folder's own ACL. New random 128-bit token each
-  run. Removed on a clean exit, only if it still holds this run's token; a
-  crash leaves it, and the Live server then sees the pid is gone.
-- **Protocol:** JSON lines. First line `{"token": "..."}`. Then requests
-  `{"id", "op", "args"}` and replies `{"id", "ok": true, "result"}` or
-  `{"id", "ok": false, "error": {"code", "message"}}`. A wrong token closes
-  the connection (no reply). The Python client opens a fresh connection per
-  request, re-reading the discovery file, with one deadline for the whole
-  reply.
-- **Limits** (a local process of any user can reach a loopback port): at most
-  8 connections; a connection not authenticated within 5 s, or sending a
-  pre-auth line over 1 KB, is closed before anything is parsed; the token is
-  compared in constant time; requests over 1 MB or nested deeper than 32 get
-  `bad_request`; JSON numbers follow RFC 8259 strictly. Replies are written
-  asynchronously: reading pauses while 1 MB of replies is pending, and a
-  connection whose replies don't drain for 30 s is dropped, so a client can't
-  stall the GUI.
-- **Ops:** `status`, `get_profile` (returns .arp text + history position),
-  `apply_profile` (.arp partial profile text + label), `undo`, `redo`,
-  `preview` (target JPEG or PNG path + max size), `open`, `save_sidecar`,
-  `queue_add`, `queue_start`, `queue_status` (the export queue),
-  `sample_spots` (4.1). All schema
-  work stays in Python; ART only parses and emits KeyFile text.
-
-### 7.3 C++ changes (fork only)
-
-- New module `src/gui/livecontrol.{h,cc}` (always built): socket service,
-  token check, JSON-lines dispatch, discovery file. Requests are handled in
-  the GIO read callback, which already runs on the GTK main loop (under
-  `GThreadLock`), so no `IdleRegister` hop is needed. `preview` replies
-  later: it polls every 50 ms (low priority) until the editor isn't
-  processing, at most 4 waiting per connection (`busy` beyond), 30 s
-  (`timeout`); replies can therefore arrive out of order, matched by `id`.
-  Its `output` must be a new `.jpg`/`.jpeg`/`.png` file (`exists`
-  otherwise), so
-  the channel can't be used to overwrite files; `write_failed` if saving
-  it fails. `open` takes absolute paths only.
-- Hooks, kept small to limit upstream merge conflicts:
-  - `RTWindow::getActiveEditorPanel()` / `getEditorPanels()` (and the same on
-    `EditWindow`, via a non-creating `EditWindow::getExistingInstance()`),
-    `EditorPanel::getImageSize()`, `EditorPanel::getProfileText()` (profile
-    as .arp text + History position) and `History::getPosition()`; editors
-    are found by filename, case-insensitively on Windows. Known limit:
-    `ipc->getParams` copies the engine's params without a lock, like every
-    existing editor caller; a copy taken mid-processing can lag a just-made
-    change.
-  - Public `EditorPanel` methods for: get profile (`ipc->getParams` -> .arp
-    text), `canApply` (a partial profile tried on a copy), history
-    position, undo/redo, preview grab (a new
-    `PreviewHandler::getPreviewImage` -> `Gdk::Pixbuf::save` JPEG),
-    sidecar save.
-  - `ProfilePanel::applyPartialProfile(const PartialProfile&, label)` built
-    from the paste path (select the custom row, then
-    `profileChange(EvProfileChanged)`), so the profile combo stays correct and
-    one History entry is made. The label goes in the existing `descr`
-    argument; no new ProcEvent.
-  - A small `KeyFilePartialProfile` that turns received .arp text into a
-    `PartialProfile` (only the keys present are applied). ART's loader can
-    reset keys a group lacks (`[Exposure]` without `HLRecovery` turns
-    highlight recovery off), so the given keys are laid over the current
-    profile's own complete KeyFile, which is then loaded.
-- Python side (`art-mcp-live`): `edit_profile` that changes nothing sends
-  nothing (no empty History entry). It works from a `get_profile` snapshot;
-  ART applies the partial profile over what it holds then, so a value the
-  user changed meanwhile survives, but `changed`/`implied` describe the
-  snapshot. The label names the adjusted tools, then the groups of raw edits.
-  A crop is checked against `status`'s width/height; while ART hasn't
-  reported them it is applied unchecked, with a warning.
-- `open_image` opens through the file browser as a command-line file does
-  (`FileCatalog::dirSelected`, so the browser shows its folder) and returns
-  once `status` lists the image with its size (60 s, else `timeout`).
-  With `profile` (an `.arp`, complete or partial) it then sends the file as
-  `apply_profile`, labelled `Agent: <file name>`: one History entry over what
-  the editor holds (the sidecar's or default profile; the current one, with
-  the user's changes, if the image was open already), which undo reverts and
-  which doesn't write the sidecar. ART refuses `[Version]` in an applied
-  profile, which a complete one carries, so the Python side drops it. The
-  file is read and parsed before ART is asked to open anything
-  (`not_found`, `bad_request`); if ART then refuses the values the image
-  stays open and the error says so.
-  `save_sidecar` is `EditorPanel::saveProfile` and returns the sidecar path
-  (null when ART keeps profiles in its cache only).
-- The queue ops use the GUI's `BatchQueue` as it is: `queue_add` makes the
-  entry as the queue button does (`EditorPanel::createBatchQueueEntry`, the
-  editor's current profile, the optional partial profile over it) without
-  saving the sidecar, sets the entry's own output name and format as the
-  Save-as dialog does (`outFileName`, `forceFormatOpts`; without them the
-  queue's panel settings apply) and adds it through `RTWindow` so
-  "auto start" works. Entries are the Queue tab's: the user can reorder
-  and cancel them, and they persist as normal entries. Per-entry state is
-  read from the queue (`BatchQueue::entryStatuses`). A failed export (a
-  source that can't be loaded, an output that can't be written or its
-  folder created) records its message on the entry (`BatchQueueEntry::error`,
-  also in its tooltip), moves it behind the others and the queue carries on
-  with the next entry (`BatchQueue::failProcessing`, which for a load that
-  failed on the batch thread runs from an idle on the GUI thread); the
-  output numbering (the template's `s`) goes on past the failed entry rather
-  than restarting at 1. It stops when only failed entries are left, and a
-  start tries those again. Before, a failed
-  load stopped the queue, and a failed save left it "running" with the
-  entry stuck (and an output folder that couldn't be created dropped the
-  entry unexported).
-- The Render server's `open_in_editor` check asks ART's `status` with a 5 s
-  limit; no ART, an error or no answer means it can't tell, and the save
-  proceeds.
-- Preferences toggle + `--live-control` option; strings in
-  `data/languages/default`. `RTWindow` owns the `LiveControl` instance
-  (`initLiveControl(flag)` at startup, `setLiveControl(on)`,
-  `liveControlPort()`, `liveControlFailed()`); `Preferences::workflowUpdate`
-  calls `setLiveControl` when the option changed. A new frame at the bottom of
-  the General tab holds the checkbox and a status line (Active with port,
-  Active for this run (--live-control), Off, Could not start); the token is
-  never shown.
+- **Headless / shared engine (`src/engine/remote/*`):**
+  - `command_dispatch.{h,cc}`, `editsession.{h,cc}`, `json.h`, and
+    `servermode.cc` extend `ServerCore` / `EditSession` with `sample-spots`
+    (`SIZE SPACE X1 Y1 ... [--stage source|converted]`) and `stage-stats`
+    (`--stage converted [--bins N] [--maxsize N] [--region X0,Y0,X1,Y1]
+    [--preview OUT.jpg]`), delegating to `art::engine::sampleSpots` and
+    `art::engine::stageStats` in `src/engine/*`.
+- **GUI remote commands (`src/gui/remotecmd.cc`):**
+  - Overrides `EditorTarget::sampleSpots` (delegating to
+    `EditorPanel::sampleSpots` and inheriting `command_dispatch.cc`'s argument
+    parsing, `GuiHost::whenReady`, and `spotResultJson` serialization).
+  - Adds `save` (matching `ServerCore`'s sidecar save), `get-default-params`
+    (`EditorTarget::getDefaultProfile`), `queue-start`, and `queue-status`
+    (reading `BatchQueue::entryStatuses` and `BatchQueue::failProcessing` error
+    tracking), plus fast tab switching via `selectEditorPanel` in `cmd_open`.
+- **Render `open_in_editor` check (`art_mcp/render/save_ops.py`):** queries
+  `GuiCmdBackend(timeout=5.0).run("get-files")` (`artlib.Engine(gui=True)` on
+  POSIX or `ART.exe --cmd` on Windows); no running ART, an error, or a timeout
+  means it can't tell, and the save proceeds.
 
 ## 8. Installation
 
 - Claude Code, per user:
 
   ```sh
-  claude mcp add art-render -- uv run --directory <repo>/tools/mcp art-mcp-render
-  claude mcp add art-live -- uv run --directory <repo>/tools/mcp art-mcp-live
+  claude mcp add art-render -- uv run --directory <repo>/tools/art-mcp art-mcp-render
+  claude mcp add art-live -- python3 <repo>/tools/mcp/art_mcp_server.py
   ```
 
 - Repo-root `.mcp.json` registers both (project scope, the user approves on
-  first use), with relative `--directory tools/mcp`.
-- Claude Desktop: same command in `claude_desktop_config.json` under
-  `mcpServers`, with an absolute path.
-- Optional args: `--art-dir`, `--inline-previews`. Optional environment:
-  `ART_MCP_CALL_LOG` (2.1).
+  first use).
+- Claude Desktop: same commands in `claude_desktop_config.json` under
+  `mcpServers`, with absolute paths.
+- Agent CLI: `uv run --directory <repo>/tools/art-mcp art-axi` (optionally with
+  `art-axi server start|stop|status` for a persistent `ART-cli --server`).
+- Optional args (`art-mcp-render`): `--art-dir`, `--inline-previews`,
+  `--library`, `--data-dir`, `--workers`. Optional environment: `ART_DIR`,
+  `ART_LIBRARY`, `ART_DATA_DIR`, `ART_SERVER_SOCKET`, `ART_MCP_CALL_LOG` (2.1),
+  and for `tools/mcp/art_mcp_server.py`: `ART_BIN`, `ART_CLI_BIN`,
+  `ART_MCP_BACKEND`, `ART_MCP_TIMEOUT`.
 
 ## 9. Testing
 
-There is no C++ test suite. For the Python package:
+There is no C++ test suite. For the Python package (`tools/art-mcp/`):
 
 - Unit tests (pytest) at these seams: KeyFile reader/writer round-trips,
   adjustments + raw edits -> partial profile (range, unknown key, conflict
-  rules), read format, sidecar conflict/backup logic, art-cli argument
-  building, control-channel message framing (against a fake server).
-- Integration tests, skipped when ART isn't found: render a preview and an
-  export from a sample raw with the real `art-cli`; `inspect_image` via
-  exiftool.
-- Live server C++ side: verified by building ART and driving it with the Live
-  server against a fake/real image.
+  rules), read format, sidecar conflict/backup logic, `LibArtBackend` engine
+  pooling, `ServerBackend` (`AF_UNIX` wire framing), `GuiCmdBackend`
+  (`ART --cmd` reply parsing and POSIX `artlib.Engine(gui=True)` dispatch),
+  metadata parsing (`parse_art_metadata`), and Render/AXI tool behavior against
+  `FakeArtBackend`.
+- Integration tests, skipped when `libART` or `ART_MCP_TEST_RAW` isn't found:
+  render previews, stage observations, spot sampling, metadata inspection, and
+  exports from a sample raw with real in-process `libART` and `ART-cli --server`.
+- Official Live server (`tools/mcp/art_mcp_server.py`): verified against a
+  running ART GUI / `ART --cmd` (including fork verbs `art_sample_spots`,
+  `art_stage_stats`, `art_queue_start`, `art_queue_status`).
 
 ## 10. Later (not in this spec)
 
 - Typed shapes for the hard tools (other curves, equalizers, masks, Spot
   Removal).
-- Extracting `tools/mcp/` into a standalone repo.
+- Extracting `tools/art-mcp/` into a standalone repo.
 - Folder-wide catalog queries (ruled out).
 
 ## Appendix A: Curated adjustment schema
@@ -1379,7 +1267,7 @@ raw-edit only.
 ART's defaults (`fixed_ratio` true, `ratio` `As Image`) keep a fixed aspect
 ratio: the editor's crop tool re-fits the rectangle to the ratio when it is
 edited (`Crop::adjustCropToRatio`, `src/gui/crop.cc`), so a free rectangle
-needs `fixed_ratio: false`. The engine does not enforce it: `art-cli` (and the
+needs `fixed_ratio: false`. The engine does not enforce it: `libART` (and the
 Render server) use a complete x, y, w, h as given; the ratio only shapes the
 default rectangle when none is set (`CropParams::setDefaultGeometry`,
 `src/engine/procparams.cc`) and the perspective auto-crop.
@@ -1572,7 +1460,7 @@ Editing:
   its keys. The edit result lists the keys the request set in `changed` and
   counts the rest, at their defaults, under `created` (3.5), so a new region
   does not echo its 80 default keys. For the same reason a partial profile (`save_partial_profile`, Live's
-  `apply_profile`) in which any `[ColorCorrection]` region key changed carries
+  `ART --cmd apply`) in which any `[ColorCorrection]` region key changed carries
   every region key (a layer of changed keys alone drops edits when ART loads
   it).
 - Raw edits keep the rule that a key must exist; a typed adjustment may create
@@ -1636,12 +1524,13 @@ and gives no `ref_output`, the server sets `RefOutput` = `L;L;L` (listed under
   each side, in the stored `ColorSpace`; per channel the median of the 64
   averages (the mean of the two middle ones). A warning says it is an
   estimate (a median of block means, not of pixels) and lists the medians.
-  Render samples with `art-cli -x` from the working profile, Live through the
-  channel's `sample_spots` op from the editor's profile. This sampling lives
+  Render samples via `ServerCore` `sample-spots` from the working profile, Live
+  via `ART --cmd sample-spots` from the editor's profile. This sampling lives
   in the service layer (`render/profile_ops.py`) and the Live adapter, with
   the pure maths in `art_mcp/filmnegative.py`; `profile.py` receives the
   result (`WorkingChanges.edit(..., film_estimate=)`).
-- If sampling is unavailable (a release `art-cli`: `unsupported`; or Live has
+- If sampling is unavailable (an upstream `libART` / ART build without
+  `sample-spots`: `unsupported`; or Live has
   not reported the image's size), `RefOutput` becomes grey 65535/24
   (2730.625) and a warning says the brightness may change.
 - An explicit `ref_output` in the request wins and nothing is computed (no

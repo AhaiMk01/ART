@@ -27,12 +27,15 @@
 #include "image8.h"
 #include "imagesource.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "procevents.h"
 #include "rtengine.h"
+#include "stagecache.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <array>
+#include <memory>
 #include <mutex>
 
 namespace art { namespace engine {
@@ -62,8 +65,9 @@ protected:
     Imagefloat *orig_prev;
     Imagefloat *oprevi;
     Imagefloat *spotprev;
-    Imagefloat *bufs_[3];
-    std::array<bool, 4> pipeline_stop_;
+    // the images after the steps of STAGE_1..STAGE_3, see StageCache
+    std::unique_ptr<StageCache> stages_;
+    bool stage0_stop_;
 
     Imagefloat
         *drcomp_11_dcrop_cache; // global cache for dynamicRangeCompression used
@@ -130,7 +134,6 @@ protected:
     AutoContrastListener *xtransAutoContrastListener;
     FrameCountListener *frameCountListener;
     ImageTypeListener *imageTypeListener;
-    FilmNegListener *filmNegListener;
 
     AutoChromaListener *adnListener;
 
@@ -170,6 +173,7 @@ protected:
     // written with mProcessing held
     PipelineTimes previewTimes_;
     ProcParams params;
+    ProcParams effectiveParams;
     ProcParams paramsBackup;
     TweakOperator *tweakOperator;
     // Guards the span from backupParams()/tweakOperator->tweakParams() to
@@ -186,6 +190,7 @@ protected:
     Glib::ustring lastOutputProfile;
     RenderingIntent lastOutputIntent;
     bool lastOutputBPC;
+    PrintStockAccessPolicy printStockAccessPolicy_;
 
     // members of the updater:
     std::mutex updater_mutex_;
@@ -243,6 +248,7 @@ public:
     bool getAutoWB(ColorTemp &out, double equal) override;
     void getCamWB(ColorTemp &out) override;
     void getSpotWB(int x, int y, int rectSize, ColorTemp &out) override;
+    void getSpotWBRect(int x, int y, int w, int h, ColorTemp &out) override;
     void getAutoCrop(double ratio, int &x, int &y, int &w, int &h) override;
     bool getHighQualComputed() override;
     void setHighQualComputed() override;
@@ -252,6 +258,20 @@ public:
                            RenderingIntent &intent) const override;
     void setSoftProofing(bool softProof, GamutCheck gamutCheck) override;
     void setSharpMask(bool sharpMask) override;
+    void setPrintStockAccessPolicy(const PrintStockAccessPolicy &policy)
+    {
+        art::utils::MyMutex::MyLock lock(mProcessing);
+        printStockAccessPolicy_ = policy;
+        ipf.setPrintProjectionAccessPolicy(
+            printStockAccessPolicy_.enforced ? &printStockAccessPolicy_
+                                             : nullptr);
+    }
+    void clearPrintStockAccessPolicy()
+    {
+        art::utils::MyMutex::MyLock lock(mProcessing);
+        printStockAccessPolicy_ = PrintStockAccessPolicy();
+        ipf.setPrintProjectionAccessPolicy(nullptr);
+    }
     bool updateTryLock() override
     {
         // return updaterThreadStart.trylock();
@@ -325,11 +345,6 @@ public:
         imageTypeListener = itl;
     }
 
-    void setFilmNegListener(FilmNegListener *fnl) override
-    {
-        filmNegListener = fnl;
-    }
-
     void setAutoLogListener(AutoLogListener *l) override
     {
         autoLogListener = l;
@@ -359,9 +374,6 @@ public:
     // returns true if some mask is being displayed on the image
     bool is_mask_image() const;
 
-    bool getFilmNegativeSpot(int x, int y, const int spotSize,
-                             FilmNegativeParams::RGB &refInput,
-                             FilmNegativeParams::RGB &refOutput);
     /** Samples spots (frame pixels) like the film negative pickers do, on
      * the current state. NOT_READY if no image is processed yet; for
      * OUT_OF_FRAME res.width/height are set. */

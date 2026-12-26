@@ -24,7 +24,6 @@
 #include "cursormanager.h"
 #include "editwindow.h"
 #include "gdkcolormgmt.h"
-#include "livecontrol.h"
 #include "options.h"
 #include "preferences.h"
 #include "shortcutsmanager.h"
@@ -209,8 +208,7 @@ RTWindow::RTWindow()
       // info_msg_num_(0),
       mainNB(nullptr), bpanel(nullptr), splash(nullptr),
       btn_fullscreen(nullptr), browser_tab_label_(nullptr),
-      is_application_(false),
-      live_control_failed_(false)
+      is_application_(false)
 {
 
     // if (options.is_new_version()) {
@@ -358,7 +356,7 @@ RTWindow::RTWindow()
     }
 #endif
 
-    versionStr = Glib::ustring(RTNAME " ") + versionString;
+    versionStr = Glib::ustring(ART_NAME " ") + versionString;
 
     set_title_decorated("");
     set_resizable(true);
@@ -593,7 +591,6 @@ bool RTWindow::on_draw(const ::Cairo::RefPtr<::Cairo::Context> &cr)
 
 RTWindow::~RTWindow()
 {
-    live_control_.reset();
     ShortcutsManager::getInstance()->unbindOwner(this);
     idle_register.destroy();
 
@@ -842,6 +839,45 @@ void RTWindow::saveEditorProfile(const Glib::ustring &name)
     }
 }
 
+std::vector<EditorPanel *> RTWindow::getEditorPanels()
+{
+    std::vector<EditorPanel *> ret;
+    if (options.multiDisplayMode > 0) {
+        EditWindow *ew = EditWindow::getExistingInstance();
+        if (ew) {
+            for (EditorPanel *ep : ew->getEditorPanels()) {
+                if (ep && !ep->getFileName().empty()) {
+                    ret.push_back(ep);
+                }
+            }
+        }
+        return ret;
+    }
+    if (simpleEditor || isSingleTabMode()) {
+        if (epanel && !epanel->getFileName().empty()) {
+            ret.push_back(epanel);
+        }
+        return ret;
+    }
+    const int n = mainNB->get_n_pages();
+    const int cur = mainNB->get_current_page();
+    if (cur >= 0 && cur < n && isEditorPanel(guint(cur))) {
+        auto *ep = static_cast<EditorPanel *>(mainNB->get_nth_page(cur));
+        if (ep && !ep->getFileName().empty()) {
+            ret.push_back(ep);
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        if (i != cur && isEditorPanel(guint(i))) {
+            auto *ep = static_cast<EditorPanel *>(mainNB->get_nth_page(i));
+            if (ep && !ep->getFileName().empty()) {
+                ret.push_back(ep);
+            }
+        }
+    }
+    return ret;
+}
+
 bool RTWindow::selectEditorPanel(const std::string &name)
 {
     if (options.multiDisplayMode > 0) {
@@ -867,47 +903,6 @@ bool RTWindow::selectEditorPanel(const std::string &name)
     }
 
     return false;
-}
-
-EditorPanel *RTWindow::getActiveEditorPanel()
-{
-    EditorPanel *ep = nullptr;
-    if (simpleEditor || isSingleTabMode()) {
-        ep = epanel;
-    } else if (options.multiDisplayMode > 0) {
-        // Not getInstance: asking must not create the editor window.
-        EditWindow *ew = EditWindow::getExistingInstance();
-        ep = ew ? ew->getActiveEditorPanel() : nullptr;
-    } else if (mainNB->get_current_page() >= 0 &&
-               isEditorPanel(mainNB->get_current_page())) {
-        ep = static_cast<EditorPanel *>(
-            mainNB->get_nth_page(mainNB->get_current_page()));
-    }
-    return ep && !ep->getFileName().empty() ? ep : nullptr;
-}
-
-std::vector<EditorPanel *> RTWindow::getEditorPanels()
-{
-    std::vector<EditorPanel *> all;
-    if (simpleEditor || isSingleTabMode()) {
-        all.push_back(epanel);
-    } else if (options.multiDisplayMode > 0) {
-        EditWindow *ew = EditWindow::getExistingInstance();
-        if (ew) {
-            all = ew->getEditorPanels();
-        }
-    } else {
-        for (auto &p : epanels) {
-            all.push_back(p.second);
-        }
-    }
-    std::vector<EditorPanel *> ret;
-    for (EditorPanel *ep : all) {
-        if (ep && !ep->getFileName().empty()) {
-            ret.push_back(ep);
-        }
-    }
-    return ret;
 }
 
 void RTWindow::quit()
@@ -1239,29 +1234,6 @@ void RTWindow::showPreferences()
             options.rtSettings.monitorProfile,
             options.rtSettings.autoMonitorProfile);
     }
-}
-
-void RTWindow::initLiveControl(bool flag)
-{
-    if (flag || options.liveControl) {
-        setLiveControl(true);
-    }
-}
-
-void RTWindow::setLiveControl(bool on)
-{
-    if (!on) {
-        live_control_.reset();
-        live_control_failed_ = false;
-    } else if (!live_control_) {
-        live_control_ = LiveControl::start(this);
-        live_control_failed_ = !live_control_;
-    }
-}
-
-unsigned RTWindow::liveControlPort() const
-{
-    return live_control_ ? live_control_->port() : 0;
 }
 
 void RTWindow::setProgress(double p) { prProgBar.set_fraction(p); }

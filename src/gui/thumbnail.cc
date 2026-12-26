@@ -35,6 +35,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 
 #include "../engine/dynamicprofile.h"
 #include "../engine/metadata.h"
@@ -79,7 +80,7 @@ public:
         }
     }
 
-    void post(const std::string &key, std::function<void()> job)
+    void post(const std::string &key, std::function<bool()> job)
     {
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -97,8 +98,9 @@ public:
         cv_.notify_all();
     }
 
-    // returns when nothing is pending or running for key
-    void wait(const std::string &key)
+    // returns when nothing is pending or running for key; returns true if the
+    // most recent background write for key failed (and consumes that flag)
+    bool wait(const std::string &key)
     {
         std::unique_lock<std::mutex> lock(m_);
         done_.wait(lock, [&]() {
@@ -112,6 +114,14 @@ public:
             }
             return true;
         });
+        return failed_.erase(key) > 0;
+    }
+
+    // non-blocking check for whether an earlier background write for key failed
+    bool consumeFailure(const std::string &key)
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        return failed_.erase(key) > 0;
     }
 
     void waitAll()
@@ -134,11 +144,18 @@ private:
             running_ = job.first;
             busy_ = true;
             lock.unlock();
+            bool ok = false;
             try {
-                job.second();
+                ok = job.second();
             } catch (...) {
+                ok = false;
             }
             lock.lock();
+            if (ok) {
+                failed_.erase(running_);
+            } else {
+                failed_.insert(running_);
+            }
             busy_ = false;
             running_.clear();
             done_.notify_all();
@@ -147,7 +164,8 @@ private:
 
     std::mutex m_;
     std::condition_variable cv_, done_;
-    std::deque<std::pair<std::string, std::function<void()>>> jobs_;
+    std::deque<std::pair<std::string, std::function<bool()>>> jobs_;
+    std::unordered_set<std::string> failed_;
     std::string running_;
     bool busy_;
     bool stop_;
@@ -185,6 +203,34 @@ bool save_xmp_metadata(const Glib::ustring &fname, const ExifPairs &exif,
                                         exc.what());
         return false;
     }
+}
+
+// Parses an Exif Ascii date/time string ("YYYY:MM:DD HH:MM:SS", as entered by
+// the user in the exif editor, or as found in the exif overrides of a .arp
+// sidecar) into a tm/time_t pair. Done by hand with Glib::DateTime rather
+// than strptime/mktime, since mktime() fails on Windows for dates before
+// 1970 (see GitHub issue #567).
+bool parse_exif_datetime(const std::string &s, tm &out_tm, time_t &out_ts)
+{
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    if (sscanf(s.c_str(), "%d:%d:%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) !=
+            6 ||
+        mo < 1 || mo > 12 || d < 1 || d > 31) {
+        return false;
+    }
+    auto dt = Glib::DateTime::create_utc(y, mo, d, h, mi, se);
+    if (!dt.gobj()) {
+        return false;
+    }
+    memset(&out_tm, 0, sizeof(out_tm));
+    out_tm.tm_year = y - 1900;
+    out_tm.tm_mon = mo - 1;
+    out_tm.tm_mday = d;
+    out_tm.tm_hour = h;
+    out_tm.tm_min = mi;
+    out_tm.tm_sec = se;
+    out_ts = dt.to_unix();
+    return true;
 }
 
 } // namespace
@@ -418,7 +464,7 @@ bool CPBDump(const Glib::ustring &commFName, const Glib::ustring &imageFName,
     try {
 
         kf->set_string("RT General", "CachePath", options.cacheBaseDir);
-        kf->set_string("RT General", "AppVersion", RTVERSION);
+        kf->set_string("RT General", "AppVersion", ART_VERSION);
         kf->set_integer("RT General", "ProcParamsVersion", PPVERSION);
         kf->set_string("RT General", "ImageFileName", imageFName);
         kf->set_string("RT General", "OutputProfileFileName", profileFName);
@@ -752,9 +798,10 @@ bool Thumbnail::paramFilesExist() const
                            Glib::FILE_TEST_EXISTS);
 }
 
-void Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
+bool Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
                                bool async)
 {
+    bool ok = true;
     {
         MyMutex::MyLock lock(mutex);
         ProcParams tmp = pparams.master;
@@ -762,6 +809,18 @@ void Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
 
         if (pparams.master != tmp) {
             cfs.recentlySaved = false;
+            pparamsDirty_ = true;
+        }
+
+        if (!async) {
+            // Wait for any in-flight background write before checking disk
+            // state or overwriting it synchronously. If an async write failed,
+            // re-mark dirty under the lock so we retry synchronously instead
+            // of taking the clean early-return path.
+            if (writer().wait(fname.raw())) {
+                pparamsDirty_ = true;
+            }
+        } else if (writer().consumeFailure(fname.raw())) {
             pparamsDirty_ = true;
         }
 
@@ -774,7 +833,7 @@ void Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
             // everything is already on disk: don't touch the files (which can
             // be slow), and don't make the listeners throw away and regenerate
             // the thumbnail
-            return;
+            return true;
         }
 
         // do not update rank, colorlabel and inTrash
@@ -787,13 +846,14 @@ void Thumbnail::saveProcParams(const PartialProfile &pp, int whoChangedIt,
         if (async) {
             updateCacheAsync();
         } else {
-            updateCache();
+            ok = updateCache();
         }
     } // end of mutex lock
 
     for (size_t i = 0; i < listeners.size(); i++) {
         listeners[i]->procParamsChanged(this, whoChangedIt);
     }
+    return ok;
 }
 
 void Thumbnail::updateCacheAsync()
@@ -823,11 +883,19 @@ void Thumbnail::updateCacheAsync()
             art::engine::Settings::MetadataXmpSync::READ_WRITE &&
         !(exif.empty() && iptc.empty());
 
-    writer().post(fn.raw(), [=]() mutable {
+    writer().post(fn.raw(), [=]() mutable -> bool {
+        bool params_ok = true;
         std::vector<Glib::ustring> errors;
-        if (params.save(nullptr, sidecar, cacheprof) != 0) {
+        if (!sidecar.empty() && params.save(nullptr, sidecar) != 0) {
+            params_ok = false;
             errors.push_back(Glib::ustring::compose(
-                M("PROCPARAMS_SAVE_ERROR"), sidecar.empty() ? cacheprof : sidecar,
+                M("PROCPARAMS_SAVE_ERROR"), sidecar,
+                Glib::ustring("write failed")));
+        }
+        if (!cacheprof.empty() && params.save(nullptr, cacheprof) != 0) {
+            params_ok = false;
+            errors.push_back(Glib::ustring::compose(
+                M("PROCPARAMS_SAVE_ERROR"), cacheprof,
                 Glib::ustring("write failed")));
         }
         data.save(datafile);
@@ -845,6 +913,7 @@ void Thumbnail::updateCacheAsync()
                 }
             }));
         }
+        return params_ok;
     });
 }
 
@@ -1184,6 +1253,38 @@ int Thumbnail::infoFromImage(const Glib::ustring &fname)
         cfs.camModel = "Unknown";
     }
 
+    // A date/time hand-entered (or edited) by the user in the exif
+    // editor is kept in the .arp/cache procparams, but is only ever
+    // merged into the image's actual metadata on export. If XMP
+    // sidecar sync is off, no XMP sidecar reflects it either, so
+    // idata above never sees it. Apply it here too, so that the date
+    // is also used in-app, overriding whatever (if anything) was
+    // found in the actual file.
+    if (pparams.master.metadata.mode == MetaDataParams::EDIT) {
+        static const std::vector<std::string> date_keys = {
+            "Exif.Photo.DateTimeOriginal", "Exif.Photo.DateTimeDigitized",
+            "Exif.Image.DateTime"
+        };
+        for (auto &key : date_keys) {
+            auto it = pparams.master.metadata.exif.find(key);
+            if (it != pparams.master.metadata.exif.end()) {
+                tm t;
+                time_t ts;
+                if (parse_exif_datetime(it->second, t, ts)) {
+                    cfs.year = 1900 + t.tm_year;
+                    cfs.month = t.tm_mon + 1;
+                    cfs.day = t.tm_mday;
+                    cfs.hour = t.tm_hour;
+                    cfs.min = t.tm_min;
+                    cfs.sec = t.tm_sec;
+                    cfs.timeValid = true;
+                    cfs.timestamp = ts;
+                }
+                break;
+            }
+        }
+    }
+
     // get image filetype
     std::string::size_type idx;
     idx = fname.rfind('.');
@@ -1325,11 +1426,13 @@ void Thumbnail::saveThumbnail()
  * the cache folder, i.e. some General, DateTime, ExifInfo, File info and
  * ExtraRawInfo,
  */
-void Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
+bool Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
 {
     // a background write started earlier must not complete after (and so
     // overwrite) this one
-    writer().wait(fname.raw());
+    if (writer().wait(fname.raw())) {
+        pparamsDirty_ = true;
+    }
 
     saveRating();
 
@@ -1345,15 +1448,19 @@ void Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
         !Glib::file_test(getCacheFileName("profiles", paramFileExtension),
                          Glib::FILE_TEST_EXISTS);
 
+    bool ok = true;
     if (updatePParams && pparamsValid &&
         (pparamsDirty_ || sidecar_missing || cache_missing)) {
-        if (pparams.save(
-                cachemgr->getProgressListener(),
-                options.saveParamsFile ? options.getParamFile(fname) : "",
-                options.saveParamsCache
-                    ? getCacheFileName("profiles", paramFileExtension)
-                    : "") == 0) {
+        const int err = pparams.save(
+            cachemgr->getProgressListener(),
+            options.saveParamsFile ? options.getParamFile(fname) : "",
+            options.saveParamsCache
+                ? getCacheFileName("profiles", paramFileExtension)
+                : "");
+        if (err == 0) {
             pparamsDirty_ = false;
+        } else {
+            ok = false;
         }
     }
 
@@ -1364,6 +1471,8 @@ void Thumbnail::updateCache(bool updatePParams, bool updateCacheImageData)
     if (updatePParams && pparamsValid) {
         saveMetadata();
     }
+
+    return ok;
 }
 
 Thumbnail::~Thumbnail()
@@ -1520,6 +1629,13 @@ void Thumbnail::loadRating()
                 } else {
                     rating_.rank.value = art::engine::LIM(r, 0, 5);
                 }
+            } else if (pparamsValid && pparams.master.rank > 0) {
+                // no rating in the XMP sidecar, but the .arp has one: use it
+                // and write it to the XMP sidecar
+                rating_.rank.value = art::engine::LIM(pparams.master.rank, 0, 5);
+                rating_.trash.value = false;
+                rating_.trash.edited = true;
+                rating_.rank.edited = true;
             } else if (update_rating_xmp) {
                 rating_.trash.edited = true;
                 rating_.rank.edited = true;
@@ -1528,6 +1644,11 @@ void Thumbnail::loadRating()
             if (pos != xmp.end()) {
                 rating_.color.value =
                     art::engine::FramesData::xmp_label2color(pos->toString());
+            } else if (pparamsValid && pparams.master.colorlabel > 0) {
+                // same for the colour label
+                rating_.color.value =
+                    art::engine::LIM(pparams.master.colorlabel, 0, 5);
+                rating_.color.edited = true;
             } else if (update_color_xmp) {
                 rating_.color.edited = true;
             }

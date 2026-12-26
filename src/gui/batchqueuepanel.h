@@ -90,7 +90,6 @@ public:
     bool autoStart() const { return qAutoStart->get_active(); }
     // Starts the queue as its switch does; false if there is nothing to run.
     bool startQueue();
-
 private:
     void startBatchProc();
     void stopBatchProc();

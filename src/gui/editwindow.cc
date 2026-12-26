@@ -293,25 +293,6 @@ bool EditWindow::selectEditorPanel(const std::string &name)
     return false;
 }
 
-EditorPanel *EditWindow::getActiveEditorPanel()
-{
-    int page = mainNB->get_current_page();
-    if (page < 0) {
-        return nullptr;
-    }
-    // Every page of this notebook is an editor.
-    return static_cast<EditorPanel *>(mainNB->get_nth_page(page));
-}
-
-std::vector<EditorPanel *> EditWindow::getEditorPanels()
-{
-    std::vector<EditorPanel *> ret;
-    for (auto &p : epanels) {
-        ret.push_back(p.second);
-    }
-    return ret;
-}
-
 void EditWindow::toFront()
 {
     // when using the secondary window on the same monitor as the primary window
@@ -319,6 +300,22 @@ void EditWindow::toFront()
     // background when opening 2nd, 3rd... editor, which is annoying It will
     // also deiconify the window
     present();
+}
+
+std::vector<EditorPanel *> EditWindow::getEditorPanels()
+{
+    std::vector<EditorPanel *> ret;
+    const int n = mainNB->get_n_pages();
+    const int cur = mainNB->get_current_page();
+    if (cur >= 0 && cur < n) {
+        ret.push_back(static_cast<EditorPanel *>(mainNB->get_nth_page(cur)));
+    }
+    for (int i = 0; i < n; ++i) {
+        if (i != cur) {
+            ret.push_back(static_cast<EditorPanel *>(mainNB->get_nth_page(i)));
+        }
+    }
+    return ret;
 }
 
 bool EditWindow::keyPressed(GdkEventKey *event)
@@ -444,7 +441,7 @@ void EditWindow::set_title_decorated(Glib::ustring fname)
         subtitle = " - " + fname;
     }
 
-    set_title(Glib::ustring(RTNAME " ") + M("EDITWINDOW_TITLE") + subtitle);
+    set_title(Glib::ustring(ART_NAME " ") + M("EDITWINDOW_TITLE") + subtitle);
 }
 
 bool EditWindow::keyReleased(GdkEventKey *event)

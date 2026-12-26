@@ -26,6 +26,70 @@
 namespace art { namespace gui {
 
 
+inline void ART_print_cmd_help(std::ostream &out)
+{
+    out << "  --cmd <command> [args]  Send a command to the running instance "
+           "(it fails if none is running). Commands print one line of JSON on\n"
+           "                          stdout: {\"ok\":true,\"result\":...} or {\"ok\":false,\"error\":...}\n"
+        << "    open-dir DIR                 Open DIR in the file browser\n"
+        << "    get-dir                      Print the current directory\n"
+        << "    rank N FILE...               Set the star rating (0-5)\n"
+        << "    label N FILE...              Set the colour label (0-5)\n"
+        << "    session add|remove FILE...   Add/remove files to/from the session\n"
+        << "    session clear|show           Clear the session / show it\n"
+        << "    session load [FILE]          Load the session from FILE\n"
+        << "    session save FILE            Save the session to FILE\n"
+        << "    session open FILE...         Add the files to the session and "
+           "open the first one\n"
+        << "    open FILE                    Open FILE in the editor\n"
+        << "    apply [--append] PROFILE     Apply a (partial) profile to the "
+           "current editor image\n"
+        << "    apply :neutral | :default    Apply the neutral profile, or the default profile of the\n"
+        << "                                 preferences (possibly a dynamic one), replacing all the parameters\n"
+        << "    get-params                   Print the current parameters (.arp text) of the visible editor image\n"
+        << "    get-default-params           Print ART's default parameters (.arp text) for the visible editor image\n"
+        << "    save                         Save the current parameters of the visible editor image to its sidecar\n"
+        << "    get-info                     Print size, camera and exposure information of the visible editor image\n"
+        << "    get-metadata [--makernotes | --no-makernotes] [--edits | --no-edits]\n"
+        << "                                 Print the metadata of the visible editor image (as the metadata panel\n"
+        << "                                 shows it, with or without the edits of the profile) as a JSON object\n"
+        << "    get-history                  List the edit history of the current editor image (index, * = selected, text, value)\n"
+        << "    undo [N] | redo [N]          Step back/forward in the history\n"
+        << "    history-goto INDEX           Select a history entry\n"
+        << "    get-snapshots                List the snapshots (* = active)\n"
+        << "    snapshot-activate NAME       Activate a snapshot\n"
+        << "    snapshot-add [NAME]          Save the current state as a new snapshot\n"
+        << "    snapshot-overwrite NAME      Replace a snapshot with the current state\n"
+        << "    snapshot-remove NAME         Delete a snapshot\n"
+        << "    get-files                    Print the files open in the "
+           "editor, the visible one first\n"
+        << "    get-spot-wb X Y W H          Print the white balance (temperature, tint, multipliers) that makes\n"
+        << "                                 the rectangle (full-image coordinates) of the visible editor image neutral\n"
+        << "    sample-spots SIZE SPACE X1 Y1 ... [--stage source|converted]\n"
+        << "                                 Sample size x size squares of the visible editor image (SPACE: working|camera|input)\n"
+        << "    get-clut-params FILE         Print the parameters of a LUT or CTL script (JSON)\n"
+        << "    get-version                  Print the ART version and the build information (JSON; needs no open image)\n"
+        << "    get-config                   Print the mode, data, configuration and cache directories (JSON; needs no open image)\n"
+        << "    thumbnail INFILE OUTFILE SIZE [--no-profile]\n"
+        << "                                 Write a thumbnail of INFILE (longest edge at most SIZE,\n"
+        << "                                 never enlarged; needs no open image) to a PNG/JPEG file;\n"
+        << "                                 --no-profile: ignore the sidecar (raw: use the embedded preview)\n"
+        << "    preview OUT [--scale F] [--crop X,Y,W,H]\n"
+        << "                                 Render the current editor image "
+           "(crop in full-image coordinates) to a PNG/JPEG file\n"
+        << "    export OUTFILE [--format F] [--quality N] [--subsampling 1-3] [--bits N]\n"
+        << "           [--float] [--compression none|zip] [--overwrite] [--fast [SIZE]]\n"
+        << "           [--profile FILE]\n"
+        << "                                 Add the current image to the batch queue with these settings (it is\n"
+        << "                                 not written at once; the queue names the file and decides what to\n"
+        << "                                 do with an existing one, so --overwrite is an error); the format is\n"
+        << "                                 that of OUTFILE unless --format is given\n"
+        << "    export --list-formats        Print the output formats\n"
+        << "    queue-start                  Start the batch export queue\n"
+        << "    queue-status                 Print the batch export queue state and entries (JSON)\n";
+}
+
+
 inline void ART_print_help(std::ostream &out, const char *progname, bool gui)
 {
     auto pn = Glib::path_get_basename(progname);
@@ -55,16 +119,14 @@ inline void ART_print_help(std::ostream &out, const char *progname, bool gui)
 #endif
         out << "  -v Print version number and exit\n";
         out << "  -N Force opening a new app instance\n";
-        out << "  --live-control Let the ART MCP Live server control this "
-               "editor\n";
         out << "  -s Simple editor mode\n";
         out << "  -S <file> Start with session from file\n"
             << "  -Sc Clear the session\n"
             << "  -Sa <file1> [... <fileN>] Add the files to the session\n"
-            << "  -Sr <file1> [... <fileN>] Remove the files from the "
-               "session\n"
+            << "  -Sr <file1> [... <fileN>] Remove the files from the session\n"
             << "  -So <file1> [... <fileN>] Add the files to the session "
                "and open the first one in the editor\n";
+        ART_print_cmd_help(out);
         out << "  -h -? Display this help message\n";
     } else {
         Glib::ustring pparamsExt = paramFileExtension.substr(1);
@@ -85,13 +147,21 @@ inline void ART_print_help(std::ostream &out, const char *progname, bool gui)
             << " --check-lut <lut-filename>   Check the validity of the given "
                "LUT file."
             << std::endl;
+        out << "  " << pn
+            << " [--socket <path>] --server   Run a long-lived server that "
+               "executes commands on an open image."
+            << std::endl;
+        out << "  " << pn
+            << " [--socket <path>] --cmd <command> [args]   Send a command to "
+               "the server (see '--cmd help')."
+            << std::endl;
         out << std::endl;
         out << "Options:" << std::endl;
         out << "  " << pn
             << "[-o <output>|-O <output>] [-q] [-a] [-s|-S] [-p <one"
             << paramFileExtension << "> [-p <two" << paramFileExtension
-            << "> ...] ] [-d] [-x <spec>] [-X <spec>] [ -j[1-100] -js<1-3> | -t[z] "
-               "-b<8|16|16f|32> | -n -b<8|16> | -Ttype ] [-Y] [-f] -c <input>"
+            << "> ...] ] [-d] [ -j[1-100] -js<1-3> | -t[z] -b<8|16|16f|32> | "
+               "-n -b<8|16> | -Ttype ] [-Y] [-f] -c <input>"
             << std::endl;
         out << std::endl;
         out << "  -c <files>       Specify one or more input files or folders. "
@@ -100,44 +170,6 @@ inline void ART_print_help(std::ostream &out, const char *progname, bool gui)
                "which comply with\n"
             << "                   the selected extensions (see also '-a').\n"
             << "                   '-c' must be the last option." << std::endl;
-        out << "  -x <spec>        Sample spots instead of converting. <spec> "
-               "is\n"
-            << "                   <size>,<space>,<x1>,<y1>[,<x2>,<y2>...]. "
-               "Prints one line\n"
-            << "                   'ART-SPOTS <json>' with the frame "
-               "width/height and, for\n"
-            << "                   each of 1 to 16 spots (frame pixels, as for "
-               "the crop), the\n"
-            << "                   avg/max/sd RGB of the <size> (2 to 256) square "
-               "centred on it.\n"
-            << "                   <space> is 'working' or 'input' (camera), "
-               "both before any\n"
-            << "                   film inversion, or 'converted' (linear RGB "
-               "after the film\n"
-            << "                   conversion, working space, 0..65535).\n"
-            << "                   The JSON has \"stage\" and \"unit\". "
-               "Works with\n"
-            << "                   -p, -d, -s/-S and one -c image; writes no "
-               "file." << std::endl;
-        out << "  -X <spec>        Whole-image stage statistics instead of "
-               "converting. <spec>\n"
-            << "                   is <stage>,<bins>,<maxsize>[,<x0>,<y0>,<x1>,"
-               "<y1>]: <stage>\n"
-            << "                   'converted' (see -x), <bins> 2 "
-               "to 1024, <maxsize>\n"
-            << "                   the longest edge after box averaging in "
-               "linear light (0 = full\n"
-            << "                   resolution), the optional region in "
-               "fractions of the cropped\n"
-            << "                   frame. Prints one line 'ART-STAGESTATS "
-               "<json>': per channel\n"
-            << "                   min/max/mean/p01/p50/p99, below/above the "
-               "histogram range,\n"
-            << "                   nonfinite and hist over -6553.5..131070. "
-               "With -o/-O <file>,\n"
-            << "                   also writes those pixels as an 8-bit JPEG "
-               "through the sRGB\n"
-            << "                   curve, no colour management." << std::endl;
         out << "  -o <file>|<dir>  Set output file or folder. Saves output "
                "file alongside input\n"
             << "                   file if -o is not specified." << std::endl;

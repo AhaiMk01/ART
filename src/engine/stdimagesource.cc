@@ -263,6 +263,304 @@ void StdImageSource::convertColorSpace(Imagefloat *image,
 
 namespace {
 
+enum class ExtractedTRCMode {
+    NONE,        // no ICC profile to apply
+    LINEAR,      // verified linear RGB ICC profile (no-op)
+    PQ,          // ART parametric PQ TRC
+    HLG,         // ART parametric HLG TRC
+    PARAM,       // ART parametric gamma/slope TRC
+    RGB_TRC,     // separable rTRC/gTRC/bTRC tags
+    UNSUPPORTED, // non-RGB, CLUT/LUT-only, missing TRC tags, or curve failure
+    OCIO         // OpenColorIO input profile (WORKING space only)
+};
+
+struct ExtractedInputTRC {
+    ExtractedTRCMode mode = ExtractedTRCMode::NONE;
+    cmsToneCurve *paramTc = nullptr;
+    cmsToneCurve *rgbTc[3] = {nullptr, nullptr, nullptr};
+
+    ~ExtractedInputTRC()
+    {
+        if (paramTc) {
+            cmsFreeToneCurve(paramTc);
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (rgbTc[c]) {
+                cmsFreeToneCurve(rgbTc[c]);
+            }
+        }
+    }
+};
+
+// Resolves the input ICC profile using the exact same fallback rules as
+// colorSpaceConversion(). Returns nullptr when no ICC profile is used (e.g.
+// "(none)", LogLuv/float fallback, or OCIO).
+cmsHPROFILE resolveStdInputProfile(const ColorManagementParams &cmp,
+                                   cmsHPROFILE embedded,
+                                   IIOSampleFormat sampleFormat,
+                                   ProgressListener *plistener,
+                                   std::string &baseKind)
+{
+    cmsHPROFILE in = nullptr;
+    if (cmp.inputProfile == "(none)") {
+        baseKind = "none";
+        return nullptr;
+    }
+
+    if (cmp.inputProfile == "(embedded)" || cmp.inputProfile == "" ||
+        cmp.inputProfile == "(camera)" || cmp.inputProfile == "(cameraICC)") {
+        if (embedded) {
+            if (cmsGetColorSpace(embedded) == cmsSigRgbData) {
+                baseKind = "embedded_icc";
+                return embedded;
+            }
+            baseKind = "srgb_fallback";
+            return ICCStore::getInstance()->getsRGBProfile();
+        }
+        if (sampleFormat & (IIOSF_LOGLUV24 | IIOSF_LOGLUV32)) {
+            baseKind = "none";
+            return nullptr;
+        }
+        baseKind = "srgb_fallback";
+        return ICCStore::getInstance()->getsRGBProfile();
+    }
+
+    in = ICCStore::getInstance()->getProfile(cmp.inputProfile);
+    if (in) {
+        baseKind = "explicit_profile";
+        return in;
+    }
+#ifdef ART_USE_OCIO
+    {
+        OCIOInputProfile lut(cmp.inputProfile, cmp.workingProfile, 1);
+        if (lut) {
+            baseKind = "ocio_profile";
+            return nullptr;
+        }
+    }
+#endif // ART_USE_OCIO
+    if (plistener) {
+        plistener->error(Glib::ustring::compose(
+            art::utils::M("ERROR_MSG_FILE_READ"), cmp.inputProfile));
+    }
+    if (embedded) {
+        if (cmsGetColorSpace(embedded) == cmsSigRgbData) {
+            baseKind = "embedded_icc";
+            return embedded;
+        }
+        baseKind = "srgb_fallback";
+        return ICCStore::getInstance()->getsRGBProfile();
+    }
+    if (sampleFormat & (IIOSF_LOGLUV24 | IIOSF_LOGLUV32 | IIOSF_FLOAT16 |
+                        IIOSF_FLOAT24 | IIOSF_FLOAT32)) {
+        baseKind = "none";
+        return nullptr;
+    }
+    baseKind = "srgb_fallback";
+    return ICCStore::getInstance()->getsRGBProfile();
+}
+
+// Inspects an ICC profile under lcmsMutex to determine whether its input TRC
+// can be extracted as separable per-channel RGB transfer curves.
+void inspectProfileTRC(cmsHPROFILE in, bool buildCurves, ExtractedInputTRC &out)
+{
+    if (!in) {
+        out.mode = ExtractedTRCMode::NONE;
+        return;
+    }
+
+    lcmsMutex->lock();
+    if (cmsGetColorSpace(in) != cmsSigRgbData) {
+        out.mode = ExtractedTRCMode::UNSUPPORTED;
+        lcmsMutex->unlock();
+        return;
+    }
+
+    float g = 0.f, s = 0.f;
+    if (ICCStore::getProfileParametricTRC(in, g, s)) {
+        if (g == -2.f) {
+            out.mode = ExtractedTRCMode::PQ;
+        } else if (g == -1.f) {
+            out.mode = ExtractedTRCMode::HLG;
+        } else if (g == 1.f && s == 0.f) {
+            out.mode = ExtractedTRCMode::LINEAR;
+        } else {
+            LMCSToneCurveParams params;
+            Color::compute_LCMS_tone_curve_params(g, s, params);
+            cmsToneCurve *tc = cmsBuildParametricToneCurve(0, 5, &params[0]);
+            if (tc) {
+                out.mode = ExtractedTRCMode::PARAM;
+                if (buildCurves) {
+                    out.paramTc = tc;
+                } else {
+                    cmsFreeToneCurve(tc);
+                }
+            } else {
+                out.mode = ExtractedTRCMode::UNSUPPORTED;
+            }
+        }
+    } else if (cmsIsCLUT(in, INTENT_RELATIVE_COLORIMETRIC,
+                         LCMS_USED_AS_INPUT)) {
+        out.mode = ExtractedTRCMode::UNSUPPORTED;
+    } else {
+        auto *rTag = static_cast<const cmsToneCurve *>(
+            cmsReadTag(in, cmsSigRedTRCTag));
+        auto *gTag = static_cast<const cmsToneCurve *>(
+            cmsReadTag(in, cmsSigGreenTRCTag));
+        auto *bTag = static_cast<const cmsToneCurve *>(
+            cmsReadTag(in, cmsSigBlueTRCTag));
+        if (rTag && gTag && bTag) {
+            if (cmsIsToneCurveLinear(rTag) && cmsIsToneCurveLinear(gTag) &&
+                cmsIsToneCurveLinear(bTag)) {
+                out.mode = ExtractedTRCMode::LINEAR;
+            } else if (buildCurves) {
+                out.rgbTc[0] = cmsDupToneCurve(rTag);
+                out.rgbTc[1] = cmsDupToneCurve(gTag);
+                out.rgbTc[2] = cmsDupToneCurve(bTag);
+                if (out.rgbTc[0] && out.rgbTc[1] && out.rgbTc[2]) {
+                    out.mode = ExtractedTRCMode::RGB_TRC;
+                } else {
+                    out.mode = ExtractedTRCMode::UNSUPPORTED;
+                }
+            } else {
+                out.mode = ExtractedTRCMode::RGB_TRC;
+            }
+        } else {
+            out.mode = ExtractedTRCMode::UNSUPPORTED;
+        }
+    }
+    lcmsMutex->unlock();
+}
+
+void resolveAndExtractInputTRC(const ColorManagementParams &cmp,
+                               cmsHPROFILE embedded,
+                               IIOSampleFormat sampleFormat,
+                               ProgressListener *plistener, bool buildCurves,
+                               std::string &trcKind, ExtractedInputTRC &out)
+{
+    std::string baseKind;
+    cmsHPROFILE in = resolveStdInputProfile(cmp, embedded, sampleFormat,
+                                            plistener, baseKind);
+    if (!in) {
+        if (baseKind == "ocio_profile") {
+            out.mode = ExtractedTRCMode::OCIO;
+            trcKind = "ocio_profile";
+        } else {
+            out.mode = ExtractedTRCMode::NONE;
+            trcKind = baseKind;
+        }
+        return;
+    }
+
+    inspectProfileTRC(in, buildCurves, out);
+    switch (out.mode) {
+    case ExtractedTRCMode::UNSUPPORTED:
+        trcKind = "unsupported_icc_trc";
+        break;
+    case ExtractedTRCMode::LINEAR:
+        trcKind = "linear_icc";
+        break;
+    case ExtractedTRCMode::PQ:
+    case ExtractedTRCMode::HLG:
+    case ExtractedTRCMode::PARAM:
+    case ExtractedTRCMode::RGB_TRC:
+        trcKind = baseKind;
+        break;
+    default:
+        trcKind = "none";
+        break;
+    }
+}
+
+} // namespace
+
+std::string StdImageSource::resolveInputTRC(const ColorManagementParams &cmp,
+                                            cmsHPROFILE embedded,
+                                            IIOSampleFormat sampleFormat)
+{
+    std::string trcKind;
+    ExtractedInputTRC extracted;
+    resolveAndExtractInputTRC(cmp, embedded, sampleFormat, nullptr, false,
+                              trcKind, extracted);
+    return trcKind;
+}
+
+std::string
+StdImageSource::getResolvedInputTRC(const ColorManagementParams &cmp) const
+{
+    return resolveInputTRC(cmp, embProfile,
+                           img ? img->getSampleFormat() : IIOSF_UNKNOWN);
+}
+
+void StdImageSource::linearizeInputTRC(Imagefloat *image,
+                                       const ColorManagementParams &cmp)
+{
+    linearizeInputTRC(image, cmp, embProfile,
+                      img ? img->getSampleFormat() : IIOSF_UNKNOWN, plistener,
+                      true);
+}
+
+void StdImageSource::linearizeInputTRC(Imagefloat *im,
+                                       const ColorManagementParams &cmp,
+                                       cmsHPROFILE embedded,
+                                       IIOSampleFormat sampleFormat,
+                                       ProgressListener *plistener,
+                                       bool multithread)
+{
+    std::string trcKind;
+    ExtractedInputTRC extracted;
+    resolveAndExtractInputTRC(cmp, embedded, sampleFormat, plistener, true,
+                              trcKind, extracted);
+
+    if (extracted.mode == ExtractedTRCMode::PQ ||
+        extracted.mode == ExtractedTRCMode::HLG ||
+        extracted.mode == ExtractedTRCMode::PARAM ||
+        extracted.mode == ExtractedTRCMode::RGB_TRC) {
+        im->syncCpu();
+        im->syncCpuForWrite();
+        const int W = im->getWidth();
+        const int H = im->getHeight();
+
+        auto evalScalar = [&](float x, int c) -> float {
+            const float v = x / 65535.f;
+            float out = v;
+            switch (extracted.mode) {
+            case ExtractedTRCMode::PQ:
+                out = Color::eval_PQ_curve(v, false);
+                break;
+            case ExtractedTRCMode::HLG:
+                out = Color::eval_HLG_curve(v, false);
+                break;
+            case ExtractedTRCMode::PARAM:
+                out = cmsEvalToneCurveFloat(extracted.paramTc, v);
+                break;
+            case ExtractedTRCMode::RGB_TRC:
+                out = cmsEvalToneCurveFloat(extracted.rgbTc[c], v);
+                break;
+            default:
+                break;
+            }
+            return out * 65535.f;
+        };
+
+#ifdef _OPENMP
+#pragma omp parallel for if (multithread)
+#endif
+        for (int y = 0; y < H; ++y) {
+            float *r = im->r(y);
+            float *gRow = im->g(y);
+            float *b = im->b(y);
+            for (int x = 0; x < W; ++x) {
+                r[x] = evalScalar(r[x], 0);
+                gRow[x] = evalScalar(gRow[x], 1);
+                b[x] = evalScalar(b[x], 2);
+            }
+        }
+    }
+}
+
+namespace {
+
 class ARTInputProfile {
 public:
     ARTInputProfile(cmsHPROFILE prof,

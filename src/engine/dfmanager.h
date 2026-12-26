@@ -17,6 +17,7 @@
  *  You should have received a copy of the GNU General Public License
  *  along with ART.  If not, see <http://www.gnu.org/licenses/>.
  */
+#include "../utils/threadutils.h"
 #include "pixelsmap.h"
 #include "rawimage.h"
 #include <cmath>
@@ -99,6 +100,9 @@ protected:
     typedef std::multimap<std::string, DFInfo> dfList_t;
     typedef std::map<std::string, std::vector<badPix>> bpList_t;
     dfList_t dfList;
+    // one pipeline at a time may add or load an entry (others would read a
+    // dark frame whose pixels are not there yet)
+    art::utils::MyMutex mutex_;
     bpList_t bpList;
     bool initialized;
     Glib::ustring currentPath;

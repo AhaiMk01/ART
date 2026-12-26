@@ -1,0 +1,4 @@
+# Keep print projection spectral assets and verbatim license notices byte-exact
+# (LF) across platforms so manifest SHA-256 verification is unaffected by
+# core.autocrlf=true on Windows checkouts.
+data/print_stocks/** -text

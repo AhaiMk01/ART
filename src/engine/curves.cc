@@ -62,7 +62,15 @@ bool sanitizeCurve(std::vector<double> &curve)
     if (curve.empty()) {
         curve.push_back(art::utils::DCT_Linear);
         return true;
-    } else if (curve.size() == 1 && curve[0] != art::utils::DCT_Linear) {
+    }
+    for (double v : curve) {
+        if (!std::isfinite(v)) {
+            curve.clear();
+            curve.push_back(art::utils::DCT_Linear);
+            return true;
+        }
+    }
+    if (curve.size() == 1 && curve[0] != art::utils::DCT_Linear) {
         curve[0] = art::utils::DCT_Linear;
         return true;
     } else if ((curve.size() % 2 == 0 || curve.size() < 5) &&
@@ -78,7 +86,7 @@ bool sanitizeCurve(std::vector<double> &curve)
         } else {
             // curve[1] to curve[3] must be ordered ascending and distinct
             for (int i = 1; i < 3; i++) {
-                if (curve[i] >= curve[i + 1]) {
+                if (!(curve[i] < curve[i + 1])) {
                     curve[1] = 0.25f;
                     curve[2] = 0.5f;
                     curve[3] = 0.75f;

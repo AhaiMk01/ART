@@ -1,0 +1,16 @@
+{
+  "frames": {
+    "f1": {"light": "day", "s": 1, "squares": [
+      {"object_id": "white", "basis": "material", "size": 16, "avg": [15720.752, 8250.368, 4693.246], "sd": [4, 4, 4]},
+      {"object_id": "grey", "basis": "material", "size": 16, "avg": [7524.425, 3284.531, 1784.322], "sd": [4, 4, 4]},
+      {"object_id": "eval-object", "basis": "material", "size": 16, "avg": [9919.124, 5205.63, 2893.832], "sd": [4, 4, 4]}
+    ]},
+    "f2": {"light": "day", "s": 1, "squares": [
+      {"object_id": "white", "basis": "material", "size": 16, "avg": [15720.752, 8250.368, 4693.246], "sd": [4, 4, 4]},
+      {"object_id": "dark", "basis": "material", "size": 16, "avg": [3601.416, 1307.595, 678.38], "sd": [4, 4, 4]}
+    ]},
+    "f3": {"light": "day", "s": 1, "squares": [
+      {"object_id": "grey", "basis": "material", "size": 16, "avg": [7185.77, 3284.531, 1784.322], "sd": [4, 4, 4]}
+    ]}
+  }
+}

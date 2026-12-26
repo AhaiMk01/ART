@@ -23,7 +23,7 @@
 #include <cstdint>
 #include <memory>
 
-#include <gtkmm.h>
+#include <glibmm.h>
 
 #include "alignedbuffer.h"
 #include "array2D.h"
@@ -104,6 +104,10 @@ public:
         bool ok() const { return !name.empty(); }
     };
     static CLUTName getClutDisplayName(const Glib::ustring &filename);
+
+    /// Read the metadata (description, author, license) of a CTL script or
+    /// external 3dLUT. Returns true if at least one field is present
+    static bool getMetadata(const Glib::ustring &filename, CLUTMetadata &out);
 
     static void splitClutFilename(const Glib::ustring &filename,
                                   Glib::ustring &name, Glib::ustring &extension,

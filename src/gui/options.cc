@@ -19,9 +19,10 @@
  */
 #include "options.h"
 #include "../engine/metadata.h"
+#include "../engine/profilestore.h"
 #include "addsetids.h"
-#include "guiutils.h"
 #include "../utils/multilangmgr.h"
+#include "../utils/pathutils.h"
 #include "../utils/version.h"
 #include <cstdio>
 #include <glib/gstdio.h>
@@ -56,7 +57,7 @@ const std::string Options::svg_dark_color{"#CCCCCC"};
 const std::string Options::svg_light_color{"#151515"};
 
 Options options;
-Glib::ustring versionString = RTVERSION;
+Glib::ustring versionString = ART_VERSION;
 Glib::ustring paramFileExtension = ".arp";
 
 Glib::ustring SaveFormat::getKey() const
@@ -439,7 +440,7 @@ void Options::setDefaults()
     detailWindowHeight = -1;
     dirBrowserWidth = 260;
     dirBrowserHeight = 350;
-    dirBrowserSortType = Gtk::SORT_ASCENDING;
+    dirBrowserSortType = 0; // ascending
     dir_browser_single_click = false;
     preferencesWidth = 800;
     preferencesHeight = 600;
@@ -473,7 +474,6 @@ void Options::setDefaults()
     navRGBUnit = NavigatorUnit::PERCENT;
     navLCHUnit = NavigatorUnit::PERCENT;
     multiUser = true;
-    liveControl = false;
     profilePath = "profiles";
     loadSaveProfilePath =
         ""; // will be corrected in load as otherwise construction fails
@@ -817,11 +817,6 @@ void Options::readFromFile(Glib::ustring fname)
                 if (keyFile.has_key("General", "AdjusterMaxDelay")) {
                     adjusterMaxDelay =
                         keyFile.get_integer("General", "AdjusterMaxDelay");
-                }
-
-                if (keyFile.has_key("General", "LiveControl")) {
-                    liveControl =
-                        keyFile.get_boolean("General", "LiveControl");
                 }
 
                 if (keyFile.has_key("General", "MultiUser")) {
@@ -1557,8 +1552,7 @@ void Options::readFromFile(Glib::ustring fname)
                 }
 
                 if (keyFile.has_key("GUI", "SortType")) {
-                    dirBrowserSortType = static_cast<Gtk::SortType>(
-                        keyFile.get_integer("GUI", "SortType"));
+                    dirBrowserSortType = keyFile.get_integer("GUI", "SortType");
                 }
 
                 if (keyFile.has_key("GUI", "DirBrowserSingleClick")) {
@@ -2234,12 +2228,11 @@ void Options::saveToFile(Glib::ustring fname)
         keyFile.set_integer("General", "AdjusterMinDelay", adjusterMinDelay);
         keyFile.set_integer("General", "AdjusterMaxDelay", adjusterMaxDelay);
         keyFile.set_boolean("General", "MultiUser", multiUser);
-        keyFile.set_boolean("General", "LiveControl", liveControl);
         keyFile.set_string("General", "Language", language);
         keyFile.set_boolean("General", "LanguageAutoDetect",
                             languageAutoDetect);
         keyFile.set_string("General", "Theme", theme);
-        keyFile.set_string("General", "Version", RTVERSION);
+        keyFile.set_string("General", "Version", ART_VERSION);
         keyFile.set_string("General", "DarkFramesPath",
                            rtSettings.darkFramesPath);
         keyFile.set_string("General", "FlatFieldsPath",
@@ -2719,6 +2712,30 @@ void Options::saveToFile(Glib::ustring fname)
     }
 }
 
+std::unique_ptr<art::engine::procparams::PartialProfile>
+Options::loadDefaultProfile(bool is_raw,
+                            const art::engine::FramesMetaData *md) const
+{
+    namespace eng = art::engine;
+    const Glib::ustring name = is_raw ? defProfRaw : defProfImg;
+    auto store = eng::ProfileStore::getInstance();
+    const eng::ProfileStoreEntry *pse = store->findEntryFromFullPath(name);
+    if (!pse) {
+        pse = store->getInternalDefaultPSE();
+    }
+    if (pse == store->getInternalDefaultPSE() && name == DEFPROFILE_DYNAMIC) {
+        auto dyn = store->loadDynamicProfile(md);
+        if (dyn) {
+            return dyn;
+        }
+    }
+    eng::procparams::ProcParams params;
+    store->getProfile(pse)->applyTo(params);
+    return std::unique_ptr<eng::procparams::PartialProfile>(
+        new eng::procparams::FullPartialProfile(params));
+}
+
+
 void Options::load(bool lightweight, int verbose)
 {
 #ifdef __APPLE__
@@ -3058,7 +3075,7 @@ bool Options::has_retained_extention(const Glib::ustring &fname)
 }
 
 // Pattern matches "5.1" from "5.1-23-g12345678", when comparing option.version
-// to RTVERSION
+// to ART_VERSION
 bool Options::is_new_version()
 {
     if (versionString.find('.') == Glib::ustring::npos) {

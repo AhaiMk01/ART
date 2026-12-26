@@ -239,7 +239,7 @@ public:
     void increaseRef();
     void decreaseRef();
 
-    void updateCache(bool updatePParams = true,
+    bool updateCache(bool updatePParams = true,
                      bool updateCacheImageData = true);
 
     // Saves the processing parameters (sidecar, cache entries, XMP metadata)
@@ -248,7 +248,8 @@ public:
     // and the files already exist. If async is true, the files are written by
     // a background thread, so that a slow file system (external drive, network
     // share) does not block the caller; see flushPendingWrites().
-    void saveProcParams(const art::engine::procparams::PartialProfile &pp,
+    // Returns false if a synchronous parameter write failed.
+    bool saveProcParams(const art::engine::procparams::PartialProfile &pp,
                         int whoChangedIt = -1, bool async = false);
 
     // Waits until all the writes started by saveProcParams(..., async=true)

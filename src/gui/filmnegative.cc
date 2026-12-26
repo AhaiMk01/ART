@@ -28,15 +28,13 @@
 #include "options.h"
 #include "rtimage.h"
 
-#include "../engine/color.h"
 #include "../engine/procparams.h"
+
 namespace art { namespace gui {
 using namespace utils;
 
-
 namespace {
 
-double toAdjuster(double v) { return CLAMP(std::log2(v), 6, 16) - 6; }
 Glib::ustring formatMatrix(const std::array<double, 9> &m)
 {
     std::ostringstream os;
@@ -52,7 +50,8 @@ Glib::ustring formatMatrix(const std::array<double, 9> &m)
     return os.str();
 }
 
-bool parseMatrix(const Glib::ustring &text, std::array<double, 9> &m)
+bool parseMatrix(const Glib::ustring &text, std::array<double, 9> &m,
+                 double maxAbs = 10.0)
 {
     std::array<double, 9> parsed = m;
     int n = 0;
@@ -70,7 +69,7 @@ bool parseMatrix(const Glib::ustring &text, std::array<double, 9> &m)
             char *end = nullptr;
             parsed[n] = std::strtod(token.c_str(), &end);
             if (end == token.c_str() || *end != '\0' ||
-                !std::isfinite(parsed[n]) || std::fabs(parsed[n]) > 10.0) {
+                !std::isfinite(parsed[n]) || std::fabs(parsed[n]) > maxAbs) {
                 return false;
             }
             ++n;
@@ -84,24 +83,6 @@ bool parseMatrix(const Glib::ustring &text, std::array<double, 9> &m)
     }
     m = parsed;
     return true;
-}
-
-
-double fromAdjuster(double v) { return std::pow(2, v + 6); }
-
-Adjuster *createExponentAdjuster(AdjusterListener *listener,
-                                 const Glib::ustring &label, double minV,
-                                 double maxV, double step, double defaultVal)
-{
-    Adjuster *const adj =
-        Gtk::manage(new Adjuster(label, minV, maxV, step, defaultVal));
-    adj->setAdjusterListener(listener);
-    adj->setLogScale(6, 1, true);
-
-    adj->delay = std::max(options.adjusterMinDelay, options.adjusterMaxDelay);
-
-    adj->show();
-    return adj;
 }
 
 Adjuster *createAdjuster(AdjusterListener *listener,
@@ -127,180 +108,9 @@ Adjuster *createLogAdjuster(AdjusterListener *listener,
     return adj;
 }
 
-Adjuster *createLevelAdjuster(AdjusterListener *listener,
-                              const Glib::ustring &label)
+Glib::ustring profilesKey(const art::engine::procparams::ProcParams *pp)
 {
-    //    Adjuster* const adj = Gtk::manage(new Adjuster(label, 1.0,
-    //    65535.0, 1.0, art::engine::MAXVALF / 24.));
-    Adjuster *const adj = Gtk::manage(new Adjuster(
-        label, 0.0, 10.0, 0.01, toAdjuster(art::engine::MAXVALF / 24.)));
-    adj->setAdjusterListener(listener);
-    //    adj->setLogScale(6, 1000.0, true);
-
-    adj->delay = std::max(options.adjusterMinDelay, options.adjusterMaxDelay);
-
-    adj->show();
-    return adj;
-}
-
-Adjuster *createBalanceAdjuster(AdjusterListener *listener,
-                                const Glib::ustring &label, double minV,
-                                double maxV, double defaultVal,
-                                const Glib::ustring &leftIcon,
-                                const Glib::ustring &rightIcon)
-{
-    Adjuster *const adj = Gtk::manage(new Adjuster(
-        label, minV, maxV, 0.01, defaultVal, Gtk::manage(new RTImage(leftIcon)),
-        Gtk::manage(new RTImage(rightIcon))));
-    adj->setAdjusterListener(listener);
-    adj->setLogScale(9, 0, true);
-
-    adj->delay = std::max(options.adjusterMinDelay, options.adjusterMaxDelay);
-
-    adj->show();
-    return adj;
-}
-
-Glib::ustring fmt(const RGB &rgb)
-{
-    if (rgb.r <= 0.f && rgb.g <= 0.f && rgb.b <= 0.f) {
-        return "- - -";
-    } else {
-        return Glib::ustring::format(std::fixed, std::setprecision(1), rgb.r) +
-               " " +
-               Glib::ustring::format(std::fixed, std::setprecision(1), rgb.g) +
-               " " +
-               Glib::ustring::format(std::fixed, std::setprecision(1), rgb.b);
-    }
-}
-
-RGB getFilmNegativeExponents(
-    const RGB &ref1,
-    const RGB &ref2) // , const RGB &clearValsOut, const RGB &denseValsOut)
-{
-    //    using art::engine::settings;
-
-    RGB clearVals = ref1;
-    RGB denseVals = ref2;
-
-    // Detect which one is the dense spot, based on green channel
-    if (clearVals.g < denseVals.g) {
-        std::swap(clearVals, denseVals);
-        // std::swap(clearValsOut, denseValsOut);
-    }
-
-    // if (settings->verbose) {
-    //     printf("Clear input values: R=%g G=%g B=%g\n",
-    //     static_cast<double>(clearVals.r), static_cast<double>(clearVals.g),
-    //     static_cast<double>(clearVals.b)); printf("Dense input values: R=%g
-    //     G=%g B=%g\n", static_cast<double>(denseVals.r),
-    //     static_cast<double>(denseVals.g), static_cast<double>(denseVals.b));
-
-    //     // printf("Clear output values: R=%g G=%g B=%g\n",
-    //     static_cast<double>(clearValsOut.r),
-    //     static_cast<double>(clearValsOut.g),
-    //     static_cast<double>(clearValsOut.b));
-    //     // printf("Dense output values: R=%g G=%g B=%g\n",
-    //     static_cast<double>(denseValsOut.r),
-    //     static_cast<double>(denseValsOut.g),
-    //     static_cast<double>(denseValsOut.b));
-    // }
-
-    const float denseGreenRatio = clearVals.g / denseVals.g;
-
-    // Calculate logarithms in arbitrary base
-    const auto logBase = [](float base, float num) -> float {
-        return std::log(num) / std::log(base);
-    };
-
-    // const auto ratio =
-    //     [](float a, float b) -> float
-    //     {
-    //         return a > b ? a / b : b / a;
-    //     };
-
-    RGB newExps;
-    newExps.r = logBase(clearVals.r / denseVals.r, denseGreenRatio);
-    newExps.g = 1.f; // logBase(ratio(clearVals.g, denseVals.g),
-                     // ratio(denseValsOut.g, clearValsOut.g) );
-    newExps.b = logBase(clearVals.b / denseVals.b, denseGreenRatio);
-
-    // if (settings->verbose > 1) {
-    //     printf("Film Negative - New exponents:  R=%g G=%g B=%g\n",
-    //     static_cast<double>(newExps.r), static_cast<double>(newExps.g),
-    //     static_cast<double>(newExps.b));
-    // }
-
-    // // Re-adjust color balance based on dense spot values and new exponents
-    // calcBalance(art::engine::max(static_cast<float>(params->filmNegative.refInput.g),
-    // 1.f),
-    //     -newExps[0], -newExps[1], -newExps[2],
-    //     denseVals[0], denseVals[1], denseVals[2],
-    //     rBal, bBal);
-
-    return newExps;
-}
-
-void temp2rgb(double outLev, double temp, double green, RGB &refOut)
-{
-    art::engine::ColorTemp ct = art::engine::ColorTemp(temp, green, 1., "Custom");
-
-    double rm, gm, bm;
-    ct.getMultipliers(rm, gm, bm);
-
-    double maxGain = art::engine::max(rm, gm, bm);
-
-    refOut.r = (rm / maxGain) * outLev;
-    refOut.g = (gm / maxGain) * outLev;
-    refOut.b = (bm / maxGain) * outLev;
-}
-
-void rgb2temp(const RGB &refOut, double &outLev, double &temp, double &green)
-{
-    double maxVal = art::engine::max(refOut.r, refOut.g, refOut.b);
-
-    art::engine::ColorTemp ct = art::engine::ColorTemp(
-        refOut.r / maxVal, refOut.g / maxVal, refOut.b / maxVal, 1.);
-
-    outLev = maxVal;
-    temp = ct.getTemp();
-    green = ct.getGreen();
-}
-
-Gtk::Widget *pack_spot_picker(Gtk::Widget *spotbutton,
-                              MyComboBoxText *&spotsize)
-{
-    Gtk::Grid *spotgrid = Gtk::manage(new Gtk::Grid());
-    spotgrid->get_style_context()->add_class("grid-spacing");
-    setExpandAlignProperties(spotgrid, true, false, Gtk::ALIGN_FILL,
-                             Gtk::ALIGN_CENTER);
-
-    Gtk::Label *slab = Gtk::manage(new Gtk::Label(M("TP_WBALANCE_SIZE")));
-    setExpandAlignProperties(slab, false, false, Gtk::ALIGN_START,
-                             Gtk::ALIGN_CENTER);
-
-    Gtk::Grid *wbsizehelper = Gtk::manage(new Gtk::Grid());
-    wbsizehelper->set_name("WB-Size-Helper");
-    setExpandAlignProperties(wbsizehelper, false, false, Gtk::ALIGN_START,
-                             Gtk::ALIGN_CENTER);
-
-    spotsize = Gtk::manage(new MyComboBoxText());
-    setExpandAlignProperties(spotsize, true, false, Gtk::ALIGN_FILL,
-                             Gtk::ALIGN_CENTER);
-    spotsize->append("2");
-    spotsize->append("4");
-    spotsize->append("8");
-    spotsize->append("16");
-    spotsize->append("32");
-    spotsize->set_active(4);
-
-    wbsizehelper->attach(*spotsize, 0, 0, 1, 1);
-
-    spotgrid->attach(*spotbutton, 0, 0, 1, 1);
-    spotgrid->attach(*slab, 1, 0, 1, 1);
-    spotgrid->attach(*wbsizehelper, 2, 0, 1, 1);
-
-    return spotgrid;
+    return pp->icm.inputProfile + "\n" + pp->icm.workingProfile;
 }
 
 } // namespace
@@ -308,56 +118,32 @@ Gtk::Widget *pack_spot_picker(Gtk::Widget *spotbutton,
 FilmNegative::FilmNegative()
     : FoldableToolPanel(this, "filmnegative", M("TP_FILMNEGATIVE_LABEL"), false,
                         true, true),
-      EditSubscriber(ET_OBJECTS),
-      NEUTRAL_TEMP(art::engine::ColorTemp(1., 1., 1., 1.)),
-      evFilmNegativeExponents(ProcEventMapper::getInstance()->newEvent(
-          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_VALUES")),
       evFilmNegativeEnabled(ProcEventMapper::getInstance()->newEvent(
           art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_ENABLED")),
-      evFilmNegativeRefSpot(ProcEventMapper::getInstance()->newEvent(
-          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_REF_SPOT")),
-      evFilmNegativeBalance(ProcEventMapper::getInstance()->newEvent(
-          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_BALANCE")),
       evFilmNegativeColorSpace(ProcEventMapper::getInstance()->newEvent(
           art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_COLORSPACE")),
-      evFilmNegativeMethod(ProcEventMapper::getInstance()->newEvent(
-          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_METHOD")),
+      evFilmNegativeFilmType(ProcEventMapper::getInstance()->newEvent(
+          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_FILMTYPE")),
+      evFilmNegativeBlackMode(ProcEventMapper::getInstance()->newEvent(
+          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_BLACKMODE")),
+      evFilmNegativeFitBase(ProcEventMapper::getInstance()->newEvent(
+          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_FITBASE")),
       evFilmNegativeDensity(ProcEventMapper::getInstance()->newEvent(
           art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_DENSITY")),
       evFilmNegativeCineon(ProcEventMapper::getInstance()->newEvent(
           art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_CINEON")),
       evFilmNegativeMatrix(ProcEventMapper::getInstance()->newEvent(
           art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_MATRIX")),
+      evFilmNegativeColorMatrix(ProcEventMapper::getInstance()->newEvent(
+          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_COLOR_MATRIX")),
+      evFilmNegativeCalibrationNote(ProcEventMapper::getInstance()->newEvent(
+          art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_CALIBRATION_NOTE")),
       evFilmNegativeFlare(ProcEventMapper::getInstance()->newEvent(
           art::engine::ALLNORAW, "HISTORY_MSG_FILMNEGATIVE_FLARE")),
-      refInputValues({0.f, 0.f, 0.f}), paramsUpgraded(false),
-      refLuminance({{0.f, 0.f, 0.f}, 0.f}), fnp(nullptr),
-      method(Gtk::manage(new MyComboBoxText())), methodGrid(nullptr),
+      fnp(nullptr),
       filmType(Gtk::manage(new MyComboBoxText())), filmTypeGrid(nullptr),
-      colorSpace(Gtk::manage(new MyComboBoxText())),
-      greenExp(createExponentAdjuster(this, M("TP_FILMNEGATIVE_GREEN"), 0.3, 4,
-                                      0.01,
-                                      1.5)), // master exponent (green channel)
-      redRatio(createExponentAdjuster(
-          this, M("TP_FILMNEGATIVE_RED"), 0.3, 5, 0.01,
-          (2.04 / 1.5))), // ratio of red exponent to master exponent
-      blueRatio(createExponentAdjuster(
-          this, M("TP_FILMNEGATIVE_BLUE"), 0.3, 5, 0.01,
-          (1.29 / 1.5))), // ratio of blue exponent to master exponent
-      spotButton(Gtk::manage(new Gtk::ToggleButton(M("TP_FILMNEGATIVE_PICK")))),
-      refInputLabel(Gtk::manage(new Gtk::Label(
-          Glib::ustring::compose(M("TP_FILMNEGATIVE_REF_LABEL"), "- - -")))),
-      refSpotButton(
-          Gtk::manage(new Gtk::ToggleButton(M("TP_FILMNEGATIVE_REF_PICK")))),
-      outputLevel(createLevelAdjuster(
-          this, M("TP_FILMNEGATIVE_OUT_LEVEL"))), // ref level
-      greenBalance(
-          createBalanceAdjuster(this, M("TP_FILMNEGATIVE_GREENBALANCE"), -3.0,
-                                3.0, 0.0, "circle-magenta-small.svg",
-                                "circle-green-small.svg")), // green balance
-      blueBalance(createBalanceAdjuster(
-          this, M("TP_FILMNEGATIVE_BLUEBALANCE"), -3.0, 3.0, 0.0,
-          "circle-blue-small.svg", "circle-yellow-small.svg")), // blue balance
+      blackMode(Gtk::manage(new MyComboBoxText())), blackModeGrid(nullptr),
+      colorSpace(Gtk::manage(new MyComboBoxText())), csGrid(nullptr),
       inputGamma(createAdjuster(this, M("TP_FILMNEGATIVE_INPUT_GAMMA"), 0.5,
                                 2.8, 0.01, 1.0)),
       flareR(createAdjuster(this, M("TP_FILMNEGATIVE_FLARE_R"), 0.0, 0.5,
@@ -376,31 +162,17 @@ FilmNegative::FilmNegative()
       matrixCustomNote(Gtk::manage(
           new Gtk::Label(M("TP_FILMNEGATIVE_MATRIX_CUSTOM_NOTE")))),
       matrixCoeffs(Gtk::manage(new Gtk::Entry())),
+      colorMatrixCoeffs(Gtk::manage(new Gtk::Entry())),
       calibrationNote(Gtk::manage(new Gtk::Entry())),
-      spotPickerBox(nullptr), refSpotPickerBox(nullptr),
-      sep(nullptr),
+      inputGammaEdited(false), namiEdited{}, flareEdited{},
+      cineonRefWhiteEdited(false),
       storedMatrix(
+          art::engine::procparams::FilmNegativeParams::identityMatrix()),
+      storedColorMatrix(
           art::engine::procparams::FilmNegativeParams::identityMatrix()),
       captureMatrixBasis(false), suppressMatrixEdit(false)
 {
     EvToolReset.set_action(art::engine::ALLNORAW);
-
-    method->append(M("TP_FILMNEGATIVE_METHOD_POWER_LAW"));
-    method->append(M("TP_FILMNEGATIVE_METHOD_NAMICOLOR"));
-    setExpandAlignProperties(method, true, false, Gtk::ALIGN_FILL,
-                             Gtk::ALIGN_CENTER);
-
-    methodGrid = Gtk::manage(new Gtk::Grid());
-    Gtk::Label *methodLabel =
-        Gtk::manage(new Gtk::Label(M("TP_FILMNEGATIVE_METHOD")));
-    methodGrid->attach(*methodLabel, 0, 0, 1, 1);
-    methodGrid->attach(*method, 1, 0, 1, 1);
-    pack_start(*methodGrid);
-
-    method->set_active((int)Method::POWER_LAW);
-    method->signal_changed().connect(
-        sigc::mem_fun(*this, &FilmNegative::methodChanged));
-    method->show();
 
     filmType->append(M("TP_FILMNEGATIVE_FILMTYPE_NEGATIVE"));
     filmType->append(M("TP_FILMNEGATIVE_FILMTYPE_REVERSAL"));
@@ -419,6 +191,42 @@ FilmNegative::FilmNegative()
         sigc::mem_fun(*this, &FilmNegative::filmTypeChanged));
     filmType->show();
 
+    blackMode->append(M("TP_FILMNEGATIVE_BLACKMODE_OPEN_LINEAR"));
+    blackMode->append(M("TP_FILMNEGATIVE_BLACKMODE_LUMINANCE_BLACK"));
+    blackMode->append(M("TP_FILMNEGATIVE_BLACKMODE_CINEON_CHANNEL"));
+    setExpandAlignProperties(blackMode, true, false, Gtk::ALIGN_FILL,
+                             Gtk::ALIGN_CENTER);
+
+    blackModeGrid = Gtk::manage(new Gtk::Grid());
+    Gtk::Label *blackModeLabel =
+        Gtk::manage(new Gtk::Label(M("TP_FILMNEGATIVE_BLACKMODE")));
+    blackModeGrid->attach(*blackModeLabel, 0, 0, 1, 1);
+    blackModeGrid->attach(*blackMode, 1, 0, 1, 1);
+    pack_start(*blackModeGrid);
+
+    blackMode->set_active((int)BlackMode::OPEN_LINEAR);
+    blackMode->signal_changed().connect(
+        sigc::mem_fun(*this, &FilmNegative::blackModeChanged));
+    blackMode->show();
+
+    colorSpace->append(M("TP_FILMNEGATIVE_COLORSPACE_INPUT"));
+    colorSpace->append(M("TP_FILMNEGATIVE_COLORSPACE_WORKING"));
+    setExpandAlignProperties(colorSpace, true, false, Gtk::ALIGN_FILL,
+                             Gtk::ALIGN_CENTER);
+    colorSpace->set_tooltip_markup(M("TP_FILMNEGATIVE_COLORSPACE_TOOLTIP"));
+
+    csGrid = Gtk::manage(new Gtk::Grid());
+    Gtk::Label *csLabel =
+        Gtk::manage(new Gtk::Label(M("TP_FILMNEGATIVE_COLORSPACE")));
+    csGrid->attach(*csLabel, 0, 0, 1, 1);
+    csGrid->attach(*colorSpace, 1, 0, 1, 1);
+    pack_start(*csGrid);
+
+    colorSpace->set_active((int)ColorSpace::WORKING);
+    colorSpace->signal_changed().connect(
+        sigc::mem_fun(*this, &FilmNegative::colorSpaceChanged));
+    colorSpace->show();
+
     pack_start(*inputGamma, Gtk::PACK_SHRINK, 0);
     const char *const namiLabels[] = {
         "TP_FILMNEGATIVE_NAMI_INPUT_GAIN", "TP_FILMNEGATIVE_NAMI_MASTER_GAIN",
@@ -428,9 +236,12 @@ FilmNegative::FilmNegative()
         "TP_FILMNEGATIVE_NAMI_GAIN_B", "TP_FILMNEGATIVE_NAMI_SHIFT_R",
         "TP_FILMNEGATIVE_NAMI_SHIFT_G", "TP_FILMNEGATIVE_NAMI_SHIFT_B"};
     for (int i = 0; i < 12; ++i) {
-        const double lo = i == 0 ? 0.0 : (i == 1 || (i >= 3 && i <= 5) ? -0.5 : -1.0);
+        const double lo =
+            i == 0 ? 0.0 : (i == 1 || (i >= 3 && i <= 5) ? -0.5 : -1.0);
         const double hi = i == 0 ? 2.0 : -lo;
-        namicolorAdjusters[i] = createAdjuster(this, M(namiLabels[i]), lo, hi, 0.001, i == 0 ? 1.0 : 0.0);
+        namicolorAdjusters[i] =
+            createAdjuster(this, M(namiLabels[i]), lo, hi, 0.001,
+                           i == 0 ? 1.0 : 0.0);
         pack_start(*namicolorAdjusters[i], Gtk::PACK_SHRINK, 0);
     }
     namicolorFitBase = Gtk::manage(new MyComboBoxText());
@@ -441,6 +252,7 @@ FilmNegative::FilmNegative()
     pack_start(*namicolorFitBase, Gtk::PACK_SHRINK, 0);
     namicolorFitBase->signal_changed().connect(
         sigc::mem_fun(*this, &FilmNegative::namicolorFitBaseChanged));
+
     for (Adjuster *a : {flareR, flareG, flareB}) {
         a->set_tooltip_text(M("TP_FILMNEGATIVE_FLARE_TOOLTIP"));
         a->setIncrements(0.0001, 0.001);
@@ -455,6 +267,7 @@ FilmNegative::FilmNegative()
     cineonReferenceWhite->set_tooltip_text(
         M("TP_FILMNEGATIVE_CINEON_REFWHITE_TOOLTIP"));
     pack_start(*cineonReferenceWhite, Gtk::PACK_SHRINK, 0);
+
     matrixPreset->append(M("TP_FILMNEGATIVE_MATRIX_IDENTITY"));
     matrixPreset->append(M("TP_FILMNEGATIVE_MATRIX_STATUS_M"));
     matrixPreset->append(M("TP_FILMNEGATIVE_MATRIX_CUSTOM"));
@@ -482,6 +295,17 @@ FilmNegative::FilmNegative()
     matrixCoeffs->signal_changed().connect(
         sigc::mem_fun(*this, &FilmNegative::matrixEdited));
 
+    Gtk::Label *colorMatrixLabel =
+        Gtk::manage(new Gtk::Label(M("TP_FILMNEGATIVE_COLOR_MATRIX")));
+    colorMatrixLabel->set_halign(Gtk::ALIGN_START);
+    pack_start(*colorMatrixLabel, Gtk::PACK_SHRINK, 0);
+    colorMatrixCoeffs->set_tooltip_text(
+        M("TP_FILMNEGATIVE_COLOR_MATRIX_TOOLTIP"));
+    colorMatrixCoeffs->set_text(formatMatrix(storedColorMatrix));
+    pack_start(*colorMatrixCoeffs, Gtk::PACK_SHRINK, 0);
+    colorMatrixCoeffs->signal_changed().connect(
+        sigc::mem_fun(*this, &FilmNegative::colorMatrixEdited));
+
     Gtk::Label *noteLabel =
         Gtk::manage(new Gtk::Label(M("TP_FILMNEGATIVE_CALIBRATION_NOTE")));
     noteLabel->set_halign(Gtk::ALIGN_START);
@@ -490,141 +314,24 @@ FilmNegative::FilmNegative()
         sigc::mem_fun(*this, &FilmNegative::calibrationNoteEdited));
     pack_start(*calibrationNote, Gtk::PACK_SHRINK, 0);
     applyMatrixPresetDisplay();
-
-
-    setExpandAlignProperties(spotButton, true, false, Gtk::ALIGN_FILL,
-                             Gtk::ALIGN_CENTER);
-    spotButton->get_style_context()->add_class("independent");
-    spotButton->set_tooltip_text(M("TP_FILMNEGATIVE_GUESS_TOOLTIP"));
-    spotButton->set_image(*Gtk::manage(new RTImage("color-picker-small.svg")));
-
-    refSpotButton->set_tooltip_text(M("TP_FILMNEGATIVE_REF_TOOLTIP"));
-    setExpandAlignProperties(refSpotButton, true, false, Gtk::ALIGN_FILL,
-                             Gtk::ALIGN_CENTER);
-
-    setExpandAlignProperties(refInputLabel, false, false, Gtk::ALIGN_START,
-                             Gtk::ALIGN_CENTER);
-
-    colorSpace->append(M("TP_FILMNEGATIVE_COLORSPACE_INPUT"));
-    colorSpace->append(M("TP_FILMNEGATIVE_COLORSPACE_WORKING"));
-    setExpandAlignProperties(colorSpace, true, false, Gtk::ALIGN_FILL,
-                             Gtk::ALIGN_CENTER);
-    colorSpace->set_tooltip_markup(M("TP_FILMNEGATIVE_COLORSPACE_TOOLTIP"));
-
-    csGrid = Gtk::manage(new Gtk::Grid());
-    Gtk::Label *csLabel =
-        Gtk::manage(new Gtk::Label(M("TP_FILMNEGATIVE_COLORSPACE")));
-    csGrid->attach(*csLabel, 0, 0, 1, 1);
-    csGrid->attach(*colorSpace, 1, 0, 1, 1);
-    Gtk::Image *w = Gtk::manage(new RTImage("warning-small.svg"));
-    w->set_tooltip_markup(M("GENERAL_DEPRECATED_TOOLTIP"));
-    csGrid->attach(*w, 2, 0, 1, 1);
-
-    pack_start(*csGrid);
-
-    colorSpace->set_active((int)ColorSpace::WORKING);
-    colorSpace->signal_changed().connect(
-        sigc::mem_fun(*this, &FilmNegative::colorSpaceChanged));
-    colorSpace->show();
-
-    pack_start(*greenExp, Gtk::PACK_SHRINK, 0);
-    pack_start(*redRatio, Gtk::PACK_SHRINK, 0);
-    pack_start(*blueRatio, Gtk::PACK_SHRINK, 0);
-    spotPickerBox = pack_spot_picker(spotButton, spotsize);
-    pack_start(*spotPickerBox, Gtk::PACK_SHRINK, 0);
-
-    sep = Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_HORIZONTAL));
-    sep->get_style_context()->add_class("grid-row-separator");
-    pack_start(*sep, Gtk::PACK_SHRINK, 0);
-
-    pack_start(*refInputLabel, Gtk::PACK_SHRINK, 0);
-
-    pack_start(*outputLevel, Gtk::PACK_SHRINK, 0);
-    pack_start(*blueBalance, Gtk::PACK_SHRINK, 0);
-    pack_start(*greenBalance, Gtk::PACK_SHRINK, 0);
-
-    refSpotPickerBox = pack_spot_picker(refSpotButton, refspotsize);
-    pack_start(*refSpotPickerBox, Gtk::PACK_SHRINK, 0);
-
-    spotButton->signal_toggled().connect(
-        sigc::mem_fun(*this, &FilmNegative::editToggled));
-
-    refSpotButton->signal_toggled().connect(
-        sigc::mem_fun(*this, &FilmNegative::refSpotToggled));
-
-    updateVisibility();
-    // Editing geometry; create the spot rectangle
-    Rectangle *const spotRect = new Rectangle();
-    spotRect->filled = false;
-
-    visibleGeometry.push_back(spotRect);
-
-    // Stick a dummy rectangle over the whole image in mouseOverGeometry.
-    // This is to make sure the getCursor() call is fired everywhere.
-    Rectangle *const imgRect = new Rectangle();
-    imgRect->filled = true;
-
-    mouseOverGeometry.push_back(imgRect);
 }
 
-FilmNegative::~FilmNegative()
-{
-    idle_register.destroy();
-
-    for (auto geometry : visibleGeometry) {
-        delete geometry;
-    }
-
-    for (auto geometry : mouseOverGeometry) {
-        delete geometry;
-    }
-}
-
-void FilmNegative::readOutputSliders(RGB &refOut)
-{
-    temp2rgb(fromAdjuster(outputLevel->getValue()),
-             NEUTRAL_TEMP.getTemp() / std::pow(2., blueBalance->getValue()),
-             NEUTRAL_TEMP.getGreen() / std::pow(2., greenBalance->getValue()),
-             refOut);
-}
-
-void FilmNegative::writeOutputSliders(const RGB &refOut)
-{
-    double outLev, cTemp, green;
-    rgb2temp(refOut, outLev, cTemp, green);
-
-    outputLevel->setValue(toAdjuster(outLev));
-    blueBalance->setValue(std::log2(NEUTRAL_TEMP.getTemp() / cTemp));
-    greenBalance->setValue(std::log2(NEUTRAL_TEMP.getGreen() / green));
-}
-
-namespace {
-
-Glib::ustring profilesKey(const art::engine::procparams::ProcParams *pp)
-{
-    return pp->icm.inputProfile + "\n" + pp->icm.workingProfile;
-}
-
-} // namespace
+FilmNegative::~FilmNegative() = default;
 
 void FilmNegative::read(const art::engine::procparams::ProcParams *pp)
 {
     disableListener();
 
     setEnabled(pp->filmNegative.enabled);
+    stored_params = pp->filmNegative;
+    inputGammaEdited = false;
+    namiEdited.fill(false);
+    flareEdited.fill(false);
+    cineonRefWhiteEdited = false;
 
-    // Reset luminance reference each time params are read
-    refLuminance.lum = 0.f;
-
-    initial_params = pp->filmNegative;
-
-    method->set_active(CLAMP((int)pp->filmNegative.method, 0, 1));
     filmType->set_active(CLAMP((int)pp->filmNegative.filmType, 0, 1));
-
+    blackMode->set_active(CLAMP((int)pp->filmNegative.blackMode, 0, 2));
     colorSpace->set_active(CLAMP((int)pp->filmNegative.colorSpace, 0, 1));
-    redRatio->setValue(pp->filmNegative.redRatio);
-    greenExp->setValue(pp->filmNegative.greenExp);
-    blueRatio->setValue(pp->filmNegative.blueRatio);
 
     inputGamma->setValue(pp->filmNegative.inputGamma);
     const auto &nami = pp->filmNegative;
@@ -644,8 +351,12 @@ void FilmNegative::read(const art::engine::procparams::ProcParams *pp)
     boundProfiles = profilesKey(pp);
 
     storedMatrix = pp->filmNegative.matrix;
+    storedColorMatrix = pp->filmNegative.colorMatrix;
+    storedHDCurve = pp->filmNegative.hdCurve;
     matrixBasis = pp->filmNegative.matrixBasis;
     suppressMatrixEdit = true;
+    colorMatrixCoeffs->unset_icon(Gtk::ENTRY_ICON_SECONDARY);
+    colorMatrixCoeffs->set_text(formatMatrix(storedColorMatrix));
     calibrationNote->set_text(pp->filmNegative.calibrationNote);
     matrixPreset->set_active(CLAMP((int)pp->filmNegative.matrixPreset, 0, 2));
     suppressMatrixEdit = false;
@@ -653,110 +364,91 @@ void FilmNegative::read(const art::engine::procparams::ProcParams *pp)
     applyMatrixPresetDisplay();
     captureMatrixBasis = false;
 
-    refInputValues = pp->filmNegative.refInput;
-
-    // If reference input values are not set in params, estimated values will be
-    // passed in later (after processing) via FilmNegListener
-    refInputLabel->set_markup(Glib::ustring::compose(
-        M("TP_FILMNEGATIVE_REF_LABEL"), fmt(refInputValues)));
-
-    updateVisibility();
-
-    // If reference output values are not set in params, set the default output
-    // chosen for median estimation: gray 1/24th of max
-    if (pp->filmNegative.refOutput.r <= 0) {
-        float gray = art::engine::MAXVALF / 24.f;
-        writeOutputSliders({gray, gray, gray});
-    } else {
-        writeOutputSliders(pp->filmNegative.refOutput);
-    }
-
     enableListener();
 }
 
 void FilmNegative::write(art::engine::procparams::ProcParams *pp)
 {
-    pp->filmNegative.method =
-        Method(CLAMP(method->get_active_row_number(), 0, 2));
     pp->filmNegative.filmType =
         FilmType(CLAMP(filmType->get_active_row_number(), 0, 1));
-
+    pp->filmNegative.blackMode =
+        BlackMode(CLAMP(blackMode->get_active_row_number(), 0, 2));
     pp->filmNegative.colorSpace =
         art::engine::procparams::FilmNegativeParams::ColorSpace(
-            colorSpace->get_active_row_number());
+            CLAMP(colorSpace->get_active_row_number(), 0, 1));
 
-    pp->filmNegative.redRatio = redRatio->getValue();
-    pp->filmNegative.greenExp = greenExp->getValue();
-    pp->filmNegative.blueRatio = blueRatio->getValue();
-
-    pp->filmNegative.inputGamma = inputGamma->getValue();
-    pp->filmNegative.namicolorInputGain = namicolorAdjusters[0]->getValue();
-    pp->filmNegative.namicolorMasterGain = namicolorAdjusters[1]->getValue();
-    pp->filmNegative.namicolorMasterShift = namicolorAdjusters[2]->getValue();
+    pp->filmNegative.inputGamma =
+        inputGammaEdited ? inputGamma->getValue() : stored_params.inputGamma;
+    pp->filmNegative.namicolorInputGain =
+        namiEdited[0] ? namicolorAdjusters[0]->getValue()
+                      : stored_params.namicolorInputGain;
+    pp->filmNegative.namicolorMasterGain =
+        namiEdited[1] ? namicolorAdjusters[1]->getValue()
+                      : stored_params.namicolorMasterGain;
+    pp->filmNegative.namicolorMasterShift =
+        namiEdited[2] ? namicolorAdjusters[2]->getValue()
+                      : stored_params.namicolorMasterShift;
     for (int i = 0; i < 3; ++i) {
-        pp->filmNegative.namicolorBlack[i] = namicolorAdjusters[3 + i]->getValue();
-        pp->filmNegative.namicolorGain[i] = namicolorAdjusters[6 + i]->getValue();
-        pp->filmNegative.namicolorShift[i] = namicolorAdjusters[9 + i]->getValue();
+        pp->filmNegative.namicolorBlack[i] =
+            namiEdited[3 + i] ? namicolorAdjusters[3 + i]->getValue()
+                              : stored_params.namicolorBlack[i];
+        pp->filmNegative.namicolorGain[i] =
+            namiEdited[6 + i] ? namicolorAdjusters[6 + i]->getValue()
+                              : stored_params.namicolorGain[i];
+        pp->filmNegative.namicolorShift[i] =
+            namiEdited[9 + i] ? namicolorAdjusters[9 + i]->getValue()
+                              : stored_params.namicolorShift[i];
     }
-    pp->filmNegative.namicolorFitBase = namicolorFitBase->get_active_row_number() == 1;
-    // Not a widget: legacy sidecars keep their 93/1023 lift across write().
+    pp->filmNegative.namicolorFitBase =
+        namicolorFitBase->get_active_row_number() == 1;
+    // Hidden fields (no widget): preserve loaded values across write() and
+    // restore them via toolReset().
+    pp->filmNegative.transmissionFloor = stored_params.transmissionFloor;
     pp->filmNegative.namicolorFitBaseAnchor =
-        initial_params.namicolorFitBaseAnchor;
-    pp->filmNegative.flare[0] = flareR->getValue();
-    pp->filmNegative.flare[1] = flareG->getValue();
-    pp->filmNegative.flare[2] = flareB->getValue();
+        stored_params.namicolorFitBaseAnchor;
+    pp->filmNegative.flare[0] =
+        flareEdited[0] ? flareR->getValue() : stored_params.flare[0];
+    pp->filmNegative.flare[1] =
+        flareEdited[1] ? flareG->getValue() : stored_params.flare[1];
+    pp->filmNegative.flare[2] =
+        flareEdited[2] ? flareB->getValue() : stored_params.flare[2];
 
-    pp->filmNegative.cineonReferenceWhite = cineonReferenceWhite->getValue();
+    pp->filmNegative.cineonReferenceWhite =
+        cineonRefWhiteEdited ? cineonReferenceWhite->getValue()
+                             : stored_params.cineonReferenceWhite;
     pp->filmNegative.matrixPreset =
         art::engine::procparams::FilmNegativeParams::MatrixPreset(
             CLAMP(matrixPreset->get_active_row_number(), 0, 2));
-    if (pp->filmNegative.matrixPreset ==
-        art::engine::procparams::FilmNegativeParams::CUSTOM) {
-        // storedMatrix is authoritative; it is updated from the text only
-        // when the user edits the entry (matrixEdited)
-    }
     pp->filmNegative.matrix = storedMatrix;
+    pp->filmNegative.colorMatrix = storedColorMatrix;
+    pp->filmNegative.hdCurve = storedHDCurve;
     if (pp->filmNegative.matrixPreset !=
             art::engine::procparams::FilmNegativeParams::IDENTITY &&
         (captureMatrixBasis || matrixBasis.empty())) {
         const Glib::ustring source =
             fnp ? fnp->getFilmNegativeSourceId() : Glib::ustring("Unknown");
-        matrixBasis = art::engine::procparams::FilmNegativeParams::makeMatrixBasis(
-            pp->filmNegative.colorSpace, pp->icm, pp->filmNegative.inputGamma,
-            source);
+        matrixBasis =
+            art::engine::procparams::FilmNegativeParams::makeMatrixBasis(
+                pp->filmNegative.colorSpace, pp->icm,
+                pp->filmNegative.inputGamma, source);
         captureMatrixBasis = false;
     }
     pp->filmNegative.matrixBasis = matrixBasis;
     pp->filmNegative.calibrationNote = calibrationNote->get_text();
 
     pp->filmNegative.enabled = getEnabled();
-
-    if (pp->filmNegative.method == Method::POWER_LAW) {
-        pp->filmNegative.refInput = refInputValues;
-        readOutputSliders(pp->filmNegative.refOutput);
-        if (paramsUpgraded) {
-            pp->filmNegative.backCompat = BackCompat::CURRENT;
-        }
-    } else {
-        pp->filmNegative.refInput = initial_params.refInput;
-        pp->filmNegative.refOutput = initial_params.refOutput;
-    }
 }
 
 void FilmNegative::setDefaults(
     const art::engine::procparams::ProcParams *defParams)
 {
-    // Profile initialization must not emit processing events while the
-    // coordinator is still constructing the other tool panels.
     disableListener();
 
-    method->set_active((int)defParams->filmNegative.method);
     filmType->set_active((int)defParams->filmNegative.filmType);
+    blackMode->set_active((int)defParams->filmNegative.blackMode);
+    colorSpace->set_active((int)defParams->filmNegative.colorSpace);
 
-    redRatio->setValue(defParams->filmNegative.redRatio);
-    greenExp->setValue(defParams->filmNegative.greenExp);
-    blueRatio->setValue(defParams->filmNegative.blueRatio);
-
+    inputGamma->setDefault(defParams->filmNegative.inputGamma);
     inputGamma->setValue(defParams->filmNegative.inputGamma);
     const auto &nami = defParams->filmNegative;
     namicolorAdjusters[0]->setDefault(nami.namicolorInputGain);
@@ -780,19 +472,45 @@ void FilmNegative::setDefaults(
     flareR->setDefault(defParams->filmNegative.flare[0]);
     flareG->setDefault(defParams->filmNegative.flare[1]);
     flareB->setDefault(defParams->filmNegative.flare[2]);
+    cineonReferenceWhite->setDefault(
+        defParams->filmNegative.cineonReferenceWhite);
     cineonReferenceWhite->setValue(defParams->filmNegative.cineonReferenceWhite);
+    storedMatrix = defParams->filmNegative.matrix;
+    storedColorMatrix = defParams->filmNegative.colorMatrix;
+    storedHDCurve = defParams->filmNegative.hdCurve;
+    matrixBasis = defParams->filmNegative.matrixBasis;
+    suppressMatrixEdit = true;
+    colorMatrixCoeffs->set_text(formatMatrix(storedColorMatrix));
+    suppressMatrixEdit = false;
 
     initial_params = defParams->filmNegative;
-
-    float gray = art::engine::MAXVALF / 24.f;
-    writeOutputSliders({gray, gray, gray});
-
-    updateVisibility();
+    stored_params = defParams->filmNegative;
+    inputGammaEdited = false;
+    namiEdited.fill(false);
+    flareEdited.fill(false);
+    cineonRefWhiteEdited = false;
     enableListener();
 }
 
 void FilmNegative::adjusterChanged(Adjuster *a, double newval)
 {
+    for (size_t i = 0; i < namicolorAdjusters.size(); ++i) {
+        if (a == namicolorAdjusters[i]) {
+            namiEdited[i] = true;
+            break;
+        }
+    }
+    if (a == inputGamma) {
+        inputGammaEdited = true;
+    } else if (a == flareR) {
+        flareEdited[0] = true;
+    } else if (a == flareG) {
+        flareEdited[1] = true;
+    } else if (a == flareB) {
+        flareEdited[2] = true;
+    } else if (a == cineonReferenceWhite) {
+        cineonRefWhiteEdited = true;
+    }
     if (listener && a == inputGamma &&
         matrixPreset->get_active_row_number() != 0) {
         // the matrix basis encodes the input gamma
@@ -802,28 +520,11 @@ void FilmNegative::adjusterChanged(Adjuster *a, double newval)
         for (Adjuster *control : namicolorAdjusters) {
             if (a == control) {
                 listener->panelChanged(evFilmNegativeDensity,
-                    Glib::ustring::compose("%1", newval));
+                                       Glib::ustring::compose("%1", newval));
                 return;
             }
         }
-        if (a == redRatio || a == greenExp || a == blueRatio) {
-            listener->panelChanged(
-                evFilmNegativeExponents,
-                Glib::ustring::compose(
-                    "Ref=%1\nR=%2\nB=%3", greenExp->getValue(),
-                    redRatio->getValue(), blueRatio->getValue()));
-        } else if (a == outputLevel || a == greenBalance || a == blueBalance) {
-
-            // Reset luminance reference when output level/color sliders are
-            // changed
-            refLuminance.lum = 0.f;
-
-            listener->panelChanged(
-                evFilmNegativeBalance,
-                Glib::ustring::compose(
-                    "Lev=%1 G=%2 B=%3", outputLevel->getValue(),
-                    greenBalance->getValue(), blueBalance->getValue()));
-        } else if (a == flareR || a == flareG || a == flareB) {
+        if (a == flareR || a == flareG || a == flareB) {
             listener->panelChanged(
                 evFilmNegativeFlare,
                 Glib::ustring::compose("R=%1 G=%2 B=%3", flareR->getValue(),
@@ -839,90 +540,6 @@ void FilmNegative::adjusterChanged(Adjuster *a, double newval)
                 Glib::ustring::compose("IG=%1", inputGamma->getValue()));
         }
     }
-}
-
-void FilmNegative::updateVisibility()
-{
-    Method m = Method(method->get_active_row_number());
-    for (Adjuster *control : namicolorAdjusters) {
-        control->set_visible(m == Method::NAMICOLOR);
-    }
-    namicolorFitBase->set_visible(m == Method::NAMICOLOR);
-    if (m != Method::POWER_LAW &&
-        (spotButton->get_active() || refSpotButton->get_active())) {
-        switchOffEditMode();
-    }
-    if (m == Method::POWER_LAW) {
-        filmTypeGrid->hide();
-        inputGamma->hide();
-        if (matrixPresetGrid) {
-            matrixPresetGrid->hide();
-        }
-        matrixCustomNote->hide();
-        matrixCoeffs->hide();
-        calibrationNote->hide();
-        csGrid->set_visible(
-            !(initial_params.backCompat == BackCompat::CURRENT &&
-              initial_params.colorSpace ==
-                  art::engine::procparams::FilmNegativeParams::ColorSpace::WORKING));
-        greenExp->show();
-        redRatio->show();
-        blueRatio->show();
-        if (spotPickerBox) {
-            spotPickerBox->show();
-        }
-        if (sep) {
-            sep->show();
-        }
-        refInputLabel->show();
-
-        if (initial_params.backCompat == BackCompat::CURRENT) {
-            outputLevel->show();
-            blueBalance->show();
-            greenBalance->show();
-        } else {
-            outputLevel->hide();
-            blueBalance->hide();
-            greenBalance->hide();
-        }
-
-        if (refSpotPickerBox) {
-            refSpotPickerBox->show();
-        }
-    } else { // NAMICOLOR
-        csGrid->show();
-        greenExp->hide();
-        redRatio->hide();
-        blueRatio->hide();
-        if (spotPickerBox) {
-            spotPickerBox->hide();
-        }
-        if (sep) {
-            sep->hide();
-        }
-        refInputLabel->hide();
-        outputLevel->hide();
-        blueBalance->hide();
-        greenBalance->hide();
-        if (refSpotPickerBox) {
-            refSpotPickerBox->hide();
-        }
-
-        filmTypeGrid->show();
-        inputGamma->show();
-        if (matrixPresetGrid) {
-            matrixPresetGrid->show();
-        }
-        matrixCustomNote->show();
-        matrixCoeffs->show();
-        calibrationNote->show();
-    }
-
-    flareR->set_visible(m != Method::POWER_LAW);
-    flareG->set_visible(m != Method::POWER_LAW);
-    flareB->set_visible(m != Method::POWER_LAW);
-    vignettingWarning->set_visible(vignettingActive);
-    cineonReferenceWhite->set_visible(m == Method::NAMICOLOR);
 }
 
 void FilmNegative::applyMatrixPresetDisplay()
@@ -979,29 +596,50 @@ void FilmNegative::matrixEdited()
     }
 }
 
+void FilmNegative::colorMatrixEdited()
+{
+    if (suppressMatrixEdit || !listener) {
+        return;
+    }
+    std::array<double, 9> edited = storedColorMatrix;
+    if (!parseMatrix(colorMatrixCoeffs->get_text(), edited, 100.0)) {
+        colorMatrixCoeffs->set_icon_from_icon_name("dialog-warning",
+                                                   Gtk::ENTRY_ICON_SECONDARY);
+        colorMatrixCoeffs->set_icon_tooltip_text(
+            M("TP_FILMNEGATIVE_COLOR_MATRIX_INVALID"),
+            Gtk::ENTRY_ICON_SECONDARY);
+        return;
+    }
+    colorMatrixCoeffs->unset_icon(Gtk::ENTRY_ICON_SECONDARY);
+    storedColorMatrix = edited;
+    if (getEnabled()) {
+        listener->panelChanged(evFilmNegativeColorMatrix,
+                               colorMatrixCoeffs->get_text());
+    }
+}
+
 void FilmNegative::calibrationNoteEdited()
 {
     if (suppressMatrixEdit || !listener || !getEnabled()) {
         return;
     }
-    listener->panelChanged(evFilmNegativeMatrix, calibrationNote->get_text());
-}
-
-void FilmNegative::methodChanged()
-{
-    updateVisibility();
-    if (listener && getEnabled()) {
-        listener->panelChanged(evFilmNegativeMethod,
-                               method->get_active_text());
-    }
+    listener->panelChanged(evFilmNegativeCalibrationNote,
+                           calibrationNote->get_text());
 }
 
 void FilmNegative::filmTypeChanged()
 {
-    updateVisibility();
     if (listener && getEnabled()) {
-        listener->panelChanged(evFilmNegativeMethod,
+        listener->panelChanged(evFilmNegativeFilmType,
                                filmType->get_active_text());
+    }
+}
+
+void FilmNegative::blackModeChanged()
+{
+    if (listener && getEnabled()) {
+        listener->panelChanged(evFilmNegativeBlackMode,
+                               blackMode->get_active_text());
     }
 }
 
@@ -1041,7 +679,7 @@ void FilmNegative::syncBindings(art::engine::procparams::ProcParams *pp)
 void FilmNegative::namicolorFitBaseChanged()
 {
     if (listener && getEnabled()) {
-        listener->panelChanged(evFilmNegativeCineon,
+        listener->panelChanged(evFilmNegativeFitBase,
                                namicolorFitBase->get_active_text());
     }
 }
@@ -1075,229 +713,9 @@ void FilmNegative::colorSpaceChanged()
     }
 }
 
-void FilmNegative::filmRefValuesChanged(const RGB &refInput,
-                                        const RGB &refOutput)
-{
-
-    idle_register.add([this, refInput, refOutput]() -> bool {
-        if (Method(method->get_active_row_number()) != Method::POWER_LAW) {
-            return false;
-        }
-        refInputValues = refInput;
-        paramsUpgraded = true;
-
-        disableListener();
-
-        refInputLabel->set_markup(Glib::ustring::compose(
-            M("TP_FILMNEGATIVE_REF_LABEL"), fmt(refInputValues)));
-
-        writeOutputSliders(refOutput);
-
-        outputLevel->show();
-        blueBalance->show();
-        greenBalance->show();
-
-        enableListener();
-        return false;
-    });
-}
-
 void FilmNegative::setFilmNegProvider(FilmNegProvider *provider)
 {
     fnp = provider;
-}
-
-void FilmNegative::setEditProvider(EditDataProvider *provider)
-{
-    EditSubscriber::setEditProvider(provider);
-}
-
-CursorShape FilmNegative::getCursor(int objectID) { return CSSpotWB; }
-
-bool FilmNegative::mouseOver(int modifierKey)
-{
-    EditDataProvider *const provider = getEditProvider();
-    Rectangle *const spotRect = static_cast<Rectangle *>(visibleGeometry.at(0));
-    spotRect->setXYWH(provider->posImage.x - 16, provider->posImage.y - 16, 32,
-                      32);
-
-    return true;
-}
-
-bool FilmNegative::button1Pressed(int modifierKey)
-{
-    EditDataProvider *const provider = getEditProvider();
-    EditSubscriber::action = EditSubscriber::ES_ACTION_NONE;
-    const Method activeMethod = Method(method->get_active_row_number());
-    if (activeMethod == Method::NAMICOLOR) {
-        switchOffEditMode();
-        return true;
-    }
-
-    if (listener) {
-        if (activeMethod == Method::POWER_LAW && spotButton->get_active()) {
-            int sz = 2 << spotsize->get_active_row_number();
-            refSpotCoords.push_back(provider->posImage);
-            if (refSpotCoords.size() == 2) {
-                // User has selected 2 reference gray spots. Calculating new
-                // exponents from channel values and updating parameters.
-
-                RGB ref1, ref2, dummy;
-                if (fnp->getFilmNegativeSpot(refSpotCoords[0], sz, ref1,
-                                             dummy) &&
-                    fnp->getFilmNegativeSpot(refSpotCoords[1], sz, ref2,
-                                             dummy)) {
-                    disableListener();
-
-                    RGB newExps = getFilmNegativeExponents(ref1, ref2);
-                    // Leaving green exponent unchanged, setting red and blue
-                    // exponents based on the ratios between newly calculated
-                    // exponents.
-                    redRatio->setValue(newExps.r / newExps.g);
-                    blueRatio->setValue(newExps.b / newExps.g);
-
-                    enableListener();
-
-                    if (getEnabled()) {
-                        listener->panelChanged(
-                            evFilmNegativeExponents,
-                            Glib::ustring::compose(
-                                "Ref=%1\nR=%2\nB=%3", greenExp->getValue(),
-                                redRatio->getValue(), blueRatio->getValue()));
-                    }
-                }
-                switchOffEditMode();
-            }
-        } else if (activeMethod == Method::POWER_LAW && refSpotButton->get_active()) {
-            disableListener();
-
-            int sz = 2 << refspotsize->get_active_row_number();
-
-            // If the luminance reference is not set, copy the current reference
-            // input values, and the corresponding output luminance
-            if (refLuminance.lum <= 0.f) {
-                RGB out;
-                readOutputSliders(out);
-                refLuminance.input = refInputValues;
-                refLuminance.lum =
-                    art::engine::Color::rgbLuminance(out.r, out.g, out.b);
-            }
-
-            RGB refOut;
-            fnp->getFilmNegativeSpot(provider->posImage, sz, refInputValues,
-                                     refOut);
-            // Output luminance of the sampled spot
-            float spotLum =
-                art::engine::Color::rgbLuminance(refOut.r, refOut.g, refOut.b);
-            float rexp = -(greenExp->getValue() * redRatio->getValue());
-            float gexp = -greenExp->getValue();
-            float bexp = -(greenExp->getValue() * blueRatio->getValue());
-
-            RGB mult = {
-                spotLum / pow_F(art::engine::max(refInputValues.r, 1.f), rexp),
-                spotLum / pow_F(art::engine::max(refInputValues.g, 1.f), gexp),
-                spotLum / pow_F(art::engine::max(refInputValues.b, 1.f), bexp)};
-
-            // Calculate the new luminance of the initial luminance reference
-            // spot, by applying current multipliers
-            float newRefLum = art::engine::Color::rgbLuminance(
-                mult.r * pow_F(art::engine::max(refLuminance.input.r, 1.f), rexp),
-                mult.g * pow_F(art::engine::max(refLuminance.input.g, 1.f), gexp),
-                mult.b * pow_F(art::engine::max(refLuminance.input.b, 1.f), bexp));
-
-            // Choose a suitable gray value for the sampled spot, so that
-            // luminance of the initial reference spot is preserved.
-            float gray = spotLum * (refLuminance.lum / newRefLum);
-
-            writeOutputSliders({gray, gray, gray});
-
-            refInputLabel->set_text(Glib::ustring::compose(
-                M("TP_FILMNEGATIVE_REF_LABEL"), fmt(refInputValues)));
-
-            enableListener();
-
-            listener->panelChanged(
-                evFilmNegativeRefSpot,
-                Glib::ustring::compose("%1, %2, %3", round(refInputValues.r),
-                                       round(refInputValues.g),
-                                       round(refInputValues.b)));
-            switchOffEditMode();
-        } else {
-            switchOffEditMode();
-        }
-    } else {
-        switchOffEditMode();
-    }
-
-    return true;
-}
-
-bool FilmNegative::button1Released()
-{
-    EditSubscriber::action = EditSubscriber::ES_ACTION_NONE;
-    return true;
-}
-
-bool FilmNegative::button3Pressed(int modifierKey)
-{
-    EditSubscriber::action = EditSubscriber::ES_ACTION_NONE;
-    switchOffEditMode();
-    return true;
-}
-
-void FilmNegative::switchOffEditMode()
-{
-    refSpotCoords.clear();
-    unsubscribe();
-    spotButton->set_active(false);
-    refSpotButton->set_active(false);
-}
-
-void FilmNegative::editToggled()
-{
-    if (spotButton->get_active()) {
-
-        refSpotButton->set_active(false);
-            refSpotCoords.clear();
-
-        subscribe();
-
-        int w, h;
-        getEditProvider()->getImageSize(w, h);
-
-        // Stick a dummy rectangle over the whole image in mouseOverGeometry.
-        // This is to make sure the getCursor() call is fired everywhere.
-        Rectangle *const imgRect =
-            static_cast<Rectangle *>(mouseOverGeometry.at(0));
-        imgRect->setXYWH(0, 0, w, h);
-    } else {
-        refSpotCoords.clear();
-        unsubscribe();
-    }
-}
-
-void FilmNegative::refSpotToggled()
-{
-    if (refSpotButton->get_active()) {
-
-        spotButton->set_active(false);
-            refSpotCoords.clear();
-
-        subscribe();
-
-        int w, h;
-        getEditProvider()->getImageSize(w, h);
-
-        // Stick a dummy rectangle over the whole image in mouseOverGeometry.
-        // This is to make sure the getCursor() call is fired everywhere.
-        Rectangle *const imgRect =
-            static_cast<Rectangle *>(mouseOverGeometry.at(0));
-        imgRect->setXYWH(0, 0, w, h);
-
-    } else {
-        refSpotCoords.clear();
-        unsubscribe();
-    }
 }
 
 void FilmNegative::toolReset(bool to_initial)
@@ -1310,16 +728,9 @@ void FilmNegative::toolReset(bool to_initial)
     read(&pp);
 }
 
-
 void FilmNegative::registerShortcuts(ToolShortcutsManager *mgr)
 {
-    mgr->addShortcut("tool.filmnegative.green_exponent", this, greenExp);
-    mgr->addShortcut("tool.filmnegative.red_ratio", this, redRatio);
-    mgr->addShortcut("tool.filmnegative.blue_ratio", this, blueRatio);
-    mgr->addShortcut("tool.filmnegative.output_level", this, outputLevel);
-    mgr->addShortcut("tool.filmnegative.green_balance", this, greenBalance);
-    mgr->addShortcut("tool.filmnegative.blue_balance", this, blueBalance);
+    (void)mgr;
 }
-
 
 } } // namespace art::gui

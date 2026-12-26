@@ -17,6 +17,7 @@
  *  You should have received a copy of the GNU General Public License
  *  along with ART.  If not, see <http://www.gnu.org/licenses/>.
  */
+#include "../utils/threadutils.h"
 #include "rawimage.h"
 #include <cmath>
 #include <glibmm/ustring.h>
@@ -92,6 +93,9 @@ public:
 protected:
     typedef std::multimap<std::string, ffInfo> ffList_t;
     ffList_t ffList;
+    // one pipeline at a time may add or load an entry (others would read a
+    // flat field whose pixels are not there yet)
+    art::utils::MyMutex mutex_;
     bool initialized;
     Glib::ustring currentPath;
     ffInfo *addFileInfo(const Glib::ustring &filename, bool pool = true);

@@ -28,6 +28,7 @@
 #include "image8.h"
 #include "improccoordinator.h"
 #include "improcfun.h"
+#include "ipprintprojection.h"
 #include "median.h"
 #include "mytime.h"
 #include "rawimage.h"
@@ -37,10 +38,13 @@
 #include "settings.h"
 #include "stdimagesource.h"
 #include "utils.h"
+#include <deque>
 #include <glib/gstdio.h>
 #include <glibmm.h>
 #include <lcms2.h>
 #include <locale.h>
+#include <mutex>
+#include <unordered_map>
 #define BENCHMARK
 #include "StopWatch.h"
 #include "clutstore.h"
@@ -52,6 +56,47 @@ namespace art { namespace engine {
 
 
 namespace {
+
+struct RenderedThumbIdRegistry {
+    std::mutex mtx;
+    std::unordered_map<const IImage8 *, RenderedThumbnailIdentity> map;
+    std::deque<const IImage8 *> order;
+};
+
+RenderedThumbIdRegistry &renderedThumbIdRegistry()
+{
+    static RenderedThumbIdRegistry reg;
+    return reg;
+}
+
+std::string buildRenderedThumbnailExtraKey(
+    const std::string &ppKey, const procparams::ColorManagementParams &icm,
+    bool monitorBPC)
+{
+    std::string key = "pp=";
+    key += ppKey;
+    key += "|out=";
+    if (icm.outputProfile.empty() ||
+        icm.outputProfile == procparams::ColorManagementParams::NoICMString) {
+        key += "noicm";
+    } else if (icm.outputProfile ==
+               procparams::ColorManagementParams::NoProfileString) {
+        key += "none";
+    } else {
+        auto content = ICCStore::getInstance()->getContent(icm.outputProfile);
+        if (!content.getData().empty()) {
+            key += Glib::Checksum::compute_checksum(
+                Glib::Checksum::CHECKSUM_MD5, content.getData());
+        } else {
+            key += "missing:";
+            key += icm.outputProfile.raw();
+        }
+    }
+    key += "|oi=" + std::to_string(int(icm.outputIntent));
+    key += "|obpc=" + std::string(icm.outputBPC ? "1" : "0");
+    key += "|mbpc=" + std::string(monitorBPC ? "1" : "0");
+    return key;
+}
 
 void scale_colors(art::engine::RawImage *ri, float scale_mul[4], float cblack[4],
                   bool multiThread)
@@ -1042,16 +1087,6 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
 
     Imagefloat *baseImg =
         resizeTo<Imagefloat>(rwidth, rheight, interp, thumbImg);
-    if (params.filmNegative.enabled &&
-        params.filmNegative.method == FilmNegativeParams::Method::POWER_LAW) {
-        if (params.filmNegative.backCompat ==
-            FilmNegativeParams::BackCompat::V1) {
-            processFilmNegative(params, baseImg, rwidth, rheight);
-        } else if (params.filmNegative.backCompat ==
-                   FilmNegativeParams::BackCompat::V2) {
-            processFilmNegativeV2(params, baseImg, rwidth, rheight);
-        }
-    }
     baseImg->assignColorSpace(params.icm.workingProfile);
 
     if (params.coarse.rotate) {
@@ -1072,24 +1107,78 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
         params.exposure.enabled &&
         params.exposure.hrmode != procparams::ExposureParams::HR_OFF;
 
-    // apply white balance and raw white point (simulated)
-    for (int i = 0; i < rheight; i++) {
+    const bool rawFilmInput =
+        isRaw && params.filmNegative.enabled &&
+        params.filmNegative.colorSpace == FilmNegativeParams::ColorSpace::INPUT;
+    // apply white balance and raw white point (simulated). For RAW
+    // film-negative INPUT mode, undo the cached channel pre-multipliers
+    // baked into thumbImg by loadFromRaw() and apply baseline exposure +
+    // optional raw white-point scaling so inversion sees un-WB'd linear
+    // sensor RGB matching RawImageSource::getImage(ColorTemp(), ...).
+    if (!rawFilmInput) {
+        for (int i = 0; i < rheight; i++) {
 #ifdef _OPENMP
 #pragma omp simd
 #endif
-        for (int j = 0; j < rwidth; j++) {
-            float red = baseImg->r(i, j) * rmi;
-            float green = baseImg->g(i, j) * gmi;
-            float blue = baseImg->b(i, j) * bmi;
+            for (int j = 0; j < rwidth; j++) {
+                float red = baseImg->r(i, j) * rmi;
+                float green = baseImg->g(i, j) * gmi;
+                float blue = baseImg->b(i, j) * bmi;
 
-            // avoid magenta highlights if highlight recovery is enabled
-            if (hrenabled && red > MAXVALF && blue > MAXVALF) {
-                baseImg->r(i, j) = baseImg->g(i, j) = baseImg->b(i, j) =
-                    CLIP((red + green + blue) / 3.f);
-            } else {
-                baseImg->r(i, j) = CLIP(red);
-                baseImg->g(i, j) = CLIP(green);
-                baseImg->b(i, j) = CLIP(blue);
+                // avoid magenta highlights if highlight recovery is enabled
+                if (hrenabled && red > MAXVALF && blue > MAXVALF) {
+                    baseImg->r(i, j) = baseImg->g(i, j) = baseImg->b(i, j) =
+                        CLIP((red + green + blue) / 3.f);
+                } else {
+                    baseImg->r(i, j) = CLIP(red);
+                    baseImg->g(i, j) = CLIP(green);
+                    baseImg->b(i, j) = CLIP(blue);
+                }
+            }
+        }
+    } else {
+        double ur = (redMultiplier > 0.0 && camwbRed > 0.0)
+                        ? (camwbRed / redMultiplier)
+                        : 1.0;
+        double ug = (greenMultiplier > 0.0 && camwbGreen > 0.0)
+                        ? (camwbGreen / greenMultiplier)
+                        : 1.0;
+        double ub = (blueMultiplier > 0.0 && camwbBlue > 0.0)
+                        ? (camwbBlue / blueMultiplier)
+                        : 1.0;
+        if (!std::isfinite(ur) || ur <= 0.0) {
+            ur = 1.0;
+        }
+        if (!std::isfinite(ug) || ug <= 0.0) {
+            ug = 1.0;
+        }
+        if (!std::isfinite(ub) || ub <= 0.0) {
+            ub = 1.0;
+        }
+        const double maxU = std::max(ur, std::max(ug, ub));
+        const double minU = std::min(ur, std::min(ug, ub));
+        const double baseExp =
+            (maxU > 0.0 && std::isfinite(defGain) && defGain > 0.0)
+                ? (defGain * (minU / maxU))
+                : 1.0;
+        const double rawExpos =
+            (params.raw.enable_whitepoint && std::isfinite(params.raw.expos) &&
+             params.raw.expos > 0.0)
+                ? params.raw.expos
+                : 1.0;
+        const float rScale = static_cast<float>(ur * baseExp * rawExpos);
+        const float gScale = static_cast<float>(ug * baseExp * rawExpos);
+        const float bScale = static_cast<float>(ub * baseExp * rawExpos);
+        if (rScale != 1.f || gScale != 1.f || bScale != 1.f) {
+            for (int i = 0; i < rheight; i++) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+                for (int j = 0; j < rwidth; j++) {
+                    baseImg->r(i, j) *= rScale;
+                    baseImg->g(i, j) *= gScale;
+                    baseImg->b(i, j) *= bScale;
+                }
             }
         }
     }
@@ -1097,45 +1186,58 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
     int fw = baseImg->getWidth();
     int fh = baseImg->getHeight();
 
-    ImProcFunctions ipf(&params,
+    ProcParams effParams;
+    resolveEffectiveProcParams(params, effParams);
+    ImProcFunctions ipf(&effParams,
                         forHistogramMatching); // enable multithreading when
                                                // forHistogramMatching is true
     ipf.setPipeline(ImProcFunctions::Pipeline::THUMBNAIL);
+    ipf.resetPrintProjectionState();
 
-    if (params.filmNegative.enabled &&
-        (params.filmNegative.method != FilmNegativeParams::Method::POWER_LAW ||
-         params.filmNegative.backCompat ==
-             FilmNegativeParams::BackCompat::CURRENT) &&
-        params.filmNegative.colorSpace ==
-            FilmNegativeParams::ColorSpace::INPUT) {
+    const std::string resolvedTRC =
+        isRaw ? std::string("raw_linear")
+              : StdImageSource::resolveInputTRC(params.icm, embProfile,
+                                                thumbImg->getSampleFormat());
+
+    if (!params.filmNegative.enabled) {
+        if (isRaw) {
+            double pre_mul[3] = {redMultiplier, greenMultiplier,
+                                 blueMultiplier};
+            RawImageSource::colorSpaceConversion(
+                baseImg, params.icm, currWB, pre_mul, embProfile, camProfile,
+                cam2xyz, camName, metadata->getFileName());
+        } else {
+            StdImageSource::colorSpaceConversion(baseImg, params.icm,
+                                                 embProfile,
+                                                 thumbImg->getSampleFormat());
+        }
+    } else if (params.filmNegative.colorSpace ==
+               FilmNegativeParams::ColorSpace::INPUT) {
+        if (!isRaw) {
+            StdImageSource::linearizeInputTRC(baseImg, params.icm, embProfile,
+                                              thumbImg->getSampleFormat(),
+                                              nullptr, forHistogramMatching);
+        }
         ipf.filmNegativeProcess(baseImg, baseImg, params.filmNegative, isRaw,
-                                camName);
+                                camName, resolvedTRC);
         if (ipf.filmNegativeContractFailed()) {
             delete baseImg;
             return nullptr;
         }
-    }
-
-    // perform color space transformation
-
-    if (isRaw) {
-        double pre_mul[3] = {redMultiplier, greenMultiplier, blueMultiplier};
-        RawImageSource::colorSpaceConversion(
-            baseImg, params.icm, currWB, pre_mul, embProfile, camProfile,
-            cam2xyz, camName, metadata->getFileName());
-    } else {
-        StdImageSource::colorSpaceConversion(baseImg, params.icm, embProfile,
-                                             thumbImg->getSampleFormat());
-    }
-
-    if (params.filmNegative.enabled &&
-        (params.filmNegative.method != FilmNegativeParams::Method::POWER_LAW ||
-         params.filmNegative.backCompat ==
-             FilmNegativeParams::BackCompat::CURRENT) &&
-        params.filmNegative.colorSpace !=
-            FilmNegativeParams::ColorSpace::INPUT) {
+    } else { // WORKING
+        if (isRaw) {
+            double pre_mul[3] = {redMultiplier, greenMultiplier,
+                                 blueMultiplier};
+            RawImageSource::colorSpaceConversion(
+                baseImg, params.icm, currWB, pre_mul, embProfile, camProfile,
+                cam2xyz, camName, metadata->getFileName());
+        } else {
+            StdImageSource::colorSpaceConversion(baseImg, params.icm,
+                                                 embProfile,
+                                                 thumbImg->getSampleFormat());
+        }
         ipf.filmNegativeProcess(baseImg, baseImg, params.filmNegative, isRaw,
-                                camName);
+                                camName, resolvedTRC);
         if (ipf.filmNegativeContractFailed()) {
             delete baseImg;
             return nullptr;
@@ -1146,11 +1248,6 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
     double tscale = 0.0;
     getDimensions(origFW, origFH, tscale);
     ipf.setScale((origFW * tscale) / rwidth);
-    // ipf.updateColorProfiles
-    // (ICCStore::getInstance()->getDefaultMonitorProfileName(),
-    // options.rtSettings.monitorIntent, false, false);
-    ipf.setMonitorTransform(
-        ICCStore::getInstance()->getThumbnailMonitorTransform());
 
     bool stop = ipf.process(ImProcFunctions::Stage::STAGE_0, baseImg);
 
@@ -1185,17 +1282,80 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
 
     stop = stop || ipf.process(ImProcFunctions::Stage::STAGE_1, baseImg);
     stop = stop || ipf.process(ImProcFunctions::Stage::STAGE_2, baseImg);
+
+    PrintProjectionMetrics thumbMetrics;
+    if (effParams.printProjection.enabled) {
+        ipf.setPrintProjectionMetricsOut(&thumbMetrics);
+    }
     stop = stop || ipf.process(ImProcFunctions::Stage::STAGE_3, baseImg);
+    ipf.setPrintProjectionMetricsOut(nullptr);
+
+    if (ipf.printProjectionFailed()) {
+        delete baseImg;
+        return nullptr;
+    }
+
+    // P2 G: Build rendered print-projection identity from the exact Stage 3
+    // execution (never recomputed from disk after rendering).
+    std::string renderedPpKey;
+    bool renderedIdentityValid = true;
+    if (!effParams.printProjection.enabled) {
+        renderedPpKey = "off";
+    } else if (ipf.printProjectionApplied()) {
+        if (thumbMetrics.isAgx) {
+            renderedPpKey =
+                "v1|agx_neutral_v1|analytic|" + thumbMetrics.actualView;
+        } else {
+            renderedPpKey = "v1|" + thumbMetrics.effectiveDrt + "|" +
+                            thumbMetrics.actualView + "|" +
+                            thumbMetrics.stockSha256 + "|" +
+                            thumbMetrics.standardsSha256;
+        }
+    } else {
+        renderedPpKey = "unapplied";
+        renderedIdentityValid = false;
+    }
 
     // obtain final image
     Image8 *readyImg = nullptr;
+    RenderedThumbnailIdentity renderedId;
     if (forMonitor) {
         readyImg = new Image8(fw, fh);
-        ipf.rgb2monitor(baseImg, readyImg, true);
+        if (ipf.printProjectionApplied()) {
+            // P1 #1: Print projection outputs output-encoded RGB, NOT Lab;
+            // route through an output-profile RGB -> monitor RGB transform
+            // matching the managed editor preview.
+            ipf.updateColorProfiles(
+                ICCStore::getInstance()->getDefaultMonitorProfileName(),
+                settings->monitorIntent, false, GAMUT_CHECK_OFF);
+            renderedId.monitorHash =
+                ICCStore::getInstance()->getThumbnailMonitorHash();
+            renderedId.extraIdentityKey = buildRenderedThumbnailExtraKey(
+                renderedPpKey, effParams.icm, settings->monitorBPC);
+            renderedId.valid = renderedIdentityValid;
+            ipf.rgb2monitor(baseImg, readyImg, false);
+        } else {
+            ipf.setMonitorTransform(
+                ICCStore::getInstance()->getThumbnailMonitorTransform());
+            renderedId.monitorHash =
+                ICCStore::getInstance()->getThumbnailMonitorHash();
+            renderedId.extraIdentityKey = buildRenderedThumbnailExtraKey(
+                renderedPpKey, effParams.icm, settings->monitorBPC);
+            renderedId.valid = renderedIdentityValid;
+            ipf.rgb2monitor(baseImg, readyImg, true);
+            ipf.setMonitorTransform(nullptr);
+        }
     } else {
-        readyImg = ipf.rgb2out(baseImg, 0, 0, fw, fh, params.icm, false);
+        readyImg = ipf.rgb2out(baseImg, 0, 0, fw, fh, effParams.icm, false);
     }
     delete baseImg;
+    if (!readyImg || ipf.printProjectionFailed()) {
+        delete readyImg;
+        return nullptr;
+    }
+    if (forMonitor) {
+        recordRenderedThumbnailIdentity(readyImg, renderedId);
+    }
 
     // calculate scale
     if (params.coarse.rotate == 90 || params.coarse.rotate == 270) {
@@ -1205,8 +1365,6 @@ IImage8 *Thumbnail::processImage(const procparams::ProcParams &params,
     }
 
     myscale = 1.0 / myscale;
-
-    ipf.setMonitorTransform(nullptr);
 
     return readyImg;
 }
@@ -2130,5 +2288,40 @@ Thumbnail *Thumbnail::loadInfoFromRaw(const Glib::ustring &fname,
     return tpp;
 }
 
+void recordRenderedThumbnailIdentity(const IImage8 *img,
+                                     const RenderedThumbnailIdentity &id)
+{
+    if (!img) {
+        return;
+    }
+    auto &reg = renderedThumbIdRegistry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    if (reg.map.find(img) == reg.map.end()) {
+        reg.order.push_back(img);
+        while (reg.order.size() > 256) {
+            const IImage8 *oldest = reg.order.front();
+            reg.order.pop_front();
+            reg.map.erase(oldest);
+        }
+    }
+    reg.map[img] = id;
+}
+
+bool takeRenderedThumbnailIdentity(const IImage8 *img,
+                                   RenderedThumbnailIdentity &out)
+{
+    if (!img) {
+        return false;
+    }
+    auto &reg = renderedThumbIdRegistry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    auto it = reg.map.find(img);
+    if (it == reg.map.end()) {
+        return false;
+    }
+    out = std::move(it->second);
+    reg.map.erase(it);
+    return true;
+}
 
 } } // namespace art::engine
